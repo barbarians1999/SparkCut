@@ -3,8 +3,14 @@
 // and that DefaultLayerTextureProvider hits cache across hold frames while still animating
 // entrance and exit frames.
 import { EXPLAINER_TEMPLATE_CATALOG, VECTOR_SHAPE_DEFAULTS } from '../src/core/catalogs';
-import type { PlannedLayer, ResolvedFilters, ResolvedTransform } from '../src/core/contracts';
+import type {
+  PlannedCaptionOverlay,
+  PlannedLayer,
+  ResolvedFilters,
+  ResolvedTransform,
+} from '../src/core/contracts';
 import type { TextEntrance } from '../src/core/types';
+import { renderCaptionsOverlayToContext } from '../src/layers/captions';
 import { createSurfaceCanvas } from '../src/layers/canvasBackend';
 import {
   getExplainerHoldRange,
@@ -17,7 +23,8 @@ import {
   renderVectorShapeToContext,
   resolveVectorShape,
 } from '../src/layers/textAndShapes';
-import { assert } from './test-helpers';
+import { placeSurfaceIntoFloatBuffer } from '../src/renderer/cpuKernelsHelper';
+import { assert, computePixelParityMetrics } from './test-helpers';
 
 const W = 320;
 const H = 180;
@@ -261,6 +268,88 @@ async function main(): Promise<void> {
   const eExit1 = await provider.getLayerSurface(makeBar(293), W, H);
   const eExit2 = await provider.getLayerSurface(makeBar(296), W, H);
   assert(eExit1 !== eExit2, 'Explainer exit frames must not collide in cache');
+
+  // 5. Tight bounding-box cropping & animated caption volatile reuse
+  console.log('=== [5/5] Verifying tight bbox cropping for 1080p text & captions + animated caption volatile reuse ===');
+  const fullProvider = new DefaultLayerTextureProvider({ fps: FPS });
+  const hdW = 1920;
+  const hdH = 1080;
+  const smallTextLayer = makeTextLayer('none', 40);
+  smallTextLayer.itemId = 'txt-crop-test';
+  smallTextLayer.props = { text: '局部小图裁剪验证', fontSize: 64, color: '#ffffff', entrance: 'none', exit: 'none' };
+  const croppedTextSurf = await fullProvider.getLayerSurface(smallTextLayer, hdW, hdH);
+  assert(
+    croppedTextSurf.fullWidth === hdW && croppedTextSurf.fullHeight === hdH,
+    `Expected fullWidth/fullHeight=1920x1080 on cropped text, got ${String(croppedTextSurf.fullWidth)}x${String(croppedTextSurf.fullHeight)}`,
+  );
+  assert(
+    croppedTextSurf.width * croppedTextSurf.height < hdW * hdH * 0.35,
+    `Expected cropped text area < 35% of 1080p, got ${croppedTextSurf.width}x${croppedTextSurf.height}`,
+  );
+  const uncroppedCanvas = createSurfaceCanvas(hdW, hdH);
+  renderTextLayerToContext(uncroppedCanvas.ctx, smallTextLayer, hdW, hdH, FPS);
+  const placedCropped = placeSurfaceIntoFloatBuffer(croppedTextSurf, hdW, hdH, 'contain', 1);
+  const placedUncropped = placeSurfaceIntoFloatBuffer(uncroppedCanvas.toRgbaSurface(), hdW, hdH, 'contain', 1);
+  const toRgbaBytes = (floats: Float32Array): Uint8Array => {
+    const out = new Uint8Array(floats.length);
+    for (let i = 0; i < floats.length; i += 1) {
+      out[i] = Math.max(0, Math.min(255, Math.round(floats[i]! * 255)));
+    }
+    return out;
+  };
+  const textParity = computePixelParityMetrics(
+    toRgbaBytes(placedCropped.data),
+    toRgbaBytes(placedUncropped.data),
+    hdW,
+    hdH,
+  );
+  assert(textParity.meanPerChannelDelta <= 1.0, `Cropped text parity MAE=${textParity.meanPerChannelDelta}`);
+
+  const capOverlay: PlannedCaptionOverlay = {
+    enabled: true,
+    timelineMs: 50,
+    captions: {
+      enabled: true,
+      template: 'tiktok',
+      pacing: 'phrase',
+      motionPreset: 'word-pop',
+      words: [
+        { id: 'w1', text: '逐词', start: 0, end: 500 },
+        { id: 'w2', text: '字幕', start: 500, end: 1000 },
+      ],
+    },
+    activePages: [
+      {
+        start: 0,
+        end: 1000,
+        words: [
+          { id: 'w1', text: '逐词', start: 0, end: 500 },
+          { id: 'w2', text: '字幕', start: 500, end: 1000 },
+        ],
+      },
+    ],
+  };
+  const croppedCapSurf = await fullProvider.getLayerSurface(capOverlay, hdW, hdH);
+  assert(croppedCapSurf.volatile === true, 'Animated word-pop caption should mark surface volatile=true');
+  assert(
+    croppedCapSurf.fullWidth === hdW && croppedCapSurf.fullHeight === hdH,
+    `Expected fullWidth/fullHeight=1920x1080 on cropped caption, got ${String(croppedCapSurf.fullWidth)}x${String(croppedCapSurf.fullHeight)}`,
+  );
+  assert(
+    croppedCapSurf.width * croppedCapSurf.height < hdW * hdH * 0.35,
+    `Expected cropped caption area < 35% of 1080p, got ${croppedCapSurf.width}x${croppedCapSurf.height}`,
+  );
+  const fullCapCanvas = createSurfaceCanvas(hdW, hdH);
+  renderCaptionsOverlayToContext(fullCapCanvas.ctx, capOverlay, hdW, hdH);
+  const placedCapCrop = placeSurfaceIntoFloatBuffer(croppedCapSurf, hdW, hdH, 'contain', 1);
+  const placedCapFull = placeSurfaceIntoFloatBuffer(fullCapCanvas.toRgbaSurface(), hdW, hdH, 'contain', 1);
+  const capParity = computePixelParityMetrics(
+    toRgbaBytes(placedCapCrop.data),
+    toRgbaBytes(placedCapFull.data),
+    hdW,
+    hdH,
+  );
+  assert(capParity.meanPerChannelDelta <= 1.0, `Cropped caption parity MAE=${capParity.meanPerChannelDelta}`);
 
   console.log('PASS: verify-layer-animation-hold.regression succeeded.');
 }

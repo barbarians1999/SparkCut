@@ -142,24 +142,43 @@ export function placeSurfaceIntoFloatBuffer(
   overscan = 1,
 ): FloatBuffer {
   const out = createFloatBuffer(dstW, dstH);
+  const motion = surface.motion;
+  const motionOpacity = motion ? clamp01(motion.opacity) : 1;
+  if (motionOpacity <= 0.002) {
+    return out;
+  }
+
   const sw = Math.max(1, surface.width);
   const sh = Math.max(1, surface.height);
+  const fullW = Math.max(1, surface.fullWidth ?? sw);
+  const fullH = Math.max(1, surface.fullHeight ?? sh);
+  const subOx = surface.offsetX ?? 0;
+  const subOy = surface.offsetY ?? 0;
+
   const scale =
-    (fit === 'cover' ? Math.max(dstW / sw, dstH / sh) : Math.min(dstW / sw, dstH / sh)) *
+    (fit === 'cover' ? Math.max(dstW / fullW, dstH / fullH) : Math.min(dstW / fullW, dstH / fullH)) *
     Math.max(0.001, overscan);
-  const drawnW = sw * scale;
-  const drawnH = sh * scale;
+  const drawnW = fullW * scale;
+  const drawnH = fullH * scale;
   const offX = (dstW - drawnW) * 0.5;
   const offY = (dstH - drawnH) * 0.5;
   const srcData = surface.data;
   const dstData = out.data;
   const isPremul = Boolean(surface.premultiplied);
   const inv255 = 1 / 255;
+  const ms = motion && Math.abs(motion.scale) > 0.0001 ? motion.scale : 1;
 
   for (let y = 0; y < dstH; y += 1) {
     const syNorm = (y + 0.5 - offY) / drawnH;
     if (syNorm < 0 || syNorm > 1) continue;
-    const fy = syNorm * sh - 0.5;
+    const logicalY = syNorm * fullH;
+    const srcY = motion
+      ? motion.pivotY + (logicalY - motion.pivotY - motion.translateY) / ms
+      : logicalY;
+    const subY = srcY - subOy;
+    if (subY < 0 || subY > sh) continue;
+
+    const fy = subY - 0.5;
     const y0 = Math.max(0, Math.min(sh - 1, Math.floor(fy)));
     const y1 = Math.min(sh - 1, y0 + 1);
     const ty = fy < 0 ? 0 : fy > sh - 1 ? 0 : fy - y0;
@@ -167,7 +186,14 @@ export function placeSurfaceIntoFloatBuffer(
     for (let x = 0; x < dstW; x += 1) {
       const sxNorm = (x + 0.5 - offX) / drawnW;
       if (sxNorm < 0 || sxNorm > 1) continue;
-      const fx = sxNorm * sw - 0.5;
+      const logicalX = sxNorm * fullW;
+      const srcX = motion
+        ? motion.pivotX + (logicalX - motion.pivotX - motion.translateX) / ms
+        : logicalX;
+      const subX = srcX - subOx;
+      if (subX < 0 || subX > sw) continue;
+
+      const fx = subX - 0.5;
       const x0 = Math.max(0, Math.min(sw - 1, Math.floor(fx)));
       const x1 = Math.min(sw - 1, x0 + 1);
       const tx = fx < 0 ? 0 : fx > sw - 1 ? 0 : fx - x0;
@@ -192,10 +218,10 @@ export function placeSurfaceIntoFloatBuffer(
         b *= a;
       }
       const di = (y * dstW + x) * 4;
-      dstData[di] = r;
-      dstData[di + 1] = g;
-      dstData[di + 2] = b;
-      dstData[di + 3] = a;
+      dstData[di] = r * motionOpacity;
+      dstData[di + 1] = g * motionOpacity;
+      dstData[di + 2] = b * motionOpacity;
+      dstData[di + 3] = a * motionOpacity;
     }
   }
   return out;

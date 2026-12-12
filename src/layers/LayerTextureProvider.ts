@@ -18,7 +18,9 @@ import {
   type SurfaceCanvas,
 } from './canvasBackend';
 import {
+  computeCaptionOverlayBounds,
   describeCaptionOverlayCacheState,
+  isCaptionOverlayPerFrameAnimated,
   renderCaptionsOverlayToContext,
 } from './captions';
 import {
@@ -30,6 +32,7 @@ import { FontRegistry, sharedFontRegistry } from './FontRegistry';
 import { renderPaperBackgroundToContext } from './paperBackgrounds';
 import {
   computeTextAnimationState,
+  computeTextLayerBounds,
   renderSvgLayerToContext,
   renderTextLayerToContext,
   renderVectorShapeToContext,
@@ -166,6 +169,7 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
   private readonly fonts: FontRegistry;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly pingPongCanvases = new Map<string, PingPongCanvasSlot>();
+  private readonly emptySurfaceCache = new Map<string, RgbaSurface>();
   private totalBytes = 0;
 
   constructor(options?: LayerTextureProviderOptions) {
@@ -191,7 +195,27 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
   clearCache(): void {
     this.cache.clear();
     this.pingPongCanvases.clear();
+    this.emptySurfaceCache.clear();
     this.totalBytes = 0;
+  }
+
+  private getEmptySurface(fullWidth: number, fullHeight: number): RgbaSurface {
+    const key = `${fullWidth}x${fullHeight}`;
+    let hit = this.emptySurfaceCache.get(key);
+    if (!hit) {
+      hit = {
+        width: 1,
+        height: 1,
+        data: new Uint8ClampedArray(4),
+        premultiplied: false,
+        offsetX: 0,
+        offsetY: 0,
+        fullWidth,
+        fullHeight,
+      };
+      this.emptySurfaceCache.set(key, hit);
+    }
+    return hit;
   }
 
   private acquirePingPongCanvas(itemId: string, width: number, height: number): SurfaceCanvas {
@@ -268,7 +292,10 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
     if (isPlannedCaptionOverlay(layer)) {
       const state = describeCaptionOverlayCacheState(layer);
       const hash = stableHashString(canonicalStringify(state));
-      return { key: `cap:${width}x${height}:${hash}`, isAnimated: false };
+      return {
+        key: `cap:${width}x${height}:${hash}`,
+        isAnimated: isCaptionOverlayPerFrameAnimated(layer),
+      };
     }
     const frameKey = effectiveFrameKeyForLayer(layer, this.fps);
     const propHash = stableHashString(
@@ -332,10 +359,49 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
 
     await this.ensureLayerFonts(layer);
 
-    const surfaceCanvas =
-      isAnimated && 'itemId' in layer
-        ? this.acquirePingPongCanvas(layer.itemId, w, h)
-        : createSurfaceCanvas(w, h);
+    const layerFps =
+      !isPlannedWatermark(layer) &&
+      !isPlannedCaptionOverlay(layer) &&
+      typeof layer.props?.fps === 'number' &&
+      layer.props.fps > 0
+        ? layer.props.fps
+        : this.fps;
+
+    let cropBounds: { x: number; y: number; width: number; height: number } | null = {
+      x: 0,
+      y: 0,
+      width: w,
+      height: h,
+    };
+    let inlineCaptionOverlay: PlannedCaptionOverlay | null = null;
+    if (isPlannedCaptionOverlay(layer)) {
+      cropBounds = computeCaptionOverlayBounds(layer, w, h, this.fonts);
+    } else if (!isPlannedWatermark(layer)) {
+      if (layer.kind === 'text') {
+        cropBounds = computeTextLayerBounds(layer, w, h, layerFps, this.fonts);
+      } else if (layer.kind === 'captions' && layer.props?.captions) {
+        const captions = layer.props.captions as PlannedCaptionOverlay['captions'];
+        inlineCaptionOverlay = {
+          enabled: true,
+          timelineMs: (layer.quantizedLocalFrame / layerFps) * 1000,
+          captions,
+          activePages: [],
+        };
+        cropBounds = computeCaptionOverlayBounds(inlineCaptionOverlay, w, h, this.fonts);
+      }
+    }
+
+    if (!cropBounds) {
+      return this.getEmptySurface(w, h);
+    }
+
+    const targetW = cropBounds.width;
+    const targetH = cropBounds.height;
+    const pingPongKey = 'itemId' in layer ? layer.itemId : '__captions__';
+
+    const surfaceCanvas = isAnimated
+      ? this.acquirePingPongCanvas(pingPongKey, targetW, targetH)
+      : createSurfaceCanvas(targetW, targetH);
     const ctx = surfaceCanvas.ctx;
     if (isAnimated) {
       if (surfaceCanvas.isNativeCanvas2D) {
@@ -350,21 +416,19 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
         nativeCtx.globalCompositeOperation = 'source-over';
         if ('filter' in nativeCtx) nativeCtx.filter = 'none';
       }
-      ctx.clearRect(0, 0, w, h);
+      ctx.clearRect(0, 0, targetW, targetH);
     }
 
     ctx.save();
     try {
+      if (cropBounds.x !== 0 || cropBounds.y !== 0) {
+        ctx.translate(-cropBounds.x, -cropBounds.y);
+      }
       if (isPlannedWatermark(layer)) {
         renderWatermarkToContext(ctx, layer, w, h, this.fonts);
       } else if (isPlannedCaptionOverlay(layer)) {
         renderCaptionsOverlayToContext(ctx, layer, w, h, this.fonts);
       } else {
-        const layerFps =
-          typeof layer.props?.fps === 'number' && layer.props.fps > 0
-            ? layer.props.fps
-            : this.fps;
-
         if (layer.kind === 'solid') {
           const shape = resolveVectorShape(layer.props);
           if (shape) {
@@ -410,20 +474,8 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
             drawStyledText(ctx, String(tplId), w / 2, h / 2, { fillColor: '#f4ecda' });
             ctx.restore();
           }
-        } else if (layer.kind === 'captions' && layer.props?.captions) {
-          const captions = layer.props.captions as PlannedCaptionOverlay['captions'];
-          renderCaptionsOverlayToContext(
-            ctx,
-            {
-              enabled: true,
-              timelineMs: (layer.quantizedLocalFrame / layerFps) * 1000,
-              captions,
-              activePages: [],
-            },
-            w,
-            h,
-            this.fonts,
-          );
+        } else if (inlineCaptionOverlay) {
+          renderCaptionsOverlayToContext(ctx, inlineCaptionOverlay, w, h, this.fonts);
         }
       }
     } finally {
@@ -431,6 +483,12 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
     }
 
     const surface = surfaceCanvas.toRgbaSurface();
+    if (targetW < w || targetH < h || cropBounds.x !== 0 || cropBounds.y !== 0) {
+      surface.offsetX = cropBounds.x;
+      surface.offsetY = cropBounds.y;
+      surface.fullWidth = w;
+      surface.fullHeight = h;
+    }
     if (isAnimated) {
       surface.volatile = true;
     } else {

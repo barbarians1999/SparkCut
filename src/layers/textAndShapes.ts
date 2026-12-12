@@ -18,12 +18,14 @@ import type {
   VectorShapeKind,
 } from '../core/types';
 import {
+  createSurfaceCanvas,
   cssColorWithAlpha,
   drawRoundedRectPath,
   drawStyledText,
   measureTextWithSpacing,
   setCanvasFont,
   type Canvas2DContextLike,
+  type SurfaceCanvas,
 } from './canvasBackend';
 import type { FontRegistry } from './FontRegistry';
 
@@ -450,19 +452,63 @@ export function computeTextAnimationState(
   };
 }
 
-export function renderTextLayerToContext(
+let textMeasureCanvas: SurfaceCanvas | null = null;
+function getTextMeasureCtx(): Canvas2DContextLike {
+  if (!textMeasureCanvas) {
+    textMeasureCanvas = createSurfaceCanvas(1, 1);
+  }
+  return textMeasureCanvas.ctx;
+}
+
+interface MeasuredTextLayout {
+  style: ReturnType<typeof resolveTextStyle>;
+  dw: number;
+  dh: number;
+  fitScale: number;
+  originOffX: number;
+  originOffY: number;
+  localFrame: number;
+  progress: TextAnimationState;
+  effectiveLetterSpacing: number;
+  lines: string[];
+  lineWidths: number[];
+  lineAdvance: number;
+  textBlockW: number;
+  textBlockH: number;
+  perLineActive: boolean;
+  padL: number;
+  padR: number;
+  padT: number;
+  padB: number;
+  boxW: number;
+  boxH: number;
+  boxX: number;
+  boxY: number;
+  entMotion: TitleMotionTransform;
+  extMotion: TitleMotionTransform;
+  totalOpacity: number;
+  combinedScale: number;
+  combinedTx: number;
+  combinedTy: number;
+  combinedClipRight: number;
+  combinedBlur: number;
+}
+
+function measureTextLayout(
   ctx: Canvas2DContextLike,
   layer: PlannedLayer,
   width: number,
   height: number,
   fps: number,
   fonts?: FontRegistry,
-): void {
+): MeasuredTextLayout {
   const props = layer.props ?? {};
   const style = resolveTextStyle(props, fonts);
   const dw = layer.width && layer.width > 0 ? layer.width : 1920;
   const dh = layer.height && layer.height > 0 ? layer.height : 1080;
   const fitScale = Math.min(width / dw, height / dh);
+  const originOffX = (width - dw * fitScale) / 2;
+  const originOffY = (height - dh * fitScale) / 2;
 
   const localFrame = layer.quantizedLocalFrame;
   const progress = computeTextAnimationState(layer, fps, style);
@@ -470,10 +516,6 @@ export function renderTextLayerToContext(
   const rawEntranceTracking = style.entrance === 'tracking' ? (1 - progress.entrance) * 24 : 0;
   const rawExitTracking = style.exit === 'tracking' ? (1 - progress.exit) * 24 : 0;
   const effectiveLetterSpacing = style.letterSpacing + rawEntranceTracking + rawExitTracking;
-
-  ctx.save();
-  ctx.translate((width - dw * fitScale) / 2, (height - dh * fitScale) / 2);
-  ctx.scale(fitScale, fitScale);
 
   setCanvasFont(ctx, {
     fontStyle: style.fontStyle,
@@ -523,18 +565,149 @@ export function renderTextLayerToContext(
 
   const entMotion = evalTitleBlockMotion(style.entrance, progress.entrance, boxW, boxH);
   const extMotion = evalTitleBlockMotion(style.exit, progress.exit, boxW, boxH);
-
   const totalOpacity = clamp01(entMotion.opacity * extMotion.opacity);
+
+  return {
+    style,
+    dw,
+    dh,
+    fitScale,
+    originOffX,
+    originOffY,
+    localFrame,
+    progress,
+    effectiveLetterSpacing,
+    lines,
+    lineWidths,
+    lineAdvance,
+    textBlockW,
+    textBlockH,
+    perLineActive,
+    padL,
+    padR,
+    padT,
+    padB,
+    boxW,
+    boxH,
+    boxX,
+    boxY,
+    entMotion,
+    extMotion,
+    totalOpacity,
+    combinedScale: entMotion.scale * extMotion.scale,
+    combinedTx: entMotion.translateX + extMotion.translateX,
+    combinedTy: entMotion.translateY + extMotion.translateY,
+    combinedClipRight: Math.max(entMotion.clipRightPct, extMotion.clipRightPct),
+    combinedBlur: entMotion.blurPx + extMotion.blurPx,
+  };
+}
+
+export function computeTextLayerBounds(
+  layer: PlannedLayer,
+  width: number,
+  height: number,
+  fps: number,
+  fonts?: FontRegistry,
+  options?: { skipBlockMotion?: boolean },
+): { x: number; y: number; width: number; height: number } | null {
+  const m = measureTextLayout(getTextMeasureCtx(), layer, width, height, fps, fonts);
+  const skipMotion = options?.skipBlockMotion === true;
+  if (!skipMotion && m.totalOpacity <= 0.002) {
+    return null;
+  }
+
+  const { style } = m;
+  const shadowPad = style.shadowEnabled ? style.shadowBlur * 2.5 : 0;
+  const shadowMinX = style.shadowEnabled ? Math.min(0, style.shadowOffsetX) - shadowPad : 0;
+  const shadowMaxX = style.shadowEnabled ? Math.max(0, style.shadowOffsetX) + shadowPad : 0;
+  const shadowMinY = style.shadowEnabled ? Math.min(0, style.shadowOffsetY) - shadowPad : 0;
+  const shadowMaxY = style.shadowEnabled ? Math.max(0, style.shadowOffsetY) + shadowPad : 0;
+  const blurPad = skipMotion ? 0 : m.combinedBlur * 3;
+  const extraX = style.strokeWidth + style.fontSize * 0.55 + blurPad + 24;
+  const extraY = style.strokeWidth + style.fontSize * 0.55 + blurPad + m.lineAdvance * 0.5 + 24;
+
+  const localMinX = m.boxX + shadowMinX - extraX;
+  const localMaxX = m.boxX + m.boxW + shadowMaxX + extraX;
+  const localMinY = m.boxY + shadowMinY - extraY;
+  const localMaxY = m.boxY + m.boxH + shadowMaxY + extraY;
+
+  const centerX = m.boxX + m.boxW / 2;
+  const centerY = m.boxY + m.boxH / 2;
+  const scale = skipMotion ? 1 : m.combinedScale;
+  const tx = skipMotion ? 0 : m.combinedTx;
+  const ty = skipMotion ? 0 : m.combinedTy;
+
+  const dMinX = centerX + (localMinX - centerX) * scale + tx;
+  const dMaxX = centerX + (localMaxX - centerX) * scale + tx;
+  const dMinY = centerY + (localMinY - centerY) * scale + ty;
+  const dMaxY = centerY + (localMaxY - centerY) * scale + ty;
+
+  const outMinX = m.originOffX + dMinX * m.fitScale;
+  const outMaxX = m.originOffX + dMaxX * m.fitScale;
+  const outMinY = m.originOffY + dMinY * m.fitScale;
+  const outMaxY = m.originOffY + dMaxY * m.fitScale;
+
+  if (outMaxX <= 0 || outMaxY <= 0 || outMinX >= width || outMinY >= height) {
+    return null;
+  }
+
+  const x0 = Math.max(0, Math.floor(outMinX / 32) * 32);
+  const y0 = Math.max(0, Math.floor(outMinY / 32) * 32);
+  const x1 = Math.min(width, Math.ceil(outMaxX / 32) * 32);
+  const y1 = Math.min(height, Math.ceil(outMaxY / 32) * 32);
+  const cropW = Math.max(0, x1 - x0);
+  const cropH = Math.max(0, y1 - y0);
+  if (cropW <= 0 || cropH <= 0) return null;
+  if (cropW * cropH >= width * height * 0.78) {
+    return { x: 0, y: 0, width, height };
+  }
+  return { x: x0, y: y0, width: cropW, height: cropH };
+}
+
+export function renderTextLayerToContext(
+  ctx: Canvas2DContextLike,
+  layer: PlannedLayer,
+  width: number,
+  height: number,
+  fps: number,
+  fonts?: FontRegistry,
+): void {
+  const m = measureTextLayout(ctx, layer, width, height, fps, fonts);
+  const {
+    style,
+    fitScale,
+    originOffX,
+    originOffY,
+    localFrame,
+    progress,
+    effectiveLetterSpacing,
+    lines,
+    lineWidths,
+    lineAdvance,
+    textBlockW,
+    textBlockH,
+    perLineActive,
+    padL,
+    padT,
+    boxW,
+    boxH,
+    boxX,
+    boxY,
+    totalOpacity,
+    combinedScale,
+    combinedTx,
+    combinedTy,
+    combinedClipRight,
+    combinedBlur,
+  } = m;
+
   if (totalOpacity <= 0.002) {
-    ctx.restore();
     return;
   }
 
-  const combinedScale = entMotion.scale * extMotion.scale;
-  const combinedTx = entMotion.translateX + extMotion.translateX;
-  const combinedTy = entMotion.translateY + extMotion.translateY;
-  const combinedClipRight = Math.max(entMotion.clipRightPct, extMotion.clipRightPct);
-  const combinedBlur = entMotion.blurPx + extMotion.blurPx;
+  ctx.save();
+  ctx.translate(originOffX, originOffY);
+  ctx.scale(fitScale, fitScale);
 
   ctx.globalAlpha *= totalOpacity;
   const centerX = boxX + boxW / 2;

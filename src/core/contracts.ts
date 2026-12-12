@@ -31,6 +31,15 @@ export {
  */
 export const FFMPEG_PRIVACY_STRIP_ARGS = ['-map_metadata', '-1', '-map_chapters', '-1'] as const;
 
+export interface SurfaceMotionTransform {
+  opacity: number;
+  pivotX: number;
+  pivotY: number;
+  translateX: number;
+  translateY: number;
+  scale: number;
+}
+
 export interface RgbaSurface {
   width: number;
   height: number;
@@ -40,6 +49,13 @@ export interface RgbaSurface {
   gpuSource?: unknown;
   /** Marks per-frame animated/ping-pong surfaces that should not be retained in LRU caches */
   volatile?: boolean;
+  /** Top-down offset inside full logical canvas when surface is tightly cropped */
+  offsetX?: number;
+  offsetY?: number;
+  fullWidth?: number;
+  fullHeight?: number;
+  /** GPU-applied block motion for static text surfaces */
+  motion?: SurfaceMotionTransform;
 }
 
 export type ColorSpaceTag = 'bt709' | 'bt601' | 'bt2020';

@@ -17,12 +17,14 @@ import type {
   TranslatedCue,
 } from '../core/types';
 import {
+  createSurfaceCanvas,
   cssColorWithAlpha,
   drawRoundedRectPath,
   drawStyledText,
   measureTextWithSpacing,
   setCanvasFont,
   type Canvas2DContextLike,
+  type SurfaceCanvas,
 } from './canvasBackend';
 import type { FontRegistry } from './FontRegistry';
 
@@ -809,7 +811,8 @@ function computePageMotionCacheKey(
   if (motionPreset === 'none') return 0;
 
   const isSteadyMidCue =
-    timelineMs - page.start > 600 && page.end - timelineMs > 600;
+    timelineMs - page.start > PAGE_ENTER_MS + 40 &&
+    page.end - timelineMs > PAGE_EXIT_MS + 40;
 
   if (motionPreset === 'fade-up' || motionPreset === 'pop') {
     return isSteadyMidCue
@@ -819,7 +822,7 @@ function computePageMotionCacheKey(
 
   if (motionPreset === 'word-pop') {
     const allWordsSettledOrFuture = page.words.every(
-      (w) => timelineMs < w.start || timelineMs - w.start > 600,
+      (w) => timelineMs < w.start || timelineMs - w.start > WORD_ENTER_MS + 40,
     );
     if (isSteadyMidCue && allWordsSettledOrFuture) {
       const visibleMask = page.words.map((w) => (timelineMs >= w.start ? '1' : '0')).join('');
@@ -974,6 +977,213 @@ export function describeCaptionOverlayCacheState(overlay: PlannedCaptionOverlay)
       bilingualText: b.bilingualText ?? null,
     })),
   };
+}
+
+let captionMeasureCanvas: SurfaceCanvas | null = null;
+function getCaptionMeasureCtx(): Canvas2DContextLike {
+  if (!captionMeasureCanvas) {
+    captionMeasureCanvas = createSurfaceCanvas(1, 1);
+  }
+  return captionMeasureCanvas.ctx;
+}
+
+export function isCaptionOverlayPerFrameAnimated(overlay: PlannedCaptionOverlay): boolean {
+  if (!overlay.enabled || !overlay.captions.enabled) return false;
+  const blocks = resolveCaptionOverlayBlocks(overlay);
+  if (blocks.length === 0) return false;
+  const ms = overlay.timelineMs;
+  return blocks.some((b) => {
+    if (b.motionPreset === 'none') return false;
+    const mk = computePageMotionCacheKey(b.motionPreset, b.page, ms);
+    return mk !== 0 && mk !== 'idle' && !String(mk).startsWith('steady');
+  });
+}
+
+export function computeCaptionOverlayBounds(
+  overlay: PlannedCaptionOverlay,
+  width: number,
+  height: number,
+  fonts?: FontRegistry,
+): { x: number; y: number; width: number; height: number } | null {
+  const blocks = resolveCaptionOverlayBlocks(overlay);
+  if (blocks.length === 0) return null;
+
+  const { captions, timelineMs: ms } = overlay;
+  const ctx = getCaptionMeasureCtx();
+  const resScale = height / 1080;
+
+  let globalMinX = Infinity;
+  let globalMinY = Infinity;
+  let globalMaxX = -Infinity;
+  let globalMaxY = -Infinity;
+
+  for (const block of blocks) {
+    const { page, preset, motionPreset, bilingualText } = block;
+    const placement = collectPlacement(block.layout, captions.template, width, height);
+    if (placement.opacity <= 0.002) continue;
+
+    let pageOpacity = 1;
+    let pageTranslateY = 0;
+    let pageScale = 1;
+    if (motionPreset === 'fade-up' || motionPreset === 'pop') {
+      const enter = easeOutCubic((ms - page.start) / PAGE_ENTER_MS);
+      const exit = clamp01((page.end - ms) / PAGE_EXIT_MS);
+      pageOpacity = Math.min(enter, exit);
+      if (motionPreset === 'fade-up') {
+        pageTranslateY = (1 - enter) * 18 * resScale;
+      } else {
+        const back = easeOutBack((ms - page.start) / PAGE_ENTER_MS);
+        pageScale = 0.78 + back * 0.22;
+      }
+    }
+    if (pageOpacity <= 0.002) continue;
+
+    const fontPx = resolveFontPx(preset, height);
+    const resolvedFont = fonts
+      ? fonts.resolveCanvasFontFamily(preset.fontFamily, preset.fontAssetId)
+      : preset.fontFamily;
+    const fontStyle =
+      preset.fontStyle === 'italic' || preset.fontStyle === 'oblique' ? preset.fontStyle : 'normal';
+    const letterSpacing = preset.letterSpacing ?? 0;
+
+    setCanvasFont(ctx, {
+      fontStyle,
+      fontWeight: clamp(preset.fontWeight || 400, 100, 1000),
+      fontSize: fontPx,
+      fontFamily: resolvedFont,
+      letterSpacing,
+    });
+
+    const curIdx = captionNeedsWordActiveState(preset) ? currentWordIndex(page, ms) : -1;
+    const { lines, lineHeightPx } = buildRenderedLineTokens(
+      ctx,
+      page,
+      preset,
+      fontPx,
+      placement.maxWidth,
+      curIdx,
+      motionPreset,
+      ms,
+    );
+
+    let bilingualH = 0;
+    let bilingualW = 0;
+    if (bilingualText) {
+      const bilingualFontPx =
+        captions.template === 'netflix'
+          ? 42 * resScale
+          : captions.template === 'tiktok'
+            ? 54 * resScale
+            : 40 * resScale;
+      bilingualH = bilingualFontPx * 1.25 + fontPx * 0.35;
+      setCanvasFont(ctx, {
+        fontWeight: 600,
+        fontSize: bilingualFontPx,
+        fontFamily: resolvedFont,
+      });
+      bilingualW = ctx.measureText(bilingualText).width + bilingualFontPx * 0.5;
+    }
+
+    const totalBlockH = lines.length * lineHeightPx + bilingualH;
+    const blockTopY =
+      placement.vertical === 'top'
+        ? placement.yAnchor
+        : placement.vertical === 'middle'
+          ? placement.yAnchor - totalBlockH / 2
+          : placement.yAnchor - totalBlockH;
+
+    const align = preset.textAlign ?? placement.horizontal;
+    const wordGap = fontPx * 0.2;
+
+    let minLeft = Infinity;
+    let maxRight = -Infinity;
+    for (let li = 0; li < lines.length; li += 1) {
+      const lineTokens = lines[li]!;
+      let lineW = 0;
+      for (let ti = 0; ti < lineTokens.length; ti += 1) {
+        const tok = lineTokens[ti]!;
+        const prev = ti > 0 ? lineTokens[ti - 1]!.word : undefined;
+        const needsGap =
+          ti > 0 &&
+          !preset.wholeLine &&
+          prev !== undefined &&
+          joinCaptionWords([prev, tok.word]) !== `${prev.text}${tok.word.text}`;
+        if (needsGap) lineW += wordGap;
+        lineW += tok.width + tok.boxPadX * 2;
+      }
+      const lineStart =
+        align === 'left'
+          ? placement.xCenter - placement.maxWidth / 2
+          : align === 'right'
+            ? placement.xCenter + placement.maxWidth / 2 - lineW
+            : placement.xCenter - lineW / 2;
+      if (lineStart < minLeft) minLeft = lineStart;
+      if (lineStart + lineW > maxRight) maxRight = lineStart + lineW;
+    }
+
+    if (bilingualW > 0) {
+      minLeft = Math.min(minLeft, placement.xCenter - bilingualW / 2);
+      maxRight = Math.max(maxRight, placement.xCenter + bilingualW / 2);
+    }
+    if (!Number.isFinite(minLeft) || !Number.isFinite(maxRight)) continue;
+
+    const textShadow = parseFirstCssShadow(preset.textShadow, preset.textShadowSize);
+    const boxShadow = parseFirstCssShadow(preset.boxShadow, preset.boxShadowSize);
+    const shadowBlur = Math.max(textShadow?.blur ?? 0, boxShadow?.blur ?? 0);
+    const shadowOffX = Math.max(Math.abs(textShadow?.offsetX ?? 0), Math.abs(boxShadow?.offsetX ?? 0));
+    const shadowOffY = Math.max(Math.abs(textShadow?.offsetY ?? 0), Math.abs(boxShadow?.offsetY ?? 0));
+    const strokeW = Math.max(0, (preset.strokeWidth ?? 0) * 0.5);
+    const borderW = Math.max(0, preset.boxBorderWidth ?? 0);
+
+    const padX = Math.max(48 * resScale, strokeW + borderW + shadowBlur * 2.5 + shadowOffX + fontPx * 0.45);
+    const padY = Math.max(40 * resScale, strokeW + borderW + shadowBlur * 2.5 + shadowOffY + fontPx * 0.45);
+
+    const lx0 = minLeft - padX;
+    const ly0 = blockTopY - padY;
+    const lx1 = maxRight + padX;
+    const ly1 = blockTopY + totalBlockH + padY;
+
+    const pivotX = placement.xCenter;
+    const pivotY = blockTopY + totalBlockH / 2;
+    const tokExtraScale =
+      motionPreset === 'word-pop' || motionPreset === 'karaoke-pulse' ? 1.12 : 1;
+    const scaleTotal = placement.scale * Math.max(1, pageScale) * tokExtraScale;
+    const rad = (placement.rotationDeg * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+
+    const corners: Array<[number, number]> = [
+      [lx0, ly0],
+      [lx1, ly0],
+      [lx0, ly1],
+      [lx1, ly1],
+    ];
+    for (const [cx, cy] of corners) {
+      const dx = (cx - pivotX) * scaleTotal;
+      const dy = (cy - pivotY) * scaleTotal;
+      const rx = pivotX + dx * cos - dy * sin;
+      const ry = pivotY + pageTranslateY + dx * sin + dy * cos;
+      if (rx < globalMinX) globalMinX = rx;
+      if (ry < globalMinY) globalMinY = ry;
+      if (rx > globalMaxX) globalMaxX = rx;
+      if (ry > globalMaxY) globalMaxY = ry;
+    }
+  }
+
+  if (!Number.isFinite(globalMinX) || globalMaxX <= 0 || globalMaxY <= 0) {
+    return null;
+  }
+  const x0 = Math.max(0, Math.floor(globalMinX / 32) * 32);
+  const y0 = Math.max(0, Math.floor(globalMinY / 32) * 32);
+  const x1 = Math.min(width, Math.ceil(globalMaxX / 32) * 32);
+  const y1 = Math.min(height, Math.ceil(globalMaxY / 32) * 32);
+  const cropW = Math.max(0, x1 - x0);
+  const cropH = Math.max(0, y1 - y0);
+  if (cropW <= 0 || cropH <= 0) return null;
+  if (cropW * cropH >= width * height * 0.78) {
+    return { x: 0, y: 0, width, height };
+  }
+  return { x: x0, y: y0, width: cropW, height: cropH };
 }
 
 export function renderCaptionsOverlayToContext(

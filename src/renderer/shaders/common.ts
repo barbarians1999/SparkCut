@@ -76,9 +76,19 @@ uniform vec2 u_dstSize;
 uniform int u_cover; // 0 = contain, 1 = cover
 uniform float u_overscan;
 uniform float u_straightAlpha; // 1.0 if raw texture is straight alpha, 0.0 if already premultiplied
+uniform vec4 u_subRectPx; // [ox, oy, sw, sh] top-down pixels inside full u_srcSize
+uniform vec2 u_motionPivot; // top-down pivot in u_srcSize space
+uniform vec2 u_motionTranslate; // top-down translate in u_srcSize space
+uniform float u_motionScale;
+uniform float u_motionOpacity;
 in vec2 v_texCoord;
 out vec4 fragColor;
 void main() {
+  float op = clamp(u_motionOpacity, 0.0, 1.0);
+  if (op <= 0.002) {
+    fragColor = vec4(0.0);
+    return;
+  }
   vec2 dstPx = v_texCoord * u_dstSize;
   float scale = u_cover == 1
     ? max(u_dstSize.x / max(u_srcSize.x, 1.0), u_dstSize.y / max(u_srcSize.y, 1.0))
@@ -91,11 +101,22 @@ void main() {
     fragColor = vec4(0.0);
     return;
   }
-  vec4 c = texture(u_input, srcUv);
+  vec2 logicalPx = vec2(srcUv.x * u_srcSize.x, (1.0 - srcUv.y) * u_srcSize.y);
+  float ms = abs(u_motionScale) > 0.0001 ? u_motionScale : 1.0;
+  vec2 srcPx = u_motionPivot + (logicalPx - u_motionPivot - u_motionTranslate) / ms;
+  vec2 subUv = vec2(
+    (srcPx.x - u_subRectPx.x) / max(u_subRectPx.z, 1.0),
+    1.0 - (srcPx.y - u_subRectPx.y) / max(u_subRectPx.w, 1.0)
+  );
+  if (subUv.x < 0.0 || subUv.x > 1.0 || subUv.y < 0.0 || subUv.y > 1.0) {
+    fragColor = vec4(0.0);
+    return;
+  }
+  vec4 c = texture(u_input, subUv);
   if (u_straightAlpha > 0.5) {
     c.rgb *= c.a;
   }
-  fragColor = c;
+  fragColor = c * op;
 }`;
 
 /**

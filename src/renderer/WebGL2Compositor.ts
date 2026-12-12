@@ -220,7 +220,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
   private programs = new Map<string, WebGLProgram>();
   private failedPrograms = new Map<string, Error>();
   private lutTextures = new Map<Float32Array, WebGLTexture>();
-  private uploadedSurfaceCache = new Map<RgbaSurface, UploadedSurfaceEntry>();
+  private uploadedSurfaceCache = new Map<object, UploadedSurfaceEntry>();
   private freeNv12Textures = new Map<string, PooledNv12Textures[]>();
   private inUseNv12Textures = new Set<PooledNv12Textures>();
   private pooledNv12Count = 0;
@@ -451,7 +451,8 @@ export class WebGL2Compositor implements UnifiedCompositor {
 
     if (cacheable) {
       const dataRef = gpuSrc ?? surface.data;
-      const hit = this.uploadedSurfaceCache.get(surface);
+      const cacheObj = (gpuSrc as object | undefined) ?? surface.data;
+      const hit = this.uploadedSurfaceCache.get(cacheObj);
       if (
         hit &&
         hit.width === w &&
@@ -459,12 +460,12 @@ export class WebGL2Compositor implements UnifiedCompositor {
         hit.premultiplied === premul &&
         hit.dataRef === dataRef
       ) {
-        this.uploadedSurfaceCache.delete(surface);
-        this.uploadedSurfaceCache.set(surface, hit);
+        this.uploadedSurfaceCache.delete(cacheObj);
+        this.uploadedSurfaceCache.set(cacheObj, hit);
         return { tex: hit.tex, release: () => {} };
       }
       if (hit) {
-        this.uploadedSurfaceCache.delete(surface);
+        this.uploadedSurfaceCache.delete(cacheObj);
         gl.deleteTexture(hit.tex);
       }
       const tex = gl.createTexture();
@@ -489,7 +490,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
             : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
       }
-      this.uploadedSurfaceCache.set(surface, {
+      this.uploadedSurfaceCache.set(cacheObj, {
         tex,
         width: w,
         height: h,
@@ -860,6 +861,38 @@ export class WebGL2Compositor implements UnifiedCompositor {
     }
   }
 
+  private setFitPlaceUniforms(
+    prog: WebGLProgram,
+    surface: RgbaSurface,
+    dstWidth: number,
+    dstHeight: number,
+    cover: boolean,
+    overscan: number,
+  ): void {
+    const fullW = surface.fullWidth ?? surface.width;
+    const fullH = surface.fullHeight ?? surface.height;
+    this.setIntUniform(prog, 'u_input', 0);
+    this.setUniform(prog, 'u_srcSize', [fullW, fullH]);
+    this.setUniform(prog, 'u_dstSize', [dstWidth, dstHeight]);
+    this.setIntUniform(prog, 'u_cover', cover ? 1 : 0);
+    this.setUniform(prog, 'u_overscan', overscan);
+    this.setUniform(prog, 'u_straightAlpha', surface.premultiplied ? 0 : 1);
+    this.setUniform(prog, 'u_subRectPx', [
+      surface.offsetX ?? 0,
+      surface.offsetY ?? 0,
+      surface.width,
+      surface.height,
+    ]);
+    const motion = surface.motion;
+    this.setUniform(prog, 'u_motionPivot', [motion?.pivotX ?? 0, motion?.pivotY ?? 0]);
+    this.setUniform(prog, 'u_motionTranslate', [
+      motion?.translateX ?? 0,
+      motion?.translateY ?? 0,
+    ]);
+    this.setUniform(prog, 'u_motionScale', motion?.scale ?? 1);
+    this.setUniform(prog, 'u_motionOpacity', motion?.opacity ?? 1);
+  }
+
   private uploadCpuContentToTarget(
     surface: RgbaSurface,
     width: number,
@@ -872,12 +905,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
       this.drawFullscreenPass(target, FIT_PLACE_FRAG, width, height, (prog) => {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, texEntry.tex);
-        this.setIntUniform(prog, 'u_input', 0);
-        this.setUniform(prog, 'u_srcSize', [width, height]);
-        this.setUniform(prog, 'u_dstSize', [width, height]);
-        this.setIntUniform(prog, 'u_cover', 0);
-        this.setUniform(prog, 'u_overscan', 1);
-        this.setUniform(prog, 'u_straightAlpha', surface.premultiplied ? 0 : 1);
+        this.setFitPlaceUniforms(prog, surface, width, height, false, 1);
       });
       return target;
     } catch (err) {
@@ -956,17 +984,11 @@ export class WebGL2Compositor implements UnifiedCompositor {
       } else {
         const uploaded = this.uploadSurface(surface, resolved.cacheable);
         rgbaTex = uploaded;
-        const straightFlag = surface.premultiplied ? 0 : 1;
         drawPlace = (target, cover, overscan) => {
           this.drawFullscreenPass(target, FIT_PLACE_FRAG, width, height, (prog) => {
             gl.activeTexture(gl.TEXTURE0);
             gl.bindTexture(gl.TEXTURE_2D, uploaded.tex);
-            this.setIntUniform(prog, 'u_input', 0);
-            this.setUniform(prog, 'u_srcSize', [surface.width, surface.height]);
-            this.setUniform(prog, 'u_dstSize', [width, height]);
-            this.setIntUniform(prog, 'u_cover', cover ? 1 : 0);
-            this.setUniform(prog, 'u_overscan', overscan);
-            this.setUniform(prog, 'u_straightAlpha', straightFlag);
+            this.setFitPlaceUniforms(prog, surface, width, height, cover, overscan);
           });
         };
       }
@@ -1364,34 +1386,23 @@ export class WebGL2Compositor implements UnifiedCompositor {
     width: number,
     height: number,
   ): void {
-    const { gl, pool } = this.assertReady();
+    if (surface.motion && surface.motion.opacity <= 0.002) return;
+    const { gl } = this.assertReady();
     const texEntry = this.uploadSurface(surface, !surface.volatile);
-    const placed = pool.acquireTarget(width, height);
     try {
-      this.drawFullscreenPass(placed, FIT_PLACE_FRAG, width, height, (prog) => {
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, texEntry.tex);
-        this.setIntUniform(prog, 'u_input', 0);
-        this.setUniform(prog, 'u_srcSize', [surface.width, surface.height]);
-        this.setUniform(prog, 'u_dstSize', [width, height]);
-        this.setIntUniform(prog, 'u_cover', 0);
-        this.setUniform(prog, 'u_overscan', 1);
-        this.setUniform(prog, 'u_straightAlpha', surface.premultiplied ? 0 : 1);
-      });
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.masterTarget!.fb);
       gl.viewport(0, 0, width, height);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      const prog = this.getProgram(PASSTHROUGH_FRAG, false);
+      const prog = this.getProgram(FIT_PLACE_FRAG, false);
       gl.useProgram(prog);
       this.bindFullscreenQuad(prog);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, placed.tex);
-      this.setIntUniform(prog, 'u_input', 0);
+      gl.bindTexture(gl.TEXTURE_2D, texEntry.tex);
+      this.setFitPlaceUniforms(prog, surface, width, height, false, 1);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       gl.disable(gl.BLEND);
     } finally {
-      pool.releaseTarget(placed);
       texEntry.release();
     }
   }
@@ -1730,12 +1741,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
       this.drawFullscreenPass(this.masterTarget, FIT_PLACE_FRAG, width, height, (prog) => {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, texEntry.tex);
-        this.setIntUniform(prog, 'u_input', 0);
-        this.setUniform(prog, 'u_srcSize', [surface.width, surface.height]);
-        this.setUniform(prog, 'u_dstSize', [width, height]);
-        this.setIntUniform(prog, 'u_cover', 0);
-        this.setUniform(prog, 'u_overscan', 1);
-        this.setUniform(prog, 'u_straightAlpha', surface.premultiplied ? 0 : 1);
+        this.setFitPlaceUniforms(prog, surface, width, height, false, 1);
       });
     } finally {
       texEntry.release();
