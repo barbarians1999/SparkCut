@@ -10,6 +10,7 @@ import type {
   PlannedLayer,
   PlannedWatermark,
   RgbaSurface,
+  SurfaceMotionTransform,
 } from '../core/contracts';
 import {
   createSurfaceCanvas,
@@ -31,7 +32,9 @@ import {
 import { FontRegistry, sharedFontRegistry } from './FontRegistry';
 import { renderPaperBackgroundToContext } from './paperBackgrounds';
 import {
+  canOffloadTextMotionToGpu,
   computeTextAnimationState,
+  computeTextGpuSurfaceMotion,
   computeTextLayerBounds,
   renderSvgLayerToContext,
   renderTextLayerToContext,
@@ -46,6 +49,40 @@ export interface LayerTextureProviderOptions {
   maxCacheEntries?: number;
   maxCacheBytes?: number;
   fontRegistry?: FontRegistry;
+}
+
+function wrapSurfaceWithMotion(
+  base: RgbaSurface,
+  motion: SurfaceMotionTransform,
+): RgbaSurface {
+  const wrapped = {
+    width: base.width,
+    height: base.height,
+    premultiplied: base.premultiplied,
+    ...(base.gpuSource !== undefined ? { gpuSource: base.gpuSource } : {}),
+    ...(base.offsetX !== undefined ? { offsetX: base.offsetX } : {}),
+    ...(base.offsetY !== undefined ? { offsetY: base.offsetY } : {}),
+    ...(base.fullWidth !== undefined ? { fullWidth: base.fullWidth } : {}),
+    ...(base.fullHeight !== undefined ? { fullHeight: base.fullHeight } : {}),
+    motion,
+  } as RgbaSurface;
+  Object.defineProperty(wrapped, 'data', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      return base.data;
+    },
+  });
+  return wrapped;
+}
+
+function isIdentityMotion(motion: SurfaceMotionTransform): boolean {
+  return (
+    Math.abs(motion.opacity - 1) < 1e-4 &&
+    Math.abs(motion.scale - 1) < 1e-4 &&
+    Math.abs(motion.translateX) < 1e-3 &&
+    Math.abs(motion.translateY) < 1e-3
+  );
 }
 
 interface CacheEntry {
@@ -297,7 +334,8 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
         isAnimated: isCaptionOverlayPerFrameAnimated(layer),
       };
     }
-    const frameKey = effectiveFrameKeyForLayer(layer, this.fps);
+    const offloadedText = canOffloadTextMotionToGpu(layer);
+    const frameKey = offloadedText ? 0 : effectiveFrameKeyForLayer(layer, this.fps);
     const propHash = stableHashString(
       canonicalStringify({
         kind: layer.kind,
@@ -310,7 +348,7 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
     );
     return {
       key: `${layer.itemId}:${width}x${height}:${frameKey}:${propHash}`,
-      isAnimated: frameKey !== 0 && frameKey !== -1,
+      isAnimated: !offloadedText && frameKey !== 0 && frameKey !== -1,
     };
   }
 
@@ -351,14 +389,6 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
   ): Promise<RgbaSurface> {
     const w = Math.max(1, Math.round(width));
     const h = Math.max(1, Math.round(height));
-    const { key: cacheKey, isAnimated } = this.describeCacheKey(layer, w, h);
-    if (!isAnimated) {
-      const cached = this.getCached(cacheKey);
-      if (cached) return cached;
-    }
-
-    await this.ensureLayerFonts(layer);
-
     const layerFps =
       !isPlannedWatermark(layer) &&
       !isPlannedCaptionOverlay(layer) &&
@@ -366,6 +396,25 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
       layer.props.fps > 0
         ? layer.props.fps
         : this.fps;
+
+    const isGpuOffloadedText =
+      !isPlannedWatermark(layer) &&
+      !isPlannedCaptionOverlay(layer) &&
+      canOffloadTextMotionToGpu(layer);
+
+    const { key: cacheKey, isAnimated } = this.describeCacheKey(layer, w, h);
+    if (!isAnimated) {
+      const cached = this.getCached(cacheKey);
+      if (cached) {
+        if (isGpuOffloadedText) {
+          const motion = computeTextGpuSurfaceMotion(layer, w, h, layerFps, this.fonts);
+          return isIdentityMotion(motion) ? cached : wrapSurfaceWithMotion(cached, motion);
+        }
+        return cached;
+      }
+    }
+
+    await this.ensureLayerFonts(layer);
 
     let cropBounds: { x: number; y: number; width: number; height: number } | null = {
       x: 0,
@@ -378,7 +427,14 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
       cropBounds = computeCaptionOverlayBounds(layer, w, h, this.fonts);
     } else if (!isPlannedWatermark(layer)) {
       if (layer.kind === 'text') {
-        cropBounds = computeTextLayerBounds(layer, w, h, layerFps, this.fonts);
+        cropBounds = computeTextLayerBounds(
+          layer,
+          w,
+          h,
+          layerFps,
+          this.fonts,
+          isGpuOffloadedText ? { skipBlockMotion: true } : undefined,
+        );
       } else if (layer.kind === 'captions' && layer.props?.captions) {
         const captions = layer.props.captions as PlannedCaptionOverlay['captions'];
         inlineCaptionOverlay = {
@@ -447,7 +503,15 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
             renderVectorShapeToContext(ctx, shape, w, h, layer.quantizedLocalFrame, layerFps);
           }
         } else if (layer.kind === 'text') {
-          renderTextLayerToContext(ctx, layer, w, h, layerFps, this.fonts);
+          renderTextLayerToContext(
+            ctx,
+            layer,
+            w,
+            h,
+            layerFps,
+            this.fonts,
+            isGpuOffloadedText ? { skipBlockMotion: true } : undefined,
+          );
         } else if (layer.kind === 'svg') {
           await renderSvgLayerToContext(ctx, layer, w, h);
         } else if (layer.kind === 'motion-graphic') {
@@ -491,8 +555,12 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
     }
     if (isAnimated) {
       surface.volatile = true;
-    } else {
-      this.putCached(cacheKey, surface);
+      return surface;
+    }
+    this.putCached(cacheKey, surface);
+    if (isGpuOffloadedText) {
+      const motion = computeTextGpuSurfaceMotion(layer, w, h, layerFps, this.fonts);
+      return isIdentityMotion(motion) ? surface : wrapSurfaceWithMotion(surface, motion);
     }
     return surface;
   }

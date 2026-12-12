@@ -351,6 +351,50 @@ async function main(): Promise<void> {
   );
   assert(capParity.meanPerChannelDelta <= 1.0, `Cropped caption parity MAE=${capParity.meanPerChannelDelta}`);
 
+  // 6. GPU-offloaded simple text entrance/exit animations draw once on CPU & share pixel buffer
+  console.log('=== [6/6] Verifying GPU-offloaded simple text motions draw once & match CPU parity ===');
+  const offloadMotions: TextEntrance[] = [
+    'fade',
+    'scale',
+    'slide-up',
+    'slide-down',
+    'slide-left',
+    'slide-right',
+    'spring',
+  ];
+  for (const kind of offloadMotions) {
+    const p = new DefaultLayerTextureProvider({ fps: FPS });
+    const l0 = makeTextLayer(kind, 5);
+    l0.itemId = `gpu-text-${kind}`;
+    l0.props = { text: `显卡变换-${kind}`, fontSize: 64, color: '#ffffff', entrance: kind, exit: kind, entranceFrames: 12, exitFrames: 12, durationInFrames: 150 };
+    const lHoldA = { ...l0, localFrame: 50, quantizedLocalFrame: 50 };
+    const lHoldB = { ...l0, localFrame: 80, quantizedLocalFrame: 80 };
+    const lExit = { ...l0, localFrame: 144, quantizedLocalFrame: 144 };
+
+    const sEnt = await p.getLayerSurface(l0, hdW, hdH);
+    const sHold1 = await p.getLayerSurface(lHoldA, hdW, hdH);
+    const sHold2 = await p.getLayerSurface(lHoldB, hdW, hdH);
+    const sExit = await p.getLayerSurface(lExit, hdW, hdH);
+
+    assert(sHold1 === sHold2, `${kind}: hold frames should share exact surface instance`);
+    assert(sEnt !== sHold1 && sExit !== sHold1, `${kind}: entrance/exit should wrap with per-frame motion`);
+    assert(sEnt.volatile !== true && sExit.volatile !== true, `${kind}: offloaded motion should not be volatile`);
+    assert(sEnt.data === sHold1.data && sExit.data === sHold1.data, `${kind}: entrance/hold/exit should share single CPU-rasterized pixel buffer`);
+    assert(Boolean(sEnt.motion) && Boolean(sExit.motion), `${kind}: entrance/exit should attach surface.motion`);
+
+    for (const [label, checkLayer, surf] of [
+      ['entrance', l0, sEnt],
+      ['exit', lExit, sExit],
+    ] as const) {
+      const refC = createSurfaceCanvas(hdW, hdH);
+      renderTextLayerToContext(refC.ctx, checkLayer, hdW, hdH, FPS);
+      const placed = placeSurfaceIntoFloatBuffer(surf, hdW, hdH, 'contain', 1);
+      const refPlaced = placeSurfaceIntoFloatBuffer(refC.toRgbaSurface(), hdW, hdH, 'contain', 1);
+      const m = computePixelParityMetrics(toRgbaBytes(placed.data), toRgbaBytes(refPlaced.data), hdW, hdH);
+      assert(m.meanPerChannelDelta <= 1.5, `${kind} ${label} GPU offload parity MAE=${m.meanPerChannelDelta}`);
+    }
+  }
+
   console.log('PASS: verify-layer-animation-hold.regression succeeded.');
 }
 

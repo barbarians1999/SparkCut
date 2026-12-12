@@ -9,7 +9,7 @@ import {
   TITLE_ANIMATIONS,
   VECTOR_SHAPE_DEFAULTS,
 } from '../core/catalogs';
-import type { PlannedLayer, PlannedWatermark } from '../core/contracts';
+import type { PlannedLayer, PlannedWatermark, SurfaceMotionTransform } from '../core/contracts';
 import type {
   AccentBarPosition,
   TextAnchor,
@@ -501,9 +501,10 @@ function measureTextLayout(
   height: number,
   fps: number,
   fonts?: FontRegistry,
+  styleInput?: ReturnType<typeof resolveTextStyle>,
 ): MeasuredTextLayout {
   const props = layer.props ?? {};
-  const style = resolveTextStyle(props, fonts);
+  const style = styleInput ?? resolveTextStyle(props, fonts);
   const dw = layer.width && layer.width > 0 ? layer.width : 1920;
   const dh = layer.height && layer.height > 0 ? layer.height : 1080;
   const fitScale = Math.min(width / dw, height / dh);
@@ -664,6 +665,52 @@ export function computeTextLayerBounds(
   return { x: x0, y: y0, width: cropW, height: cropH };
 }
 
+const GPU_OFFLOADABLE_TEXT_MOTIONS = new Set<TextEntrance>([
+  'none',
+  'fade',
+  'scale',
+  'slide-up',
+  'slide-down',
+  'slide-left',
+  'slide-right',
+  'spring',
+]);
+
+export function canOffloadTextMotionToGpu(
+  layer: PlannedLayer,
+  styleInput?: ReturnType<typeof resolveTextStyle>,
+): boolean {
+  if (layer.kind !== 'text') return false;
+  const style = styleInput ?? resolveTextStyle(layer.props ?? {});
+  if (style.entrance === 'none' && style.exit === 'none') return false;
+  if (
+    !GPU_OFFLOADABLE_TEXT_MOTIONS.has(style.entrance) ||
+    !GPU_OFFLOADABLE_TEXT_MOTIONS.has(style.exit)
+  ) {
+    return false;
+  }
+  return !style.strikeAnimated && !style.highlightAnimated && style.underlineMode === 'none';
+}
+
+export function computeTextGpuSurfaceMotion(
+  layer: PlannedLayer,
+  width: number,
+  height: number,
+  fps: number,
+  fonts?: FontRegistry,
+  styleInput?: ReturnType<typeof resolveTextStyle>,
+): SurfaceMotionTransform {
+  const m = measureTextLayout(getTextMeasureCtx(), layer, width, height, fps, fonts, styleInput);
+  return {
+    opacity: m.totalOpacity,
+    pivotX: m.originOffX + (m.boxX + m.boxW / 2) * m.fitScale,
+    pivotY: m.originOffY + (m.boxY + m.boxH / 2) * m.fitScale,
+    translateX: m.combinedTx * m.fitScale,
+    translateY: m.combinedTy * m.fitScale,
+    scale: m.combinedScale,
+  };
+}
+
 export function renderTextLayerToContext(
   ctx: Canvas2DContextLike,
   layer: PlannedLayer,
@@ -671,6 +718,7 @@ export function renderTextLayerToContext(
   height: number,
   fps: number,
   fonts?: FontRegistry,
+  options?: { skipBlockMotion?: boolean },
 ): void {
   const m = measureTextLayout(ctx, layer, width, height, fps, fonts);
   const {
@@ -701,7 +749,8 @@ export function renderTextLayerToContext(
     combinedBlur,
   } = m;
 
-  if (totalOpacity <= 0.002) {
+  const skipMotion = options?.skipBlockMotion === true;
+  if (!skipMotion && totalOpacity <= 0.002) {
     return;
   }
 
@@ -709,22 +758,24 @@ export function renderTextLayerToContext(
   ctx.translate(originOffX, originOffY);
   ctx.scale(fitScale, fitScale);
 
-  ctx.globalAlpha *= totalOpacity;
-  const centerX = boxX + boxW / 2;
-  const centerY = boxY + boxH / 2;
-  ctx.translate(centerX + combinedTx, centerY + combinedTy);
-  ctx.scale(combinedScale, combinedScale);
-  ctx.translate(-centerX, -centerY);
+  if (!skipMotion) {
+    ctx.globalAlpha *= totalOpacity;
+    const centerX = boxX + boxW / 2;
+    const centerY = boxY + boxH / 2;
+    ctx.translate(centerX + combinedTx, centerY + combinedTy);
+    ctx.scale(combinedScale, combinedScale);
+    ctx.translate(-centerX, -centerY);
 
-  if (combinedBlur > 0.25 && 'filter' in ctx) {
-    (ctx as unknown as { filter: string }).filter = `blur(${combinedBlur.toFixed(1)}px)`;
-  }
+    if (combinedBlur > 0.25 && 'filter' in ctx) {
+      (ctx as unknown as { filter: string }).filter = `blur(${combinedBlur.toFixed(1)}px)`;
+    }
 
-  if (combinedClipRight > 0.01) {
-    const visibleW = Math.max(0, boxW * (1 - combinedClipRight / 100));
-    ctx.beginPath();
-    ctx.rect(boxX - 24, boxY - 24, visibleW + 48, boxH + 48);
-    ctx.clip();
+    if (combinedClipRight > 0.01) {
+      const visibleW = Math.max(0, boxW * (1 - combinedClipRight / 100));
+      ctx.beginPath();
+      ctx.rect(boxX - 24, boxY - 24, visibleW + 48, boxH + 48);
+      ctx.clip();
+    }
   }
 
   // Card background + shadow + accent bar
