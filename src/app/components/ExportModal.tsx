@@ -297,6 +297,7 @@ export function ExportModal({
               fps: prev?.fps ?? fps,
               outputPath: ev.outputPath ?? prev?.outputPath ?? '',
               renderBackend: ev.renderBackend ?? prev?.renderBackend,
+              fallbackReason: ev.fallbackReason ?? prev?.fallbackReason,
               bytes: ev.bytes ?? prev?.bytes,
               error: ev.error ?? prev?.error,
               videoCodecUsed: prev?.videoCodecUsed,
@@ -1413,6 +1414,11 @@ export function ExportModal({
                       {jobState.renderBackend === 'cpu-fallback'
                         ? tt('画面合成: 处理器兼容模式', 'Renderer: Compatibility Mode')
                         : tt('画面合成: 显卡加速就绪', 'Renderer: Graphics Ready')}
+                    </span>
+                  )}
+                  {jobState.fallbackReason?.startsWith('cpu-assist') && (
+                    <span title={jobState.fallbackReason}>
+                      {tt('部分画面由处理器补算（其余仍为显卡）', 'Some layers CPU-assisted (rest on GPU)')}
                     </span>
                   )}
                   {jobState.videoCodecUsed && (

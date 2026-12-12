@@ -34,6 +34,11 @@ export interface TexturePoolOptions {
   maxEntries?: number;
 }
 
+export interface TexturePoolInUseSnapshot {
+  readonly targets: ReadonlySet<PooledTarget>;
+  readonly textures: ReadonlySet<PooledTexture>;
+}
+
 const DEFAULT_MAX_POOLED_BYTES = 256 * 1024 * 1024; // 256 MB
 const DEFAULT_MAX_ENTRIES = 64;
 
@@ -185,6 +190,24 @@ export class TexturePool {
     this.pooledBytes += entry.bytes;
     this.pooledCount += 1;
     this.evictIfNeeded();
+  }
+
+  captureInUse(): TexturePoolInUseSnapshot {
+    return {
+      targets: new Set(this.inUseTargets),
+      textures: new Set(this.inUseTextures),
+    };
+  }
+
+  releaseAcquiredSince(snapshot: TexturePoolInUseSnapshot): void {
+    const leakedTargets = [...this.inUseTargets].filter((t) => !snapshot.targets.has(t));
+    for (const t of leakedTargets) {
+      this.releaseTarget(t);
+    }
+    const leakedTextures = [...this.inUseTextures].filter((t) => !snapshot.textures.has(t));
+    for (const tx of leakedTextures) {
+      this.releaseTexture(tx);
+    }
   }
 
   private evictIfNeeded(): void {

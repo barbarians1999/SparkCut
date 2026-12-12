@@ -199,6 +199,11 @@ export function ExportHistoryModal({ open, projectId, onClose }: ExportHistoryMo
                           <strong style={{ fontSize: 12.5 }}>{formatCodecLabel(rec)}</strong>
                           <span className="zrjd-badge">{formatStatusLabel(rec.status)}</span>
                           {renderMode && <span className="zrjd-badge">{renderMode}</span>}
+                          {rec.fallbackReason?.startsWith('cpu-assist') && (
+                            <span className="zrjd-badge" title={rec.fallbackReason}>
+                              {tt('部分画面由处理器补算', 'Some layers CPU-assisted')}
+                            </span>
+                          )}
                         </div>
                         <div
                           style={{

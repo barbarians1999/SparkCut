@@ -157,6 +157,26 @@ const PBO_RING_SIZE = 3;
 const MAX_POOLED_NV12_TEXTURES = 16;
 const ASYNC_READBACK_TIMEOUT_MS = 10_000;
 const MAX_UPLOADED_SURFACE_CACHE = 24;
+export interface CpuLayerAssist {
+  renderLayerContent(
+    layer: PlannedLayer,
+    width: number,
+    height: number,
+    fps: number,
+    textures: LayerTextureProvider,
+    videoPool: VideoDecodePool,
+  ): Promise<RgbaSurface>;
+  renderTransitionContent(
+    tr: PlannedTransition,
+    width: number,
+    height: number,
+    fps: number,
+    frame: number,
+    textures: LayerTextureProvider,
+    videoPool: VideoDecodePool,
+  ): Promise<RgbaSurface>;
+}
+
 const EMPTY_MASK_SURFACE: RgbaSurface = {
   width: 1,
   height: 1,
@@ -173,6 +193,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
   private projBufW = 0;
   private projBufH = 0;
   private programs = new Map<string, WebGLProgram>();
+  private failedPrograms = new Map<string, Error>();
   private lutTextures = new Map<Float32Array, WebGLTexture>();
   private uploadedSurfaceCache = new Map<RgbaSurface, UploadedSurfaceEntry>();
   private freeNv12Textures = new Map<string, PooledNv12Textures[]>();
@@ -192,6 +213,20 @@ export class WebGL2Compositor implements UnifiedCompositor {
   private pboNextSlot = 0;
   private lastRenderedTransparent = false;
   private onContextLostBound: ((e: Event) => void) | null = null;
+  private cpuAssist: CpuLayerAssist | null = null;
+  private simulatedLayerFailureKinds = new Set<string>();
+  private assistState = new Map<string, { failures: number; stickyUntil: number; reason: string }>();
+  private frameSeq = 0;
+  private frameAssistCount = 0;
+  private frameAssistReasons: string[] = [];
+
+  setCpuAssist(assist: CpuLayerAssist | null): void {
+    this.cpuAssist = assist;
+  }
+
+  setSimulatedLayerFailureKinds(kinds: readonly string[]): void {
+    this.simulatedLayerFailureKinds = new Set(kinds.map((k) => k.trim()).filter(Boolean));
+  }
 
   get isContextLost(): boolean {
     return this.contextLost || Boolean(this.gl?.isContextLost());
@@ -294,6 +329,8 @@ export class WebGL2Compositor implements UnifiedCompositor {
   private getProgram(frag: string, projective = false): WebGLProgram {
     const { gl } = this.assertReady();
     const key = `${projective ? 'proj' : 'quad'}:${frag}`;
+    const cachedErr = this.failedPrograms.get(key);
+    if (cachedErr) throw cachedErr;
     let prog = this.programs.get(key);
     if (!prog) {
       const is300 = /^\s*#version\s+300\s+es/.test(frag);
@@ -302,7 +339,13 @@ export class WebGL2Compositor implements UnifiedCompositor {
         : is300
           ? VERTEX_300
           : VERTEX_100;
-      prog = linkProgram(gl, vs, frag);
+      try {
+        prog = linkProgram(gl, vs, frag);
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.failedPrograms.set(key, error);
+        throw error;
+      }
       this.programs.set(key, prog);
     }
     return prog;
@@ -760,6 +803,48 @@ export class WebGL2Compositor implements UnifiedCompositor {
     }
   }
 
+  private recordFrameAssist(key: string, err: unknown, incrementFailures: boolean): void {
+    const msg = (err instanceof Error ? err.message : String(err)).slice(0, 120);
+    if (incrementFailures) {
+      const prev = this.assistState.get(key);
+      const failures = (prev?.failures ?? 0) + 1;
+      const stickyUntil = failures >= 3 ? Infinity : this.frameSeq + 300;
+      this.assistState.set(key, { failures, stickyUntil, reason: msg });
+    }
+    this.frameAssistCount += 1;
+    if (this.frameAssistReasons.length < 3 && !this.frameAssistReasons.includes(msg)) {
+      this.frameAssistReasons.push(msg);
+    }
+  }
+
+  private uploadCpuContentToTarget(
+    surface: RgbaSurface,
+    width: number,
+    height: number,
+  ): PooledTarget {
+    const { gl, pool } = this.assertReady();
+    const texEntry = this.uploadSurface(surface, false);
+    const target = pool.acquireTarget(width, height);
+    try {
+      this.drawFullscreenPass(target, FIT_PLACE_FRAG, width, height, (prog) => {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texEntry.tex);
+        this.setIntUniform(prog, 'u_input', 0);
+        this.setUniform(prog, 'u_srcSize', [width, height]);
+        this.setUniform(prog, 'u_dstSize', [width, height]);
+        this.setIntUniform(prog, 'u_cover', 0);
+        this.setUniform(prog, 'u_overscan', 1);
+        this.setUniform(prog, 'u_straightAlpha', surface.premultiplied ? 0 : 1);
+      });
+      return target;
+    } catch (err) {
+      pool.releaseTarget(target);
+      throw err;
+    } finally {
+      texEntry.release();
+    }
+  }
+
   private async renderLayerToTarget(
     layer: PlannedLayer,
     width: number,
@@ -770,6 +855,9 @@ export class WebGL2Compositor implements UnifiedCompositor {
     prefetchedSurfaces?: ReadonlyMap<PlannedLayer, ResolvedLayerSurface>,
     prefetchedMasks?: ReadonlyMap<PlannedLayer, RgbaSurface | null>,
   ): Promise<PooledTarget> {
+    if (this.simulatedLayerFailureKinds.has(layer.kind)) {
+      throw new Error(`simulated GPU layer failure (${layer.kind})`);
+    }
     const { gl, pool } = this.assertReady();
     let currentTarget: PooledTarget;
     const seqChildPlan =
@@ -1287,6 +1375,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
       ];
       const prefetchedSurfaces = new Map<PlannedLayer, ResolvedLayerSurface>();
       const prefetchedMasks = new Map<PlannedLayer, RgbaSurface | null>();
+      const prefetchErrors = new Map<PlannedLayer, unknown>();
       const prefetchTasks: Array<Promise<void>> = [];
 
       for (const layer of allLayers) {
@@ -1297,6 +1386,9 @@ export class WebGL2Compositor implements UnifiedCompositor {
             this.resolveLayerSurface(layer, width, height, plan.fps, textures, videoPool).then(
               (resolved) => {
                 prefetchedSurfaces.set(layer, resolved);
+              },
+              (err) => {
+                if (!prefetchErrors.has(layer)) prefetchErrors.set(layer, err);
               },
             ),
           );
@@ -1310,9 +1402,14 @@ export class WebGL2Compositor implements UnifiedCompositor {
               height,
               textures,
               videoPool,
-            ).then((maskSurf) => {
-              prefetchedMasks.set(layer, maskSurf);
-            }),
+            ).then(
+              (maskSurf) => {
+                prefetchedMasks.set(layer, maskSurf);
+              },
+              (err) => {
+                if (!prefetchErrors.has(layer)) prefetchErrors.set(layer, err);
+              },
+            ),
           );
         }
       }
@@ -1370,33 +1467,135 @@ export class WebGL2Compositor implements UnifiedCompositor {
 
       for (const op of ops) {
         if (op.kind === 'layer') {
-          const layerTarget = await this.renderLayerToTarget(
-            op.layer,
-            width,
-            height,
-            plan.fps,
-            textures,
-            videoPool,
-            prefetchedSurfaces,
-            prefetchedMasks,
-          );
+          const key = op.layer.itemId;
+          const sticky = this.assistState.get(key);
+          const prefetchErr = prefetchErrors.get(op.layer);
+          let layerTarget: PooledTarget;
+          if (prefetchErr !== undefined || (sticky && this.frameSeq < sticky.stickyUntil)) {
+            if (this.isContextLost || !this.cpuAssist) {
+              throw prefetchErr ?? new Error(sticky?.reason ?? 'GPU layer assist unavailable');
+            }
+            const reasonSrc = prefetchErr ?? sticky!.reason;
+            try {
+              const surf = await this.cpuAssist.renderLayerContent(
+                op.layer,
+                width,
+                height,
+                plan.fps,
+                textures,
+                videoPool,
+              );
+              layerTarget = this.uploadCpuContentToTarget(surf, width, height);
+              this.recordFrameAssist(key, reasonSrc, prefetchErr !== undefined);
+            } catch {
+              throw prefetchErr ?? new Error(sticky?.reason ?? 'CPU layer assist failed');
+            }
+          } else {
+            const snap = pool.captureInUse();
+            const nv12Snap = new Set(this.inUseNv12Textures);
+            try {
+              layerTarget = await this.renderLayerToTarget(
+                op.layer,
+                width,
+                height,
+                plan.fps,
+                textures,
+                videoPool,
+                prefetchedSurfaces,
+                prefetchedMasks,
+              );
+            } catch (gpuErr) {
+              if (this.isContextLost || !this.cpuAssist) throw gpuErr;
+              pool.releaseAcquiredSince(snap);
+              for (const nv of [...this.inUseNv12Textures]) {
+                if (!nv12Snap.has(nv)) this.releaseNv12Textures(nv);
+              }
+              try {
+                const surf = await this.cpuAssist.renderLayerContent(
+                  op.layer,
+                  width,
+                  height,
+                  plan.fps,
+                  textures,
+                  videoPool,
+                );
+                layerTarget = this.uploadCpuContentToTarget(surf, width, height);
+                this.recordFrameAssist(key, gpuErr, true);
+              } catch {
+                throw gpuErr;
+              }
+            }
+          }
           try {
             this.compositeLayerTargetOntoMaster(layerTarget, op.layer, width, height);
           } finally {
             pool.releaseTarget(layerTarget);
           }
         } else {
-          const trTarget = await this.renderTransitionToTarget(
-            op.transition,
-            width,
-            height,
-            plan.fps,
-            plan.frame,
-            textures,
-            videoPool,
-            prefetchedSurfaces,
-            prefetchedMasks,
-          );
+          const key = `tr:${op.transition.transitionId}`;
+          const sticky = this.assistState.get(key);
+          const prefetchErr =
+            prefetchErrors.get(op.transition.outgoingLayer) ??
+            prefetchErrors.get(op.transition.incomingLayer);
+          let trTarget: PooledTarget;
+          if (prefetchErr !== undefined || (sticky && this.frameSeq < sticky.stickyUntil)) {
+            if (this.isContextLost || !this.cpuAssist) {
+              throw prefetchErr ?? new Error(sticky?.reason ?? 'GPU transition assist unavailable');
+            }
+            const reasonSrc = prefetchErr ?? sticky!.reason;
+            try {
+              const surf = await this.cpuAssist.renderTransitionContent(
+                op.transition,
+                width,
+                height,
+                plan.fps,
+                plan.frame,
+                textures,
+                videoPool,
+              );
+              trTarget = this.uploadCpuContentToTarget(surf, width, height);
+              this.recordFrameAssist(key, reasonSrc, prefetchErr !== undefined);
+            } catch {
+              throw prefetchErr ?? new Error(sticky?.reason ?? 'CPU transition assist failed');
+            }
+          } else {
+            const snap = pool.captureInUse();
+            const nv12Snap = new Set(this.inUseNv12Textures);
+            try {
+              trTarget = await this.renderTransitionToTarget(
+                op.transition,
+                width,
+                height,
+                plan.fps,
+                plan.frame,
+                textures,
+                videoPool,
+                prefetchedSurfaces,
+                prefetchedMasks,
+              );
+            } catch (gpuErr) {
+              if (this.isContextLost || !this.cpuAssist) throw gpuErr;
+              pool.releaseAcquiredSince(snap);
+              for (const nv of [...this.inUseNv12Textures]) {
+                if (!nv12Snap.has(nv)) this.releaseNv12Textures(nv);
+              }
+              try {
+                const surf = await this.cpuAssist.renderTransitionContent(
+                  op.transition,
+                  width,
+                  height,
+                  plan.fps,
+                  plan.frame,
+                  textures,
+                  videoPool,
+                );
+                trTarget = this.uploadCpuContentToTarget(surf, width, height);
+                this.recordFrameAssist(key, gpuErr, true);
+              } catch {
+                throw gpuErr;
+              }
+            }
+          }
           try {
             const proxyLayer: PlannedLayer = {
               ...op.transition.incomingLayer,
@@ -1447,12 +1646,79 @@ export class WebGL2Compositor implements UnifiedCompositor {
     }
   }
 
+  presentExternalFrame(surface: RgbaSurface, transparent: boolean): RenderTelemetry {
+    const startMs = performance.now();
+    const { gl, pool } = this.assertReady();
+    const width = Math.max(1, Math.round(surface.width));
+    const height = Math.max(1, Math.round(surface.height));
+    this.masterWidth = width;
+    this.masterHeight = height;
+
+    if (this.canvas) {
+      if (this.canvas.width !== width) this.canvas.width = width;
+      if (this.canvas.height !== height) this.canvas.height = height;
+    }
+
+    if (this.masterTarget && (this.masterTarget.width !== width || this.masterTarget.height !== height)) {
+      pool.releaseTarget(this.masterTarget);
+      this.masterTarget = null;
+    }
+    if (!this.masterTarget) {
+      this.masterTarget = pool.acquireTarget(width, height);
+    }
+
+    this.lastRenderedTransparent = transparent;
+    const texEntry = this.uploadSurface(surface, false);
+    try {
+      this.drawFullscreenPass(this.masterTarget, FIT_PLACE_FRAG, width, height, (prog) => {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texEntry.tex);
+        this.setIntUniform(prog, 'u_input', 0);
+        this.setUniform(prog, 'u_srcSize', [surface.width, surface.height]);
+        this.setUniform(prog, 'u_dstSize', [width, height]);
+        this.setIntUniform(prog, 'u_cover', 0);
+        this.setUniform(prog, 'u_overscan', 1);
+        this.setUniform(prog, 'u_straightAlpha', surface.premultiplied ? 0 : 1);
+      });
+    } finally {
+      texEntry.release();
+    }
+
+    this.drawFullscreenPass(
+      null,
+      PASSTHROUGH_FRAG,
+      width,
+      height,
+      (prog) => {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.masterTarget!.tex);
+        this.setIntUniform(prog, 'u_input', 0);
+      },
+      transparent ? [0, 0, 0, 0] : [0, 0, 0, 1],
+    );
+
+    const err = gl.getError();
+    if (err === gl.CONTEXT_LOST_WEBGL) {
+      this.contextLost = true;
+      throw new Error('WebGL2 context lost during presentExternalFrame');
+    }
+
+    return {
+      backend: 'webgl2',
+      frameMs: Math.max(0, performance.now() - startMs),
+      layerCount: 0,
+    };
+  }
+
   async renderFrame(
     plan: FramePlan,
     textures: LayerTextureProvider,
     videoPool: VideoDecodePool,
   ): Promise<RenderTelemetry> {
     const startMs = performance.now();
+    this.frameSeq += 1;
+    this.frameAssistCount = 0;
+    this.frameAssistReasons = [];
     const { gl, pool } = this.assertReady();
     const width = Math.max(1, Math.round(plan.width));
     const height = Math.max(1, Math.round(plan.height));
@@ -1509,6 +1775,12 @@ export class WebGL2Compositor implements UnifiedCompositor {
       backend: 'webgl2',
       frameMs: Math.max(0, performance.now() - startMs),
       layerCount: plan.layers.length + plan.transitions.length,
+      ...(this.frameAssistCount > 0
+        ? {
+            cpuAssistedLayers: this.frameAssistCount,
+            cpuAssistReasons: [...this.frameAssistReasons],
+          }
+        : {}),
     };
   }
 
@@ -1862,6 +2134,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
         gl.deleteProgram(prog);
       }
       this.programs.clear();
+      this.failedPrograms.clear();
       for (const tex of this.lutTextures.values()) {
         gl.deleteTexture(tex);
       }
@@ -1884,6 +2157,9 @@ export class WebGL2Compositor implements UnifiedCompositor {
       }
     }
     this.uploadedSurfaceCache.clear();
+    this.failedPrograms.clear();
+    this.assistState.clear();
+    this.cpuAssist = null;
     this.freeNv12Textures.clear();
     this.inUseNv12Textures.clear();
     this.pooledNv12Count = 0;

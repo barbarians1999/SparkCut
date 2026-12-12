@@ -4,17 +4,22 @@
 import type {
   FramePlan,
   LayerTextureProvider,
+  PlannedLayer,
+  PlannedTransition,
   ReadbackPixelFormat,
   ReadbackTicket,
   RenderTelemetry,
+  RgbaSurface,
   UnifiedCompositor as IUnifiedCompositor,
   VideoDecodePool,
 } from '../core/contracts';
 import { CpuFallbackCompositor } from './CpuFallbackCompositor';
-import { WebGL2Compositor } from './WebGL2Compositor';
+import { WebGL2Compositor, type CpuLayerAssist } from './WebGL2Compositor';
 
 export interface UnifiedCompositorOptions {
   forceCpu?: boolean;
+  allowOffscreenReinit?: boolean;
+  simulateLayerFailureKinds?: readonly string[];
   onFallback?: (telemetry: RenderTelemetry) => void;
 }
 
@@ -28,9 +33,13 @@ export class UnifiedCompositor implements IUnifiedCompositor {
   private readonly options: UnifiedCompositorOptions;
   private gpu: WebGL2Compositor | null = null;
   private cpu: CpuFallbackCompositor | null = null;
+  private assistCpu: CpuFallbackCompositor | null = null;
+  private assistCpuReady = false;
   private activeBackend: 'webgl2' | 'cpu-fallback' = 'webgl2';
   private fallbackReason: string | undefined;
   private canvas: unknown;
+  private consecutiveFrameFailures = 0;
+  private reinitAttempts = 0;
   private lastTelemetry: RenderTelemetry = {
     backend: 'webgl2',
     frameMs: 0,
@@ -70,6 +79,103 @@ export class UnifiedCompositor implements IUnifiedCompositor {
     return telemetry;
   }
 
+  private async ensureAssistCpu(): Promise<CpuFallbackCompositor> {
+    if (!this.assistCpu) {
+      this.assistCpu = new CpuFallbackCompositor('cpu-assist');
+      this.assistCpuReady = false;
+    }
+    if (!this.assistCpuReady) {
+      await this.assistCpu.init(undefined);
+      this.assistCpuReady = true;
+    }
+    return this.assistCpu;
+  }
+
+  private createCpuAssistAdapter(): CpuLayerAssist {
+    return {
+      renderLayerContent: async (
+        layer: PlannedLayer,
+        width: number,
+        height: number,
+        fps: number,
+        textures: LayerTextureProvider,
+        videoPool: VideoDecodePool,
+      ): Promise<RgbaSurface> => {
+        const cpu = await this.ensureAssistCpu();
+        return await cpu.renderLayerContentToRgba(layer, width, height, fps, textures, videoPool);
+      },
+      renderTransitionContent: async (
+        tr: PlannedTransition,
+        width: number,
+        height: number,
+        fps: number,
+        frame: number,
+        textures: LayerTextureProvider,
+        videoPool: VideoDecodePool,
+      ): Promise<RgbaSurface> => {
+        const cpu = await this.ensureAssistCpu();
+        return await cpu.renderTransitionContentToRgba(
+          tr,
+          width,
+          height,
+          fps,
+          frame,
+          textures,
+          videoPool,
+        );
+      },
+    };
+  }
+
+  private configureGpuAssist(gpu: WebGL2Compositor): void {
+    gpu.setCpuAssist(this.createCpuAssistAdapter());
+    gpu.setSimulatedLayerFailureKinds(this.options.simulateLayerFailureKinds ?? []);
+  }
+
+  private async tryOffscreenReinitAndRender(
+    plan: FramePlan,
+    textures: LayerTextureProvider,
+    videoPool: VideoDecodePool,
+    reason: string,
+  ): Promise<RenderTelemetry> {
+    if (!this.options.allowOffscreenReinit || this.reinitAttempts >= 3) {
+      return await this.switchToCpu(reason);
+    }
+    if (this.gpu) {
+      try {
+        this.gpu.discardPendingReadbacks();
+      } catch {
+        // ignore readback cleanup errors
+      }
+      try {
+        this.gpu.dispose();
+      } catch {
+        // ignore dispose errors
+      }
+      this.gpu = null;
+    }
+    this.reinitAttempts += 1;
+    try {
+      const nextGpu = new WebGL2Compositor();
+      await nextGpu.init(undefined);
+      this.configureGpuAssist(nextGpu);
+      const telemetry = await nextGpu.renderFrame(plan, textures, videoPool);
+      this.gpu = nextGpu;
+      this.activeBackend = 'webgl2';
+      this.fallbackReason = undefined;
+      this.consecutiveFrameFailures = 0;
+      const outTel: RenderTelemetry = {
+        ...telemetry,
+        invalidatedPendingReadbacks: true,
+      };
+      this.lastTelemetry = outTel;
+      return outTel;
+    } catch (reinitErr) {
+      const rMsg = reinitErr instanceof Error ? reinitErr.message : String(reinitErr);
+      return await this.switchToCpu(`${reason}; reinit-failed: ${rMsg}`);
+    }
+  }
+
   async init(canvas?: unknown): Promise<RenderTelemetry> {
     this.canvas = canvas;
     if (this.options.forceCpu || envFlagEnabled('ZRJD_FORCE_CPU_RENDER')) {
@@ -81,9 +187,11 @@ export class UnifiedCompositor implements IUnifiedCompositor {
     try {
       const gpu = new WebGL2Compositor();
       const telemetry = await gpu.init(canvas);
+      this.configureGpuAssist(gpu);
       this.gpu = gpu;
       this.activeBackend = 'webgl2';
       this.fallbackReason = undefined;
+      this.consecutiveFrameFailures = 0;
       this.lastTelemetry = telemetry;
       return telemetry;
     } catch (err) {
@@ -112,16 +220,46 @@ export class UnifiedCompositor implements IUnifiedCompositor {
 
     if (this.activeBackend === 'webgl2' && this.gpu) {
       if (this.gpu.isContextLost) {
-        await this.switchToCpu('webglcontextlost');
-      } else {
-        try {
-          const telemetry = await this.gpu.renderFrame(plan, textures, videoPool);
-          this.lastTelemetry = telemetry;
-          return telemetry;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          await this.switchToCpu(`webgl2-render-failed: ${msg}`);
+        return await this.tryOffscreenReinitAndRender(
+          plan,
+          textures,
+          videoPool,
+          'webglcontextlost',
+        );
+      }
+      try {
+        const telemetry = await this.gpu.renderFrame(plan, textures, videoPool);
+        this.consecutiveFrameFailures = 0;
+        this.lastTelemetry = telemetry;
+        return telemetry;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!this.gpu.isContextLost && this.consecutiveFrameFailures < 30) {
+          this.consecutiveFrameFailures += 1;
+          try {
+            const t0 = performance.now();
+            const cpu = await this.ensureAssistCpu();
+            const rgba = await cpu.renderFrameToRgba(plan, textures, videoPool);
+            this.gpu.presentExternalFrame(rgba, plan.transparentBackground === true);
+            const assistTel: RenderTelemetry = {
+              backend: 'webgl2',
+              cpuAssistedFrame: true,
+              cpuAssistReasons: [msg.slice(0, 120)],
+              frameMs: Math.max(0, performance.now() - t0),
+              layerCount: plan.layers.length + plan.transitions.length,
+            };
+            this.lastTelemetry = assistTel;
+            return assistTel;
+          } catch {
+            // Fall through to offscreen reinit / permanent switchToCpu
+          }
         }
+        return await this.tryOffscreenReinitAndRender(
+          plan,
+          textures,
+          videoPool,
+          `webgl2-render-failed: ${msg}`,
+        );
       }
     }
 
@@ -184,6 +322,11 @@ export class UnifiedCompositor implements IUnifiedCompositor {
     if (this.cpu) {
       this.cpu.dispose();
       this.cpu = null;
+    }
+    if (this.assistCpu) {
+      this.assistCpu.dispose();
+      this.assistCpu = null;
+      this.assistCpuReady = false;
     }
   }
 }

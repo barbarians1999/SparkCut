@@ -115,6 +115,8 @@ export function HeadlessExportView() {
         const forceCpu = Boolean(job.forceCpuRender || job.simulateGpuFailure);
         const compositor = createUnifiedCompositor({
           forceCpu,
+          allowOffscreenReinit: job.kind === 'export',
+          simulateLayerFailureKinds: job.simulateGpuLayerFailureKinds,
         });
         const initTel = await compositor.init(canvas);
         const textures = new BrowserLayerTextureProvider(
@@ -149,6 +151,21 @@ export function HeadlessExportView() {
           let fallbackReason = job.simulateGpuFailure
             ? 'ZRJD_SIMULATE_GPU_FAILURE'
             : initTel.fallbackReason;
+          let assistFrames = 0;
+          const assistReasons = new Set<string>();
+          const recordAssistTel = (tel: {
+            cpuAssistedFrame?: boolean;
+            cpuAssistedLayers?: number;
+            cpuAssistReasons?: string[];
+          }): void => {
+            if (tel.cpuAssistedFrame || (tel.cpuAssistedLayers ?? 0) > 0) {
+              assistFrames += 1;
+              for (const r of tel.cpuAssistReasons ?? []) {
+                if (assistReasons.size >= 5) break;
+                if (r) assistReasons.add(r);
+              }
+            }
+          };
 
           const useAsyncPipeline =
             job.kind === 'export' && Boolean(compositor.supportsAsyncReadback?.());
@@ -243,8 +260,9 @@ export function HeadlessExportView() {
                     const tel = await compositor.renderFrame(plan, textures, videoPool);
                     lastBackend = tel.backend;
                     if (tel.fallbackReason) fallbackReason = tel.fallbackReason;
+                    recordAssistTel(tel);
 
-                    if (tel.backend === 'cpu-fallback') {
+                    if (tel.backend === 'cpu-fallback' || tel.invalidatedPendingReadbacks === true) {
                       if (pendingTicket !== null) {
                         compositor.discardPendingReadbacks?.();
                         const prevSlot = pendingTicket.slot;
@@ -408,6 +426,7 @@ export function HeadlessExportView() {
                   const tel = await compositor.renderFrame(plan, textures, videoPool);
                   lastBackend = tel.backend;
                   if (tel.fallbackReason) fallbackReason = tel.fallbackReason;
+                  recordAssistTel(tel);
 
                   let hasExited = false;
                   for (const prevId of prevActive) {
@@ -449,6 +468,7 @@ export function HeadlessExportView() {
               const tel = await compositor.renderFrame(plan, textures, videoPool);
               lastBackend = tel.backend;
               if (tel.fallbackReason) fallbackReason = tel.fallbackReason;
+              recordAssistTel(tel);
 
               const pixels = compositor.readPixelsTopDown(getRgbaBuffer());
               await bridge.writeRawFrame(f, pixels);
@@ -456,9 +476,13 @@ export function HeadlessExportView() {
             }
           }
 
+          const effectiveFallbackReason =
+            lastBackend === 'webgl2' && assistFrames > 0
+              ? `cpu-assist: ${assistFrames} frames${assistReasons.size > 0 ? `; ${[...assistReasons].join(' | ')}` : ''}`
+              : fallbackReason;
           return bridge.finishStream({
             renderBackend: lastBackend,
-            ...(fallbackReason ? { fallbackReason } : {}),
+            ...(effectiveFallbackReason ? { fallbackReason: effectiveFallbackReason } : {}),
           });
         };
 

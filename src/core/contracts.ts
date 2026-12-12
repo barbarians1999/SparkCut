@@ -290,6 +290,10 @@ export interface RenderTelemetry {
   fallbackReason?: string;
   frameMs: number;
   layerCount: number;
+  cpuAssistedLayers?: number;
+  cpuAssistedFrame?: boolean;
+  cpuAssistReasons?: string[];
+  invalidatedPendingReadbacks?: boolean;
 }
 
 export interface UnifiedCompositor {

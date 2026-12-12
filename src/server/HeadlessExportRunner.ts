@@ -63,6 +63,7 @@ export interface HeadlessExportJobBase {
   readonly progressPath?: string;
   readonly forceCpuRender?: boolean;
   readonly simulateGpuFailure?: boolean;
+  readonly simulateGpuLayerFailureKinds?: readonly string[];
   readonly createdAt: string;
 }
 
@@ -176,6 +177,7 @@ export interface ExportProgressEvent {
   readonly totalFrames: number;
   readonly etaTextZh: string;
   readonly renderBackend?: 'webgl2' | 'cpu-fallback';
+  readonly fallbackReason?: string;
   readonly outputPath?: string;
   readonly bytes?: number;
   readonly error?: string;
@@ -264,6 +266,7 @@ export interface SubmitExportParams {
   readonly hw?: ExportHwPolicy;
   readonly forceCpu?: boolean;
   readonly simulateGpuFailure?: boolean;
+  readonly simulateGpuLayerFailureKinds?: readonly string[];
   readonly resolution?: ExportResolution;
   readonly fps?: number;
   readonly videoBitrate?: number;
@@ -299,8 +302,21 @@ export interface RenderFramesParams {
   readonly outputDir?: string;
   readonly forceCpu?: boolean;
   readonly simulateGpuFailure?: boolean;
+  readonly simulateGpuLayerFailureKinds?: readonly string[];
   readonly dataDir?: string;
   readonly timeoutMs?: number;
+}
+
+function parseSimulatedLayerFailureKinds(
+  raw?: readonly string[] | string,
+): string[] | undefined {
+  const parts = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : [];
+  const cleaned = parts.map((s) => String(s).trim()).filter(Boolean);
+  return cleaned.length > 0 ? cleaned : undefined;
 }
 
 function execFileText(
@@ -642,6 +658,7 @@ export class HeadlessExportRunner {
       totalFrames: nextRecord.totalFrames,
       etaTextZh,
       ...(nextRecord.renderBackend ? { renderBackend: nextRecord.renderBackend } : {}),
+      ...(nextRecord.fallbackReason ? { fallbackReason: nextRecord.fallbackReason } : {}),
       ...(nextRecord.outputPath ? { outputPath: nextRecord.outputPath } : {}),
       ...(typeof nextRecord.bytes === 'number' ? { bytes: nextRecord.bytes } : {}),
       ...(nextRecord.error ? { error: nextRecord.error } : {}),
@@ -1060,6 +1077,9 @@ export class HeadlessExportRunner {
     const hwPolicy: ExportHwPolicy = params.hw ?? 'auto';
     const forceCpuRender = Boolean(params.forceCpu || process.env.ZRJD_FORCE_CPU_RENDER === '1');
     const simulateGpuFailure = Boolean(params.simulateGpuFailure || process.env.ZRJD_SIMULATE_GPU_FAILURE === '1');
+    const simulateGpuLayerFailureKinds = parseSimulatedLayerFailureKinds(
+      params.simulateGpuLayerFailureKinds ?? process.env.ZRJD_SIMULATE_GPU_LAYER_FAILURE,
+    );
     const transparentBackground = Boolean(params.transparentBackground || codec === 'prores4444');
     const isolatedItemId = params.isolatedItemId?.trim() || undefined;
     const stripPrivacyMetadata = params.stripPrivacyMetadata !== false;
@@ -1322,6 +1342,7 @@ export class HeadlessExportRunner {
       progressPath,
       forceCpuRender,
       simulateGpuFailure,
+      ...(simulateGpuLayerFailureKinds ? { simulateGpuLayerFailureKinds } : {}),
       createdAt,
       outputPath,
       format,
@@ -1609,6 +1630,15 @@ export class HeadlessExportRunner {
       resultPath,
       forceCpuRender: Boolean(params.forceCpu || process.env.ZRJD_FORCE_CPU_RENDER === '1'),
       simulateGpuFailure: Boolean(params.simulateGpuFailure || process.env.ZRJD_SIMULATE_GPU_FAILURE === '1'),
+      ...(parseSimulatedLayerFailureKinds(
+        params.simulateGpuLayerFailureKinds ?? process.env.ZRJD_SIMULATE_GPU_LAYER_FAILURE,
+      )
+        ? {
+            simulateGpuLayerFailureKinds: parseSimulatedLayerFailureKinds(
+              params.simulateGpuLayerFailureKinds ?? process.env.ZRJD_SIMULATE_GPU_LAYER_FAILURE,
+            ),
+          }
+        : {}),
       createdAt: new Date().toISOString(),
       frames,
       outputDir,

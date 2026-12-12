@@ -47,6 +47,7 @@ export class CpuFallbackCompositor implements UnifiedCompositor {
   private width = 1920;
   private height = 1080;
   private rgbaBuffer = new Uint8Array(1920 * 1080 * 4);
+  private assistRgbaBuffer: Uint8Array | null = null;
   private disposed = false;
 
   constructor(fallbackReason = 'cpu-fallback-requested') {
@@ -513,6 +514,98 @@ export class CpuFallbackCompositor implements UnifiedCompositor {
     };
   }
 
+  private floatBufferToPremulRgba(buf: FloatBuffer): RgbaSurface {
+    const byteLen = buf.width * buf.height * 4;
+    if (!this.assistRgbaBuffer || this.assistRgbaBuffer.byteLength !== byteLen) {
+      this.assistRgbaBuffer = new Uint8Array(byteLen);
+    }
+    const d = buf.data;
+    const out = this.assistRgbaBuffer;
+    for (let i = 0; i < byteLen; i += 1) {
+      out[i] = Math.round(clamp01(d[i]!) * 255);
+    }
+    return {
+      width: buf.width,
+      height: buf.height,
+      data: out,
+      premultiplied: true,
+    };
+  }
+
+  async renderLayerContentToRgba(
+    layer: PlannedLayer,
+    width: number,
+    height: number,
+    fps: number,
+    textures: LayerTextureProvider,
+    videoPool: VideoDecodePool,
+  ): Promise<RgbaSurface> {
+    if (this.disposed) throw new Error('CpuFallbackCompositor disposed');
+    const buf = await this.renderLayerBuffer(
+      layer,
+      Math.max(1, Math.round(width)),
+      Math.max(1, Math.round(height)),
+      fps,
+      textures,
+      videoPool,
+    );
+    return this.floatBufferToPremulRgba(buf);
+  }
+
+  async renderTransitionContentToRgba(
+    tr: PlannedTransition,
+    width: number,
+    height: number,
+    fps: number,
+    frame: number,
+    textures: LayerTextureProvider,
+    videoPool: VideoDecodePool,
+  ): Promise<RgbaSurface> {
+    if (this.disposed) throw new Error('CpuFallbackCompositor disposed');
+    const w = Math.max(1, Math.round(width));
+    const h = Math.max(1, Math.round(height));
+    const outBuf = await this.renderLayerBuffer(
+      tr.outgoingLayer,
+      w,
+      h,
+      fps,
+      textures,
+      videoPool,
+    );
+    const inBuf = await this.renderLayerBuffer(
+      tr.incomingLayer,
+      w,
+      h,
+      fps,
+      textures,
+      videoPool,
+    );
+    const outOp = clamp01(tr.outgoingLayer.transform.opacity);
+    const inOp = clamp01(tr.incomingLayer.transform.opacity);
+    if (outOp < 0.9999) {
+      for (let i = 0; i < outBuf.data.length; i += 1) outBuf.data[i] = outBuf.data[i]! * outOp;
+    }
+    if (inOp < 0.9999) {
+      for (let i = 0; i < inBuf.data.length; i += 1) inBuf.data[i] = inBuf.data[i]! * inOp;
+    }
+    const trBuf = applyCpuTransition(outBuf, inBuf, tr, fps, frame);
+    return this.floatBufferToPremulRgba(trBuf);
+  }
+
+  async renderFrameToRgba(
+    plan: FramePlan,
+    textures: LayerTextureProvider,
+    videoPool: VideoDecodePool,
+  ): Promise<RgbaSurface> {
+    await this.renderFrame(plan, textures, videoPool);
+    return {
+      width: this.width,
+      height: this.height,
+      data: this.readPixelsTopDown(),
+      premultiplied: false,
+    };
+  }
+
   readPixelsTopDown(outBuffer?: Uint8Array): Uint8Array {
     if (this.disposed) throw new Error('CpuFallbackCompositor disposed');
     const byteLen = this.width * this.height * 4;
@@ -527,5 +620,6 @@ export class CpuFallbackCompositor implements UnifiedCompositor {
     this.disposed = true;
     this.canvas2d = null;
     this.canvasEl = null;
+    this.assistRgbaBuffer = null;
   }
 }
