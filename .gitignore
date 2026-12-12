@@ -34,3 +34,6 @@ Thumbs.db
 /scratch/
 /exports/
 /out.*
+
+# CodeGraph 本地代码索引（每台电脑自己生成，不入库）
+.codegraph/

@@ -24,7 +24,8 @@
     "verify:isolation": "tsx tests/verify-isolation.ts",
     "verify:all": "tsx tests/verify-all.ts",
     "verify:export-benchmark:short": "tsx tests/verify-export-benchmark.ts --mode short",
-    "verify:export-benchmark:full": "tsx tests/verify-export-benchmark.ts --mode full"
+    "verify:export-benchmark:full": "tsx tests/verify-export-benchmark.ts --mode full",
+    "verify:export-overlay-speed": "tsx tests/verify-export-overlay-speed.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
