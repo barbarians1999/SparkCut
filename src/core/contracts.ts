@@ -36,6 +36,10 @@ export interface RgbaSurface {
   height: number;
   data: Uint8ClampedArray | Uint8Array;
   premultiplied?: boolean;
+  /** Direct GPU texture source (OffscreenCanvas | HTMLCanvasElement) to skip getImageData readback */
+  gpuSource?: unknown;
+  /** Marks per-frame animated/ping-pong surfaces that should not be retained in LRU caches */
+  volatile?: boolean;
 }
 
 export type ColorSpaceTag = 'bt709' | 'bt601' | 'bt2020';

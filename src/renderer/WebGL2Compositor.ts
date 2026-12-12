@@ -119,7 +119,7 @@ interface UploadedSurfaceEntry {
   width: number;
   height: number;
   premultiplied: boolean;
-  dataRef: Uint8Array | Uint8ClampedArray;
+  dataRef: Uint8Array | Uint8ClampedArray | TexImageSource;
 }
 
 interface AcquiredSurfaceTexture {
@@ -422,15 +422,17 @@ export class WebGL2Compositor implements UnifiedCompositor {
     const w = Math.max(1, surface.width);
     const h = Math.max(1, surface.height);
     const premul = Boolean(surface.premultiplied);
+    const gpuSrc = surface.gpuSource as TexImageSource | undefined;
 
     if (cacheable) {
+      const dataRef = gpuSrc ?? surface.data;
       const hit = this.uploadedSurfaceCache.get(surface);
       if (
         hit &&
         hit.width === w &&
         hit.height === h &&
         hit.premultiplied === premul &&
-        hit.dataRef === surface.data
+        hit.dataRef === dataRef
       ) {
         this.uploadedSurfaceCache.delete(surface);
         this.uploadedSurfaceCache.set(surface, hit);
@@ -452,17 +454,22 @@ export class WebGL2Compositor implements UnifiedCompositor {
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
       gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
-      const bytes =
-        surface.data instanceof Uint8Array
-          ? surface.data
-          : new Uint8Array(surface.data.buffer, surface.data.byteOffset, surface.data.byteLength);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+      if (gpuSrc) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, gpuSrc);
+      } else {
+        const raw = surface.data;
+        const bytes =
+          raw instanceof Uint8Array
+            ? raw
+            : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+      }
       this.uploadedSurfaceCache.set(surface, {
         tex,
         width: w,
         height: h,
         premultiplied: premul,
-        dataRef: surface.data,
+        dataRef,
       });
       while (this.uploadedSurfaceCache.size > MAX_UPLOADED_SURFACE_CACHE) {
         const oldestKey = this.uploadedSurfaceCache.keys().next().value;
@@ -481,11 +488,20 @@ export class WebGL2Compositor implements UnifiedCompositor {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
-    const bytes =
-      surface.data instanceof Uint8Array
-        ? surface.data
-        : new Uint8Array(surface.data.buffer, surface.data.byteOffset, surface.data.byteLength);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+    if (gpuSrc) {
+      try {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, gpuSrc);
+      } catch {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, gpuSrc);
+      }
+    } else {
+      const raw = surface.data;
+      const bytes =
+        raw instanceof Uint8Array
+          ? raw
+          : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+    }
     return {
       tex: entry.tex,
       release: () => pool.releaseTexture(entry),
@@ -733,15 +749,17 @@ export class WebGL2Compositor implements UnifiedCompositor {
           cacheable: layer.kind === 'image' && !isNv12Surface(surface),
         };
       } catch {
+        const surface = await textures.getLayerSurface(layer, width, height);
         return {
-          surface: await textures.getLayerSurface(layer, width, height),
-          cacheable: true,
+          surface,
+          cacheable: !surface.volatile,
         };
       }
     }
+    const surface = await textures.getLayerSurface(layer, width, height);
     return {
-      surface: await textures.getLayerSurface(layer, width, height),
-      cacheable: true,
+      surface,
+      cacheable: !surface.volatile,
     };
   }
 
@@ -1322,7 +1340,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
     height: number,
   ): void {
     const { gl, pool } = this.assertReady();
-    const texEntry = this.uploadSurface(surface, true);
+    const texEntry = this.uploadSurface(surface, !surface.volatile);
     const placed = pool.acquireTarget(width, height);
     try {
       this.drawFullscreenPass(placed, FIT_PLACE_FRAG, width, height, (prog) => {

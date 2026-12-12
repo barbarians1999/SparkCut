@@ -11,7 +11,12 @@ import type {
   PlannedWatermark,
   RgbaSurface,
 } from '../core/contracts';
-import { createSurfaceCanvas, drawStyledText, setCanvasFont } from './canvasBackend';
+import {
+  createSurfaceCanvas,
+  drawStyledText,
+  setCanvasFont,
+  type SurfaceCanvas,
+} from './canvasBackend';
 import {
   describeCaptionOverlayCacheState,
   renderCaptionsOverlayToContext,
@@ -145,12 +150,22 @@ function effectiveFrameKeyForLayer(layer: PlannedLayer, defaultFps: number): num
   return layer.quantizedLocalFrame;
 }
 
+interface PingPongCanvasSlot {
+  canvases: [SurfaceCanvas | null, SurfaceCanvas | null];
+  idx: number;
+  width: number;
+  height: number;
+}
+
+const MAX_PING_PONG_CANVAS_ITEMS = 64;
+
 export class DefaultLayerTextureProvider implements ILayerTextureProvider {
   private fps: number;
   private readonly maxEntries: number;
   private readonly maxBytes: number;
   private readonly fonts: FontRegistry;
   private readonly cache = new Map<string, CacheEntry>();
+  private readonly pingPongCanvases = new Map<string, PingPongCanvasSlot>();
   private totalBytes = 0;
 
   constructor(options?: LayerTextureProviderOptions) {
@@ -175,7 +190,36 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
 
   clearCache(): void {
     this.cache.clear();
+    this.pingPongCanvases.clear();
     this.totalBytes = 0;
+  }
+
+  private acquirePingPongCanvas(itemId: string, width: number, height: number): SurfaceCanvas {
+    let slot = this.pingPongCanvases.get(itemId);
+    if (slot) {
+      this.pingPongCanvases.delete(itemId);
+      if (slot.width !== width || slot.height !== height) {
+        slot = { canvases: [null, null], idx: 0, width, height };
+      }
+      this.pingPongCanvases.set(itemId, slot);
+    } else {
+      while (this.pingPongCanvases.size >= MAX_PING_PONG_CANVAS_ITEMS) {
+        const oldestKey = this.pingPongCanvases.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.pingPongCanvases.delete(oldestKey);
+      }
+      slot = { canvases: [null, null], idx: 0, width, height };
+      this.pingPongCanvases.set(itemId, slot);
+    }
+
+    const nextIdx = (slot.idx + 1) & 1;
+    slot.idx = nextIdx;
+    let sc = slot.canvases[nextIdx];
+    if (!sc) {
+      sc = createSurfaceCanvas(width, height);
+      slot.canvases[nextIdx] = sc;
+    }
+    return sc;
   }
 
   private getCached(key: string): RgbaSurface | undefined {
@@ -188,7 +232,7 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
   }
 
   private putCached(key: string, surface: RgbaSurface): void {
-    const bytes = surface.data.byteLength;
+    const bytes = surface.width * surface.height * 4;
     if (bytes > this.maxBytes) return;
 
     const existing = this.cache.get(key);
@@ -212,19 +256,19 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
     this.totalBytes += bytes;
   }
 
-  private buildCacheKey(
+  private describeCacheKey(
     layer: PlannedLayer | PlannedCaptionOverlay | PlannedWatermark,
     width: number,
     height: number,
-  ): string {
+  ): { key: string; isAnimated: boolean } {
     if (isPlannedWatermark(layer)) {
       const hash = stableHashString(canonicalStringify(layer));
-      return `wm:${width}x${height}:0:${hash}`;
+      return { key: `wm:${width}x${height}:0:${hash}`, isAnimated: false };
     }
     if (isPlannedCaptionOverlay(layer)) {
       const state = describeCaptionOverlayCacheState(layer);
       const hash = stableHashString(canonicalStringify(state));
-      return `cap:${width}x${height}:${hash}`;
+      return { key: `cap:${width}x${height}:${hash}`, isAnimated: false };
     }
     const frameKey = effectiveFrameKeyForLayer(layer, this.fps);
     const propHash = stableHashString(
@@ -237,7 +281,10 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
         props: layer.props,
       }),
     );
-    return `${layer.itemId}:${width}x${height}:${frameKey}:${propHash}`;
+    return {
+      key: `${layer.itemId}:${width}x${height}:${frameKey}:${propHash}`,
+      isAnimated: frameKey !== 0 && frameKey !== -1,
+    };
   }
 
   private async ensureLayerFonts(
@@ -277,87 +324,118 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
   ): Promise<RgbaSurface> {
     const w = Math.max(1, Math.round(width));
     const h = Math.max(1, Math.round(height));
-    const cacheKey = this.buildCacheKey(layer, w, h);
-    const cached = this.getCached(cacheKey);
-    if (cached) return cached;
+    const { key: cacheKey, isAnimated } = this.describeCacheKey(layer, w, h);
+    if (!isAnimated) {
+      const cached = this.getCached(cacheKey);
+      if (cached) return cached;
+    }
 
     await this.ensureLayerFonts(layer);
 
-    const surfaceCanvas = createSurfaceCanvas(w, h);
+    const surfaceCanvas =
+      isAnimated && 'itemId' in layer
+        ? this.acquirePingPongCanvas(layer.itemId, w, h)
+        : createSurfaceCanvas(w, h);
     const ctx = surfaceCanvas.ctx;
-
-    if (isPlannedWatermark(layer)) {
-      renderWatermarkToContext(ctx, layer, w, h, this.fonts);
-    } else if (isPlannedCaptionOverlay(layer)) {
-      renderCaptionsOverlayToContext(ctx, layer, w, h, this.fonts);
-    } else {
-      const layerFps =
-        typeof layer.props?.fps === 'number' && layer.props.fps > 0
-          ? layer.props.fps
-          : this.fps;
-
-      if (layer.kind === 'solid') {
-        const shape = resolveVectorShape(layer.props);
-        if (shape) {
-          renderVectorShapeToContext(ctx, shape, w, h, layer.quantizedLocalFrame, layerFps);
-        } else {
-          renderPaperBackgroundToContext(ctx, layer.props, w, h);
-        }
-      } else if (layer.kind === 'shape') {
-        const shape = resolveVectorShape(layer.props) ?? resolveVectorShape({
-          ...(layer.props ?? {}),
-          shapeKind: (layer.props?.shapeKind as string | undefined) ?? 'rect',
-        });
-        if (shape) {
-          renderVectorShapeToContext(ctx, shape, w, h, layer.quantizedLocalFrame, layerFps);
-        }
-      } else if (layer.kind === 'text') {
-        renderTextLayerToContext(ctx, layer, w, h, layerFps, this.fonts);
-      } else if (layer.kind === 'svg') {
-        await renderSvgLayerToContext(ctx, layer, w, h);
-      } else if (layer.kind === 'motion-graphic') {
-        const rendered = await renderExplainerToContext(
-          ctx,
-          layer,
-          w,
-          h,
-          layerFps,
-          this.fonts,
-        );
-        if (!rendered) {
-          const tplId = resolveExplainerTemplateId(layer) ?? layer.templateId ?? 'motion-graphic';
-          ctx.save();
-          ctx.fillStyle = 'rgba(28, 24, 22, 0.85)';
-          ctx.fillRect(w * 0.1, h * 0.4, w * 0.8, h * 0.2);
-          setCanvasFont(ctx, {
-            fontWeight: 700,
-            fontSize: Math.max(16, Math.round(h * 0.03)),
-            fontFamily: this.fonts.resolveCanvasFontFamily('Noto Sans SC'),
-          });
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          drawStyledText(ctx, String(tplId), w / 2, h / 2, { fillColor: '#f4ecda' });
-          ctx.restore();
-        }
-      } else if (layer.kind === 'captions' && layer.props?.captions) {
-        const captions = layer.props.captions as PlannedCaptionOverlay['captions'];
-        renderCaptionsOverlayToContext(
-          ctx,
-          {
-            enabled: true,
-            timelineMs: (layer.quantizedLocalFrame / layerFps) * 1000,
-            captions,
-            activePages: [],
-          },
-          w,
-          h,
-          this.fonts,
-        );
+    if (isAnimated) {
+      if (surfaceCanvas.isNativeCanvas2D) {
+        const nativeCtx = ctx as unknown as {
+          setTransform?(a: number, b: number, c: number, d: number, e: number, f: number): void;
+          globalAlpha: number;
+          globalCompositeOperation: string;
+          filter?: string;
+        };
+        nativeCtx.setTransform?.(1, 0, 0, 1, 0, 0);
+        nativeCtx.globalAlpha = 1;
+        nativeCtx.globalCompositeOperation = 'source-over';
+        if ('filter' in nativeCtx) nativeCtx.filter = 'none';
       }
+      ctx.clearRect(0, 0, w, h);
+    }
+
+    ctx.save();
+    try {
+      if (isPlannedWatermark(layer)) {
+        renderWatermarkToContext(ctx, layer, w, h, this.fonts);
+      } else if (isPlannedCaptionOverlay(layer)) {
+        renderCaptionsOverlayToContext(ctx, layer, w, h, this.fonts);
+      } else {
+        const layerFps =
+          typeof layer.props?.fps === 'number' && layer.props.fps > 0
+            ? layer.props.fps
+            : this.fps;
+
+        if (layer.kind === 'solid') {
+          const shape = resolveVectorShape(layer.props);
+          if (shape) {
+            renderVectorShapeToContext(ctx, shape, w, h, layer.quantizedLocalFrame, layerFps);
+          } else {
+            renderPaperBackgroundToContext(ctx, layer.props, w, h);
+          }
+        } else if (layer.kind === 'shape') {
+          const shape =
+            resolveVectorShape(layer.props) ??
+            resolveVectorShape({
+              ...(layer.props ?? {}),
+              shapeKind: (layer.props?.shapeKind as string | undefined) ?? 'rect',
+            });
+          if (shape) {
+            renderVectorShapeToContext(ctx, shape, w, h, layer.quantizedLocalFrame, layerFps);
+          }
+        } else if (layer.kind === 'text') {
+          renderTextLayerToContext(ctx, layer, w, h, layerFps, this.fonts);
+        } else if (layer.kind === 'svg') {
+          await renderSvgLayerToContext(ctx, layer, w, h);
+        } else if (layer.kind === 'motion-graphic') {
+          const rendered = await renderExplainerToContext(
+            ctx,
+            layer,
+            w,
+            h,
+            layerFps,
+            this.fonts,
+          );
+          if (!rendered) {
+            const tplId = resolveExplainerTemplateId(layer) ?? layer.templateId ?? 'motion-graphic';
+            ctx.save();
+            ctx.fillStyle = 'rgba(28, 24, 22, 0.85)';
+            ctx.fillRect(w * 0.1, h * 0.4, w * 0.8, h * 0.2);
+            setCanvasFont(ctx, {
+              fontWeight: 700,
+              fontSize: Math.max(16, Math.round(h * 0.03)),
+              fontFamily: this.fonts.resolveCanvasFontFamily('Noto Sans SC'),
+            });
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            drawStyledText(ctx, String(tplId), w / 2, h / 2, { fillColor: '#f4ecda' });
+            ctx.restore();
+          }
+        } else if (layer.kind === 'captions' && layer.props?.captions) {
+          const captions = layer.props.captions as PlannedCaptionOverlay['captions'];
+          renderCaptionsOverlayToContext(
+            ctx,
+            {
+              enabled: true,
+              timelineMs: (layer.quantizedLocalFrame / layerFps) * 1000,
+              captions,
+              activePages: [],
+            },
+            w,
+            h,
+            this.fonts,
+          );
+        }
+      }
+    } finally {
+      ctx.restore();
     }
 
     const surface = surfaceCanvas.toRgbaSurface();
-    this.putCached(cacheKey, surface);
+    if (isAnimated) {
+      surface.volatile = true;
+    } else {
+      this.putCached(cacheKey, surface);
+    }
     return surface;
   }
 }

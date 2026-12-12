@@ -1046,6 +1046,32 @@ export function hasNativeCanvas2D(): boolean {
   return false;
 }
 
+function makeLazyNativeSurface(
+  width: number,
+  height: number,
+  canvas: unknown,
+  ctx: { getImageData(sx: number, sy: number, sw: number, sh: number): { data: Uint8ClampedArray } },
+): RgbaSurface {
+  let cached: Uint8ClampedArray | undefined;
+  const surface = {
+    width,
+    height,
+    premultiplied: false,
+    gpuSource: canvas,
+  } as RgbaSurface;
+  Object.defineProperty(surface, 'data', {
+    enumerable: true,
+    configurable: true,
+    get(): Uint8ClampedArray {
+      if (!cached) {
+        cached = ctx.getImageData(0, 0, width, height).data;
+      }
+      return cached;
+    },
+  });
+  return surface;
+}
+
 export function createSurfaceCanvas(width: number, height: number): SurfaceCanvas {
   const w = Math.max(1, Math.round(width));
   const h = Math.max(1, Math.round(height));
@@ -1060,12 +1086,7 @@ export function createSurfaceCanvas(width: number, height: number): SurfaceCanva
         isNativeCanvas2D: true,
         ctx: ctx as unknown as Canvas2DContextLike,
         rawCanvas: canvas,
-        toRgbaSurface: () => ({
-          width: w,
-          height: h,
-          data: ctx.getImageData(0, 0, w, h).data,
-          premultiplied: false,
-        }),
+        toRgbaSurface: () => makeLazyNativeSurface(w, h, canvas, ctx),
       };
     }
   }
@@ -1082,12 +1103,7 @@ export function createSurfaceCanvas(width: number, height: number): SurfaceCanva
         isNativeCanvas2D: true,
         ctx: ctx as unknown as Canvas2DContextLike,
         rawCanvas: canvas,
-        toRgbaSurface: () => ({
-          width: w,
-          height: h,
-          data: ctx.getImageData(0, 0, w, h).data,
-          premultiplied: false,
-        }),
+        toRgbaSurface: () => makeLazyNativeSurface(w, h, canvas, ctx),
       };
     }
   }
