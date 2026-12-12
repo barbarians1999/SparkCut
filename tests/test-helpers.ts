@@ -7,7 +7,7 @@ import { getPlatformAdapter } from '../src/platform/index';
 
 export const REPO_ROOT = path.resolve(import.meta.dirname ?? process.cwd(), '..');
 export const EDIT_BASELINE_ROOT = 'c:\\Users\\User\\Downloads\\EDIT';
-export const TEST_DATA_ROOT = 'G:\\ZuorenJiandao-TestData\\v2';
+export const TEST_DATA_ROOT = 'C:\\ZuorenJiandao-TestData\\v2';
 
 export function assert(cond: unknown, message: string): asserts cond {
   if (!cond) {

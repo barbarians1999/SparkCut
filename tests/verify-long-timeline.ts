@@ -58,7 +58,7 @@ async function main(): Promise<void> {
   const fps = 30;
   const totalFrames = 18_300; // 610 seconds = 10m10s (> 10 minutes)
 
-  console.log('=== [1/5] Preparing >=10-minute deterministic media fixtures on G:\\ ===');
+  console.log('=== [1/5] Preparing >=10-minute deterministic media fixtures on test data root ===');
   const clipPaths: string[] = [];
   const patterns: Array<'testsrc2' | 'smptebars'> = ['testsrc2', 'smptebars'];
   for (let i = 0; i < 8; i += 1) {
