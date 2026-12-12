@@ -441,7 +441,7 @@ export function FontPickerModal({
     if (!bridge?.importFontsDialog) {
       setErrorMessage(
         tt(
-          '当前预览环境暂不支持批量导入本地字体，请在左人剪刀桌面端中使用。',
+          '当前预览环境暂不支持批量导入本地字体，请在星火剪桌面端中使用。',
           'Batch font import is available in the desktop application.',
         ),
       );
@@ -565,7 +565,7 @@ export function FontPickerModal({
   if (!open) return null;
 
   const previewSample =
-    sampleText?.trim() || tt('左人剪刀 · 视频字幕字体效果 Aa Bb 123', 'Zuoren Studio · Font Sample Aa Bb 123');
+    sampleText?.trim() || tt('星火剪 · 视频字幕字体效果 Aa Bb 123', 'SparkCut · Font Sample Aa Bb 123');
 
   return (
     <div

@@ -3,10 +3,10 @@ const isWindowsTarget = target.startsWith('win32-');
 const hasMacSigningCertificate = Boolean(process.env.CSC_LINK || process.env.CSC_NAME);
 
 export default {
-  appId: 'org.zuoren.jiandao2',
-  productName: isWindowsTarget ? '左人剪刀 2.0' : 'ZuorenJiandao 2.0',
+  appId: 'org.sparkcut.app',
+  productName: isWindowsTarget ? '星火剪' : 'SparkCut',
   artifactName: isWindowsTarget
-    ? 'ZuorenJiandao2-Setup-${version}-${arch}.${ext}'
+    ? 'SparkCut-Setup-${version}-${arch}.${ext}'
     : '${productName}-${version}-${arch}.${ext}',
   directories: {
     output: process.env.ZRJD_EB_OUTPUT?.trim() || 'release',
@@ -31,26 +31,26 @@ export default {
   ],
   win: {
     target: ['nsis'],
-    executableName: 'ZuorenJiandao2',
-    icon: 'assets/branding/zuoren-jiandao-icon.ico',
+    executableName: 'SparkCut',
+    icon: 'assets/branding/sparkcut-icon.ico',
   },
   nsis: {
     oneClick: false,
     allowToChangeInstallationDirectory: true,
-    installerIcon: 'assets/branding/zuoren-jiandao-icon.ico',
-    uninstallerIcon: 'assets/branding/zuoren-jiandao-icon.ico',
-    installerHeaderIcon: 'assets/branding/zuoren-jiandao-icon.ico',
+    installerIcon: 'assets/branding/sparkcut-icon.ico',
+    uninstallerIcon: 'assets/branding/sparkcut-icon.ico',
+    installerHeaderIcon: 'assets/branding/sparkcut-icon.ico',
   },
   mac: {
     target: ['dmg', 'dir'],
     category: 'public.app-category.video',
-    icon: 'assets/branding/zuoren-jiandao-icon.icns',
+    icon: 'assets/branding/sparkcut-icon.icns',
     hardenedRuntime: hasMacSigningCertificate,
     ...(hasMacSigningCertificate ? {} : { identity: '-' }),
   },
   linux: {
     target: ['AppImage', 'deb', 'dir'],
-    icon: 'public/zuoren-jiandao-icon.png',
+    icon: 'public/sparkcut-icon.png',
     category: 'AudioVideo',
   },
 };

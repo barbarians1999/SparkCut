@@ -4,7 +4,11 @@ import { writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { createDefaultTimelineDoc, parseProjectDoc } from '../src/core/schema';
+import {
+  createDefaultTimelineDoc,
+  isTrackKindCompatibleWithItemKind,
+  parseProjectDoc,
+} from '../src/core/schema';
 import {
   createProject,
   readProject,
@@ -266,6 +270,91 @@ async function runBackendAndCompositorTests(): Promise<void> {
     { projectId: pid, autoCommit: true, action: 'update', trackId: 'V2', locked: false },
     'ui',
   );
+
+  // Track-type compatibility: reject visual clips on audio track, allow legacy misplaced video recovery to V1
+  assert(
+    isTrackKindCompatibleWithItemKind('video', 'video') === true &&
+      isTrackKindCompatibleWithItemKind('audio', 'video') === false &&
+      isTrackKindCompatibleWithItemKind('audio', 'audio') === true &&
+      isTrackKindCompatibleWithItemKind('video', 'audio') === false,
+    'Expected isTrackKindCompatibleWithItemKind contract to match track/item kinds',
+  );
+  await assertThrowsMessage(
+    () =>
+      engine.executeTool(
+        'edit_item',
+        { projectId: pid, autoCommit: true, adds: [{ type: 'video', track: 'A2', startFrame: 0, durationInFrames: 30 }] },
+        'ui',
+      ),
+    '轨道类型不匹配',
+    'add video clip onto audio track A2',
+  );
+  await assertThrowsMessage(
+    () =>
+      engine.executeTool(
+        'edit_item',
+        { projectId: pid, autoCommit: true, updates: [{ itemId: txtId, track: 'A2' }] },
+        'ui',
+      ),
+    '轨道类型不匹配',
+    'edit_item move text onto audio track A2',
+  );
+  await assertThrowsMessage(
+    () => engine.executeTool('move_item', { projectId: pid, autoCommit: true, itemId: txtId, track: 'A2' }, 'ui'),
+    '轨道类型不匹配',
+    'move_item move text onto audio track A2',
+  );
+  await assertThrowsMessage(
+    () => engine.executeTool('set_item_timing', { projectId: pid, autoCommit: true, itemId: txtId, track: 'A2' }, 'ui'),
+    '轨道类型不匹配',
+    'set_item_timing move text onto audio track A2',
+  );
+
+  doc = await readProject(pid, dataDir);
+  tl = doc.timelines[doc.activeTimelineId]!;
+  const legacyMisplacedId = 'item-legacy-a2-video';
+  tl.items[legacyMisplacedId] = {
+    id: legacyMisplacedId,
+    track: 'A2',
+    startFrame: 0,
+    durationInFrames: 60,
+    name: 'LegacyMisplacedVideo',
+    kind: 'video',
+  };
+  tl.itemOrderByTrack['A2'] = [...(tl.itemOrderByTrack['A2'] ?? []), legacyMisplacedId];
+  await saveProject(doc, dataDir);
+  await engine.executeTool(
+    'edit_item',
+    { projectId: pid, autoCommit: true, updates: [{ itemId: legacyMisplacedId, track: 'V1', startFrame: 120 }] },
+    'ui',
+  );
+  doc = await readProject(pid, dataDir);
+  assert(
+    doc.timelines[doc.activeTimelineId]!.items[legacyMisplacedId]?.track === 'V1',
+    'Expected legacy misplaced video on A2 to move cleanly to V1 via edit_item',
+  );
+
+  tl = doc.timelines[doc.activeTimelineId]!;
+  tl.items[legacyMisplacedId]!.track = 'A2';
+  await saveProject(doc, dataDir);
+  await engine.executeTool('move_item', { projectId: pid, autoCommit: true, itemId: legacyMisplacedId, track: 'V1' }, 'ui');
+  doc = await readProject(pid, dataDir);
+  assert(
+    doc.timelines[doc.activeTimelineId]!.items[legacyMisplacedId]?.track === 'V1',
+    'Expected legacy misplaced video on A2 to move cleanly to V1 via move_item',
+  );
+
+  tl = doc.timelines[doc.activeTimelineId]!;
+  tl.items[legacyMisplacedId]!.track = 'A2';
+  await saveProject(doc, dataDir);
+  await engine.executeTool('set_item_timing', { projectId: pid, autoCommit: true, itemId: legacyMisplacedId, track: 'V1' }, 'ui');
+  doc = await readProject(pid, dataDir);
+  assert(
+    doc.timelines[doc.activeTimelineId]!.items[legacyMisplacedId]?.track === 'V1',
+    'Expected legacy misplaced video on A2 to move cleanly to V1 via set_item_timing',
+  );
+  await engine.executeTool('remove_item', { projectId: pid, autoCommit: true, itemId: legacyMisplacedId }, 'ui');
+
   console.log('PASS: Track roles, protection guards, cascade+undo, reorder, default import & lock checks passed.');
 
   console.log('=== [3/5] Linkage, Group/Ungroup, Ripple Delete, Trim Left/Right & Slip ===');

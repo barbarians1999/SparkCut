@@ -950,6 +950,15 @@ export function trackKindOf(
   return 'video';
 }
 
+export function isTrackKindCompatibleWithItemKind(
+  trackKind: TrackKind,
+  itemKind: string,
+): boolean {
+  if (trackKind === 'audio') return itemKind === 'audio';
+  if (trackKind === 'caption') return itemKind === 'captions';
+  return itemKind !== 'audio' && itemKind !== 'captions';
+}
+
 export function timelineDurationFrames(timeline: Pick<TimelineDoc, 'items' | 'fps'>): number {
   let maxEnd = 0;
   for (const item of Object.values(timeline.items)) {

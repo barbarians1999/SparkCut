@@ -2,13 +2,14 @@
   "name": "zuoren-jiandao-2",
   "private": true,
   "version": "0.1.0",
-  "description": "ZuorenJiandao 2.0 (左人剪刀 2.0) — Cross-platform local-first video editor with unified GPU compositor and AI MCP/CLI automation.",
+  "description": "SparkCut (星火剪) — Cross-platform local-first video editor with unified GPU compositor and AI MCP/CLI automation.",
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "main": "dist-electron/main.mjs",
   "bin": {
     "zrjd": "dist-cli/zrjd.mjs",
-    "zrjd2": "dist-cli/zrjd.mjs"
+    "zrjd2": "dist-cli/zrjd.mjs",
+    "sparkcut": "dist-cli/zrjd.mjs"
   },
   "scripts": {
     "dev": "vite",

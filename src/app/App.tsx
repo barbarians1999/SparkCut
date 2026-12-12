@@ -29,6 +29,7 @@ import { TranscriptWorkspace } from './components/TranscriptWorkspace';
 import { VersionHistoryModal } from './components/VersionHistoryModal';
 import { WindowCloseConfirmDialog } from './components/WindowCloseConfirmDialog';
 import {
+  extractEditableCuesForTrack,
   getMainTrackId,
   planTrackCollisionResolution,
   resolveDefaultTargetTrack,
@@ -43,6 +44,7 @@ import { isPlaybackBusy, subscribePlaybackActivity } from './renderer/playbackAc
 import { isEditableTarget, matchShortcutEvent, setCustomKeymap, setShortcutPreset, useShortcuts } from './shortcuts';
 import { hasExplicitSkinPref, setSkinFamily, setSkinModePref, useSkin } from './theme/skins';
 import type {
+  ActiveSubSelection,
   LibraryPanelWatchProps,
   PreviewQualityPref,
   ProjectLockStatus,
@@ -50,6 +52,13 @@ import type {
   RuntimeConfig,
   TranscriptScriptCutProps,
 } from './types';
+
+const REGION_EFFECT_ASSET_IDS = new Set<string>([
+  'builtin:fx-local-gaussian-blur',
+  'builtin:fx-local-mosaic',
+  'builtin:fx-rect-mask',
+  'builtin:fx-circle-mask',
+]);
 
 interface ExtendedFxClipboard extends ClipFxClipboard {
   mask?: TimelineItem['mask'];
@@ -162,10 +171,10 @@ function createSmokeProjectDoc(): ProjectDoc {
     track: 'V2',
     startFrame: 0,
     durationInFrames: 90,
-    name: '左人剪刀 2.0',
+    name: '星火剪',
     kind: 'text',
     props: {
-      text: '左人剪刀 2.0',
+      text: '星火剪',
       fontSize: 66,
       color: '#f4ecda',
       entrance: 'baseline-up',
@@ -211,6 +220,8 @@ export function App() {
   const [shuttleSpeed, setShuttleSpeed] = useState(0);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedCueId, setSelectedCueId] = useState<string | null>(null);
+  const [selectedSubTarget, setSelectedSubTarget] = useState<ActiveSubSelection | null>(null);
   const [activeTool, setActiveTool] = useState<'select' | 'blade' | 'ripple' | 'slip'>('select');
   const [timelineNavStack, setTimelineNavStack] = useState<string[]>([]);
   const [zoomPxPerSec, setZoomPxPerSec] = useState(40);
@@ -359,7 +370,34 @@ export function App() {
   const handleSelectItemIds = useCallback((ids: string[]) => {
     setSelectedIds(ids);
     setSelectedItemId(ids[0] ?? null);
+    setSelectedSubTarget(null);
+    setSelectedCueId(null);
   }, []);
+
+  const handleSelectCue = useCallback((cueId: string | null) => {
+    setSelectedCueId(cueId);
+    if (cueId !== null) {
+      setSelectedIds([]);
+      setSelectedItemId(null);
+      setSelectedSubTarget(null);
+    }
+  }, []);
+
+  const handleSelectTransition = useCallback(
+    (transitionId: string | null, incomingItemId?: string) => {
+      if (transitionId) {
+        if (incomingItemId) {
+          setSelectedIds([incomingItemId]);
+          setSelectedItemId(incomingItemId);
+        }
+        setSelectedCueId(null);
+        setSelectedSubTarget({ kind: 'transition', transitionId });
+      } else {
+        setSelectedSubTarget((prev) => (prev?.kind === 'transition' ? null : prev));
+      }
+    },
+    [],
+  );
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -542,6 +580,7 @@ export function App() {
           setPlayheadFrame(0);
           setSelectedIds([]);
           setSelectedItemId(null);
+          setSelectedCueId(null);
           setSelectedLibraryAssetId(null);
           setSelectedTrackId(doc.timelines[doc.activeTimelineId]?.interaction?.selectedTrackId ?? null);
           setIsPlaying(false);
@@ -1026,7 +1065,9 @@ export function App() {
         trackKindOfTimeline(activeTimeline, preferredTrackId) === clipKind;
       const targetTrack = preferredValid
         ? preferredTrackId!
-        : activeTimeline.tracks[it.track] && !activeTimeline.tracks[it.track]?.locked
+        : activeTimeline.tracks[it.track] &&
+            !activeTimeline.tracks[it.track]?.locked &&
+            trackKindOfTimeline(activeTimeline, it.track) === clipKind
           ? it.track
           : resolveUnlockedTargetTrack(activeTimeline, clipKind, preferredTrackId) ??
             resolveDefaultTargetTrack(activeTimeline, clipKind);
@@ -2135,6 +2176,7 @@ export function App() {
           setTimelineNavStack([]);
           setSelectedIds([]);
           setSelectedItemId(null);
+          setSelectedCueId(null);
           setActiveProject(null);
           void refreshProjects();
         }}
@@ -2144,6 +2186,7 @@ export function App() {
           setActiveTimelineId(tid);
           setSelectedTrackId(activeProject.timelines[tid]?.interaction?.selectedTrackId ?? null);
           setPlayheadFrame(0);
+          setSelectedCueId(null);
           handleSelectItemIds([]);
         }}
         onUndo={() => void runUiTool('undo_last_change', {})}
@@ -2345,6 +2388,10 @@ export function App() {
             await runUiTool('edit_captions', args);
           }}
           onOpenTranscriptWorkspace={() => setShowTranscriptWorkspace(true)}
+          onSeekFrame={seekToFrame}
+          selectedCueId={selectedCueId}
+          onSelectCue={setSelectedCueId}
+          isPlaying={isPlaying}
           {...(libraryWatchProps as unknown as Partial<ComponentProps<typeof LibraryPanel>>)}
         />
 
@@ -2556,6 +2603,8 @@ export function App() {
         isPlaying={isPlaying}
         totalFrames={totalFrames}
         selectedItemId={selectedItemId}
+        selectedCueId={selectedCueId}
+        onSelectCue={setSelectedCueId}
         zoomPxPerSec={zoomPxPerSec}
         disabled={externalLocked}
         onZoomChange={setZoomPxPerSec}
@@ -2590,7 +2639,11 @@ export function App() {
           handleSelectItemIds([]);
         }}
         onUpdateItemTiming={async (itemId, patch) => {
-          await runUiTool('set_item_timing', { itemId, ...patch });
+          if (patch.track) {
+            await runUiTool('edit_item', { updates: [{ itemId, ...patch }] });
+          } else {
+            await runUiTool('set_item_timing', { itemId, ...patch });
+          }
         }}
         project={activeProject}
         selectedIds={selectedIds}
@@ -2604,6 +2657,7 @@ export function App() {
           setActiveTimelineId(tid);
           setSelectedTrackId(activeProject.timelines[tid]?.interaction?.selectedTrackId ?? null);
           setPlayheadFrame(0);
+          setSelectedCueId(null);
           handleSelectItemIds([]);
         }}
         timelineNavStack={timelineNavStack}
@@ -2614,6 +2668,7 @@ export function App() {
           setShuttleSpeed(0);
           setActiveTimelineId(tid);
           setPlayheadFrame(0);
+          setSelectedCueId(null);
           handleSelectItemIds([]);
         }}
         onExitSubdraft={() => {
@@ -2625,6 +2680,7 @@ export function App() {
               setShuttleSpeed(0);
               setActiveTimelineId(parentId);
               setPlayheadFrame(0);
+              setSelectedCueId(null);
               handleSelectItemIds([]);
             }
             return prev.slice(0, -1);
@@ -2634,6 +2690,21 @@ export function App() {
           if (externalLocked) return;
           const asset = activeProject.media[assetId];
           const kind: 'video' | 'audio' = asset?.kind === 'audio' ? 'audio' : 'video';
+          if (
+            trackId &&
+            activeTimeline.tracks[trackId] &&
+            trackKindOfTimeline(activeTimeline, trackId) !== kind
+          ) {
+            showToast(
+              kind === 'audio'
+                ? tt('音频素材不能放到视频轨，请拖到音频轨', 'Audio clips cannot be placed on video tracks')
+                : tt(
+                    '视频或画面素材不能放到音频轨（放在音频轨不会显示画面），请拖到视频轨',
+                    'Visual clips cannot be placed on audio tracks (no picture would appear); drop on a video track',
+                  ),
+            );
+            return;
+          }
           const targetTrack =
             trackId && activeTimeline.tracks[trackId]
               ? trackId

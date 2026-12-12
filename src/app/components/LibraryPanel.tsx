@@ -41,7 +41,7 @@ import {
   TRANSITION_ORDER,
   VECTOR_SHAPE_KINDS,
 } from '../../core/catalogs';
-import type { MediaAsset, TimelineDoc, TimelineItem } from '../../core/types';
+import type { MediaAsset, TimelineDoc, TimelineItem, TrackId } from '../../core/types';
 import { tCatalog } from '../i18n/dict';
 import { useT } from '../i18n/locale';
 import type { DirectoryWatchRule, LibraryPanelWatchProps, WatchImportEvent } from '../types';
@@ -57,7 +57,12 @@ import {
   MediaSourceRangePanel,
   type MediaSourceRange,
 } from './library/MediaSourceRangePanel';
-import { resolveDefaultTargetTrack } from './timeline/timelineUtils';
+import { SubtitleListPanel } from './library/SubtitleListPanel';
+import {
+  extractEditableCuesForTrack,
+  resolveDefaultTargetTrack,
+  trackKindOfTimeline,
+} from './timeline/timelineUtils';
 
 type LibraryTab =
   | 'media'
@@ -151,6 +156,10 @@ export interface LibraryPanelProps extends LibraryPanelWatchProps {
   onAddAuthoredItem: (entry: Record<string, unknown>) => Promise<void>;
   onUpdateCaptions: (args: Record<string, unknown>) => Promise<void>;
   onOpenTranscriptWorkspace?: () => void;
+  onSeekFrame?: (frame: number) => void;
+  selectedCueId?: string | null;
+  onSelectCue?: (cueId: string | null) => void;
+  isPlaying?: boolean;
   selectedAssetId?: string | null;
   onSelectAsset?: (asset: MediaAsset) => void;
 }
@@ -179,6 +188,10 @@ export function LibraryPanel({
   onAddAuthoredItem,
   onUpdateCaptions,
   onOpenTranscriptWorkspace,
+  onSeekFrame,
+  selectedCueId,
+  onSelectCue,
+  isPlaying = false,
   selectedAssetId,
   onSelectAsset,
   watchRules,
@@ -187,6 +200,8 @@ export function LibraryPanel({
 }: LibraryPanelProps) {
   const { locale, tt } = useT();
   const [tab, setTab] = useState<LibraryTab>('media');
+  const [captionViewMode, setCaptionViewMode] = useState<'list' | 'style'>('list');
+  const [activeCaptionTrackId, setActiveCaptionTrackId] = useState<TrackId>('C1');
   const [search, setSearch] = useState('');
   const [srtText, setSrtText] = useState('');
   const [audioCat, setAudioCat] = useState<AudioCategory>('all');
@@ -713,7 +728,22 @@ export function LibraryPanel({
     }
   };
 
-  const caps = timeline.captions;
+  const captionTracks = useMemo(
+    () => timeline.trackOrder.filter((id) => trackKindOfTimeline(timeline, id) === 'caption'),
+    [timeline],
+  );
+  const effectiveCaptionTrackId = useMemo(() => {
+    if (captionTracks.includes(activeCaptionTrackId)) return activeCaptionTrackId;
+    return captionTracks[0] ?? 'C1';
+  }, [activeCaptionTrackId, captionTracks]);
+  const captionCueCount = useMemo(
+    () => extractEditableCuesForTrack(timeline, effectiveCaptionTrackId).length,
+    [timeline, effectiveCaptionTrackId],
+  );
+
+  const caps =
+    timeline.tracks[effectiveCaptionTrackId]?.captions ??
+    (effectiveCaptionTrackId === captionTracks[0] ? timeline.captions : null);
   const defaultTextSizeLabel = formatFontSizeScale(textPxToScale(TEXT_DESIGN_PX_DEFAULT));
 
   return (
@@ -745,7 +775,11 @@ export function LibraryPanel({
             <input
               type="text"
               className="zrjd-input zrjd-input-sm"
-              placeholder={tt('搜索素材、音效、特效、模板...', 'Search media, audio, effects...')}
+              placeholder={
+                tab === 'captions' && captionViewMode === 'list'
+                  ? tt('搜索字幕内容...', 'Search subtitles...')
+                  : tt('搜索素材、音效、特效、模板...', 'Search media, audio, effects...')
+              }
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -1785,103 +1819,147 @@ export function LibraryPanel({
 
           {tab === 'captions' && (
             <div className="zrjd-lib-section">
-              {onOpenTranscriptWorkspace && (
+              <div className="zrjd-chip-group" style={{ marginBottom: 4 }}>
                 <button
                   type="button"
-                  className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
-                  style={{ width: '100%' }}
-                  disabled={disabled}
-                  onClick={onOpenTranscriptWorkspace}
+                  className={`zrjd-chip ${captionViewMode === 'list' ? 'active' : ''}`}
+                  style={{ fontSize: 11, padding: '3px 9px' }}
+                  onClick={() => setCaptionViewMode('list')}
                 >
-                  <Mic size={14} />
-                  <span>{tt('本地语音转文字 / 删词剪辑 / 静音清理', 'Voice to Text / Text Cut / Silence Trim')}</span>
+                  {tt('字幕列表 ({n})', 'Subtitle List ({n})', { n: captionCueCount })}
                 </button>
-              )}
-
-              <div className="zrjd-field">
-                <span>{tt('字幕开关', 'Captions')}</span>
                 <button
-                  className={`zrjd-btn zrjd-btn-sm ${caps?.enabled ? 'zrjd-btn-primary' : ''}`}
-                  disabled={disabled}
-                  onClick={() =>
-                    void onUpdateCaptions({
-                      action: caps?.enabled ? 'disable' : 'enable',
-                    })
-                  }
+                  type="button"
+                  className={`zrjd-chip ${captionViewMode === 'style' ? 'active' : ''}`}
+                  style={{ fontSize: 11, padding: '3px 9px' }}
+                  onClick={() => setCaptionViewMode('style')}
                 >
-                  {caps?.enabled
-                    ? tt('已开启字幕（点击关闭）', 'Captions On (Click to Disable)')
-                    : tt('未开启字幕（点击开启）', 'Captions Off (Click to Enable)')}
+                  {tt('样式与导入', 'Style & Import')}
                 </button>
               </div>
 
-              <div className="zrjd-group-title">
-                {tt('22 套字幕样式', '22 Caption Styles')}
-              </div>
-              <div className="zrjd-card-grid">
-                {CAPTION_STYLES.map((st) => {
-                  const styleTitle = locale === 'en' ? st.label : st.labelZh;
-                  const styleSize = formatFontSizeScale(captionRatioToScale(st.fontSize));
-                  const styleHint = tCatalog(st.hint, locale);
-                  return (
+              {captionViewMode === 'list' ? (
+                <SubtitleListPanel
+                  timeline={timeline}
+                  activeTrackId={effectiveCaptionTrackId}
+                  captionTracks={captionTracks.length > 0 ? captionTracks : ['C1']}
+                  onChangeTrackId={setActiveCaptionTrackId}
+                  searchQuery={search}
+                  playheadFrame={playheadFrame}
+                  isPlaying={isPlaying}
+                  disabled={disabled}
+                  selectedCueId={selectedCueId}
+                  onSelectCue={onSelectCue}
+                  onSeekFrame={onSeekFrame}
+                  onUpdateCaptions={onUpdateCaptions}
+                  onOpenTranscriptWorkspace={onOpenTranscriptWorkspace}
+                  onToast={onToast}
+                />
+              ) : (
+                <>
+                  {onOpenTranscriptWorkspace && (
                     <button
-                      key={st.id}
-                      className={`zrjd-lib-item-btn ${caps?.template === st.id ? 'selected' : ''}`}
+                      type="button"
+                      className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
+                      style={{ width: '100%' }}
                       disabled={disabled}
-                      onClick={() => {
-                        void (async () => {
-                          if (!caps?.enabled) {
-                            await onUpdateCaptions({
-                              action: 'enable',
-                              templatePreset: st.id,
-                            });
-                          } else {
-                            await onUpdateCaptions({
-                              action: 'template',
-                              templatePreset: st.id,
-                            });
-                          }
-                        })();
-                      }}
+                      onClick={onOpenTranscriptWorkspace}
                     >
-                      <span className="zrjd-lib-item-name">{styleTitle}</span>
-                      <span className="zrjd-lib-item-desc">
-                        {tt('字号 {size} · {hint}', 'Size {size} · {hint}', {
-                          size: styleSize,
-                          hint: styleHint,
-                        })}
-                      </span>
+                      <Mic size={14} />
+                      <span>{tt('本地语音转文字 / 删词剪辑 / 静音清理', 'Voice to Text / Text Cut / Silence Trim')}</span>
                     </button>
-                  );
-                })}
-              </div>
+                  )}
 
-              <div className="zrjd-group-title">
-                {tt('导入 SRT 字幕文本', 'Import SRT Subtitles')}
-              </div>
-              <textarea
-                className="zrjd-textarea"
-                rows={4}
-                placeholder={tt(
-                  '1\n00:00:00,000 --> 00:00:02,500\n这里粘贴 SRT 字幕内容',
-                  '1\n00:00:00,000 --> 00:00:02,500\nPaste SRT subtitle content here',
-                )}
-                value={srtText}
-                onChange={(e) => setSrtText(e.target.value)}
-              />
-              <button
-                className="zrjd-btn zrjd-btn-sm zrjd-btn-primary"
-                disabled={disabled || !srtText.trim()}
-                onClick={() => {
-                  void onUpdateCaptions({
-                    action: 'import_srt',
-                    json: JSON.stringify({ srt: srtText }),
-                  });
-                  setSrtText('');
-                }}
-              >
-                {tt('导入字幕并开启', 'Import & Enable Captions')}
-              </button>
+                  <div className="zrjd-field">
+                    <span>{tt('字幕开关', 'Captions')}</span>
+                    <button
+                      className={`zrjd-btn zrjd-btn-sm ${caps?.enabled ? 'zrjd-btn-primary' : ''}`}
+                      disabled={disabled}
+                      onClick={() =>
+                        void onUpdateCaptions({
+                          action: caps?.enabled ? 'disable' : 'enable',
+                          captionTrackId: effectiveCaptionTrackId,
+                        })
+                      }
+                    >
+                      {caps?.enabled
+                        ? tt('已开启字幕（点击关闭）', 'Captions On (Click to Disable)')
+                        : tt('未开启字幕（点击开启）', 'Captions Off (Click to Enable)')}
+                    </button>
+                  </div>
+
+                  <div className="zrjd-group-title">
+                    {tt('22 套字幕样式', '22 Caption Styles')}
+                  </div>
+                  <div className="zrjd-card-grid">
+                    {CAPTION_STYLES.map((st) => {
+                      const styleTitle = locale === 'en' ? st.label : st.labelZh;
+                      const styleSize = formatFontSizeScale(captionRatioToScale(st.fontSize));
+                      const styleHint = tCatalog(st.hint, locale);
+                      return (
+                        <button
+                          key={st.id}
+                          className={`zrjd-lib-item-btn ${caps?.template === st.id ? 'selected' : ''}`}
+                          disabled={disabled}
+                          onClick={() => {
+                            void (async () => {
+                              if (!caps?.enabled) {
+                                await onUpdateCaptions({
+                                  action: 'enable',
+                                  captionTrackId: effectiveCaptionTrackId,
+                                  templatePreset: st.id,
+                                });
+                              } else {
+                                await onUpdateCaptions({
+                                  action: 'template',
+                                  captionTrackId: effectiveCaptionTrackId,
+                                  templatePreset: st.id,
+                                });
+                              }
+                            })();
+                          }}
+                        >
+                          <span className="zrjd-lib-item-name">{styleTitle}</span>
+                          <span className="zrjd-lib-item-desc">
+                            {tt('字号 {size} · {hint}', 'Size {size} · {hint}', {
+                              size: styleSize,
+                              hint: styleHint,
+                            })}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="zrjd-group-title">
+                    {tt('导入 SRT 字幕文本', 'Import SRT Subtitles')}
+                  </div>
+                  <textarea
+                    className="zrjd-textarea"
+                    rows={4}
+                    placeholder={tt(
+                      '1\n00:00:00,000 --> 00:00:02,500\n这里粘贴 SRT 字幕内容',
+                      '1\n00:00:00,000 --> 00:00:02,500\nPaste SRT subtitle content here',
+                    )}
+                    value={srtText}
+                    onChange={(e) => setSrtText(e.target.value)}
+                  />
+                  <button
+                    className="zrjd-btn zrjd-btn-sm zrjd-btn-primary"
+                    disabled={disabled || !srtText.trim()}
+                    onClick={() => {
+                      void onUpdateCaptions({
+                        action: 'import_srt',
+                        captionTrackId: effectiveCaptionTrackId,
+                        json: JSON.stringify({ srt: srtText }),
+                      });
+                      setSrtText('');
+                    }}
+                  >
+                    {tt('导入字幕并开启', 'Import & Enable Captions')}
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>

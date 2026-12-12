@@ -827,7 +827,7 @@ export function validateMacInstallTarget(
   if (!appBundlePath) {
     return {
       ok: false,
-      reason: '无法识别当前 macOS 应用目录；请先将左人剪刀 2.0 拖入“应用程序”文件夹后重试。',
+      reason: '无法识别当前 macOS 应用目录；请先将星火剪拖入“应用程序”文件夹后重试。',
     };
   }
   if (appBundlePath.startsWith('/Volumes/')) {
@@ -839,7 +839,7 @@ export function validateMacInstallTarget(
   if (appBundlePath.includes('/AppTranslocation/')) {
     return {
       ok: false,
-      reason: 'macOS 正在隔离路径中运行软件；请先打开“应用程序”启动一次左人剪刀 2.0，之后即可应用内更新。',
+      reason: 'macOS 正在隔离路径中运行软件；请先打开“应用程序”启动一次星火剪，之后即可应用内更新。',
     };
   }
   const parentDir = appBundlePath.startsWith('/')
@@ -881,7 +881,7 @@ async function findExtractedMacAppBundle(extractDir: string): Promise<string> {
   const appDirs = entries
     .filter((entry) => entry.isDirectory() && entry.name.endsWith('.app'))
     .sort((a, b) => a.name.localeCompare(b.name));
-  for (const preferredName of ['ZuorenJiandao 2.0.app', 'ZuorenJiandao2.app', 'ZuorenJiandao.app']) {
+  for (const preferredName of ['SparkCut.app', 'ZuorenJiandao 2.0.app', 'ZuorenJiandao2.app', 'ZuorenJiandao.app']) {
     const match = appDirs.find((entry) => entry.name === preferredName);
     if (match) {
       const candidate = join(extractDir, match.name);

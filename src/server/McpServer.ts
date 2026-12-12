@@ -86,7 +86,7 @@ export function createMcpProtocolServer(
         tools: { listChanged: false },
       },
       instructions:
-        'ZuorenJiandao 2.0 (左人剪刀 2.0) MCP server. Use begin_edit_session -> mutations -> review_edit_session for safe atomic project edits, or read_project/read_timeline/export_preview_frames for lockless inspection.',
+        'SparkCut (星火剪) MCP server. Use begin_edit_session -> mutations -> review_edit_session for safe atomic project edits, or read_project/read_timeline/export_preview_frames for lockless inspection.',
     },
   );
 

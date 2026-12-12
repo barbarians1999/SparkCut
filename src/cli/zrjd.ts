@@ -514,7 +514,7 @@ function substituteTemplates(
 function helpText(): string {
   const version = readPackageVersion();
   return [
-    `左人剪刀 2.0 命令行工具 zrjd v${version}`,
+    `星火剪 (SparkCut) 命令行工具 zrjd v${version}`,
     '',
     '用法：zrjd <命令> [参数] [选项]',
     '',
@@ -580,7 +580,7 @@ async function handleStatus(flags: ReadonlyMap<string, string | boolean>, asJson
       status,
     };
     const human = [
-      `左人剪刀 2.0 状态：${client.mode === 'online-http' ? `已连接桌面服务 (${client.endpoint})` : '本地离线模式'}`,
+      `星火剪状态：${client.mode === 'online-http' ? `已连接桌面服务 (${client.endpoint})` : '本地离线模式'}`,
       `数据目录：${dataDir}`,
       `可用工具数：${String(status.toolCount ?? ALL_MCP_TOOLS.length)}`,
       `当前工程：${String(status.activeProjectId ?? '（未绑定）')}`,

@@ -159,6 +159,8 @@ export interface TimelinePanelProps {
   markerNoteTriggerSeq?: number;
   previewQualityMode?: 'smooth' | 'original';
   onTogglePreviewQualityMode?: (mode: 'smooth' | 'original') => void;
+  selectedCueId?: string | null;
+  onSelectCue?: (cueId: string | null) => void;
 }
 
 const P2_STYLE_ELEMENT_ID = 'zrjd-timeline-p2-styles';
@@ -972,6 +974,8 @@ export function TimelinePanel({
   markerNoteTriggerSeq,
   previewQualityMode: controlledPreviewQualityMode,
   onTogglePreviewQualityMode,
+  selectedCueId: controlledSelectedCueId,
+  onSelectCue: controlledOnSelectCue,
 }: TimelinePanelProps) {
   const { tt } = useT();
   const paneRef = useRef<HTMLElement | null>(null);
@@ -1087,8 +1091,20 @@ export function TimelinePanel({
     [onSelectIds, onSelectItem, timeline, timelineIndices.groupByItemId],
   );
 
-  // Selected caption cue
-  const [selectedCueId, setSelectedCueId] = useState<string | null>(null);
+  // Selected caption cue (controlled when passed from App, internal fallback otherwise)
+  const [internalSelectedCueId, setInternalSelectedCueId] = useState<string | null>(null);
+  const selectedCueId =
+    controlledSelectedCueId !== undefined ? controlledSelectedCueId : internalSelectedCueId;
+  const handleSelectCue = useCallback(
+    (cueId: string | null) => {
+      if (controlledOnSelectCue) {
+        controlledOnSelectCue(cueId);
+      } else {
+        setInternalSelectedCueId(cueId);
+      }
+    },
+    [controlledOnSelectCue],
+  );
 
   // Target track & default import tracks
   const [selectedTrackId, setSelectedTrackId] = useState<TrackId | null>(
@@ -1892,7 +1908,7 @@ export function TimelinePanel({
       setMarqueeBox(null);
       if (!moved) {
         commitSelection([]);
-        setSelectedCueId(null);
+        handleSelectCue(null);
         setSelectedTransitionId(null);
       }
     };
@@ -2143,7 +2159,6 @@ export function TimelinePanel({
           const hit = trackFromClientY(ev.clientY);
           hoveredTrack = hit.trackId;
           if (hit.trackId && hit.trackId !== item.track) {
-            const srcKind = trackKindOfTimeline(timeline, item.track);
             const dstKind = trackKindOfTimeline(timeline, hit.trackId);
             const dstLocked = timeline.tracks[hit.trackId]?.locked === true;
             if (dstLocked) {
@@ -2153,7 +2168,7 @@ export function TimelinePanel({
                 durationInFrames: origDur,
                 reason: 'locked',
               };
-            } else if (srcKind !== dstKind) {
+            } else if (!isTrackCompatibleWithClipKind(dstKind, item.kind)) {
               nextForbidden = {
                 trackId: hit.trackId,
                 startFrame: Math.max(0, origStart + delta),
@@ -2334,7 +2349,12 @@ export function TimelinePanel({
         if (latestForbidden.reason === 'locked') {
           notify(tt('目标轨道已锁定，无法放置片段', 'Target track is locked and cannot accept clips'));
         } else if (latestForbidden.reason === 'incompatible') {
-          notify(tt('轨道类型不匹配，无法放置到该轨道', 'Track type is incompatible with this clip'));
+          notify(
+            tt(
+              '轨道类型不匹配：视频/画面只能放在视频轨，音频只能放在音频轨',
+              'Incompatible track: visual clips belong on video tracks and audio on audio tracks',
+            ),
+          );
         } else {
           notify(
             tt(
@@ -2432,7 +2452,12 @@ export function TimelinePanel({
           updates: [...mergedUpdates.values()],
           ...(colDeletes.length > 0 ? { deletes: colDeletes } : {}),
         });
-      } else if (onRunTool && (effectiveUpdates.length > 1 || shouldRippleTrim)) {
+      } else if (
+        onRunTool &&
+        (effectiveUpdates.length > 1 ||
+          shouldRippleTrim ||
+          effectiveUpdates.some((u) => Boolean(u.track)))
+      ) {
         if (effectiveUpdates.length === 1 && shouldRippleTrim) {
           await runTool('set_item_timing', {
             itemId: effectiveUpdates[0]!.itemId,
@@ -3689,7 +3714,7 @@ export function TimelinePanel({
           onClipDoubleClick={handleClipDoubleClick}
           onTransitionMouseDown={handleTransitionMouseDown}
           onTransitionContextMenu={handleTransitionContextMenu}
-          onSelectCue={setSelectedCueId}
+          onSelectCue={handleSelectCue}
           onSnapGuideChange={setSnapGuideFrame}
           onRunTool={onRunTool}
           onCreateTrack={handleCreateTrack}

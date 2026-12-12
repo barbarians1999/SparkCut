@@ -1,3 +1,4 @@
+import { isTrackKindCompatibleWithItemKind } from '../../../core/schema';
 import type {
   CaptionsData,
   DragCollisionMode,
@@ -426,9 +427,7 @@ export function isTrackCompatibleWithClipKind(
   trackKind: TrackKind,
   itemKind: string,
 ): boolean {
-  if (trackKind === 'audio') return itemKind === 'audio';
-  if (trackKind === 'caption') return itemKind === 'captions';
-  return itemKind !== 'audio' && itemKind !== 'captions';
+  return isTrackKindCompatibleWithItemKind(trackKind, itemKind);
 }
 
 export function findTrackCollisions(

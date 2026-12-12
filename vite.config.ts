@@ -4,7 +4,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, resolve, sep } from 'node:path';
 
 const appPackage = JSON.parse(readFileSync('package.json', 'utf8')) as { version?: string };
-const appVersion = appPackage.version ?? '2.0.0';
+const appVersion = appPackage.version ?? '0.1.0';
 
 const MIME_TYPES: Record<string, string> = {
   '.cube': 'text/plain; charset=utf-8',

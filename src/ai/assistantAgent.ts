@@ -303,7 +303,7 @@ export class AssistantAgent {
 
   private buildSystemPrompt(req: AssistantChatRequest, skill?: AssistantSkill): string {
     const parts: string[] = [
-      '你是「左人剪刀 2.0」内置视频剪辑助手。请用简洁清晰的日常中文（若用户使用英文则用英文）回复，避免堆砌底层技术术语。',
+      '你是「星火剪 (SparkCut)」内置视频剪辑助手。请用简洁清晰的日常中文（若用户使用英文则用英文）回复，避免堆砌底层技术术语。',
       '操作规则：',
       '1. 修改工程前可先调用 read_project / read_timeline 查看当前轨道与片段；必须使用工程内已存在的轨道编号（如 V1、V2、A1、A2、C1），严禁隐式新建或删除轨道。',
       '2. 如需确认画面效果，请调用 view_timeline_frames 或 export_preview_frames 进行后台静默抽帧；严禁主动触发正式成片导出（submit_export / submit_render_job 受安全保护禁止自动调用）。',

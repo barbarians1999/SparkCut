@@ -43,6 +43,7 @@ import {
 } from '../core/projectStore';
 import {
   createDefaultTimelineDoc,
+  isTrackKindCompatibleWithItemKind,
   normalizeTimelineDoc,
   parseProjectDoc,
   timelineDurationFrames,
@@ -266,6 +267,27 @@ export class SessionEngine {
   private assertTrackUnlocked(timeline: TimelineDoc, trackId: string): void {
     if (timeline.tracks[trackId]?.locked === true) {
       throw new Error('该轨道已锁定，无法修改或放置片段');
+    }
+  }
+
+  private assertTrackKindCompatible(
+    timeline: TimelineDoc,
+    trackId: string,
+    itemKind: string,
+  ): void {
+    const tKind = trackKindOf(timeline, trackId);
+    if (!isTrackKindCompatibleWithItemKind(tKind, itemKind)) {
+      if (tKind === 'audio') {
+        throw new Error(
+          `轨道类型不匹配：无法将视频或画面片段放入音频轨 "${trackId}"，请选择视频轨。`,
+        );
+      }
+      if (tKind === 'caption') {
+        throw new Error(`轨道类型不匹配：字幕轨 "${trackId}" 仅支持字幕片段。`);
+      }
+      throw new Error(
+        `轨道类型不匹配：无法将${itemKind === 'audio' ? '音频' : '字幕'}片段放入视频轨 "${trackId}"。`,
+      );
     }
   }
 
@@ -2558,6 +2580,7 @@ export class SessionEngine {
       if (typeof rawTrackRef === 'string') {
         const nextTrack = resolveTrackId(timeline, rawTrackRef);
         this.assertTrackUnlocked(timeline, nextTrack);
+        this.assertTrackKindCompatible(timeline, nextTrack, item.kind);
         item.track = nextTrack;
       }
       if (typeof args.startFrame === 'number' && Number.isFinite(args.startFrame)) {
@@ -2579,8 +2602,16 @@ export class SessionEngine {
     if (name === 'set_item_timing') {
       const item = resolveItemByIdOrPrefix(timeline, typeof args.itemId === 'string' ? args.itemId : undefined);
       this.assertTrackUnlocked(timeline, item.track);
+      const oldTrack = item.track;
       const oldStart = item.startFrame;
       const oldEnd = item.startFrame + item.durationInFrames;
+      const rawTrackRef = args.track ?? args.trackId;
+      if (typeof rawTrackRef === 'string') {
+        const nextTrack = resolveTrackId(timeline, rawTrackRef);
+        this.assertTrackUnlocked(timeline, nextTrack);
+        this.assertTrackKindCompatible(timeline, nextTrack, item.kind);
+        item.track = nextTrack;
+      }
       if (typeof args.startFrame === 'number' && Number.isFinite(args.startFrame)) {
         item.startFrame = Math.max(0, Math.round(args.startFrame));
       }
@@ -2594,7 +2625,12 @@ export class SessionEngine {
         item.fadeOutFrames = Math.max(0, Math.round(args.fadeOutSeconds * timeline.fps));
       }
       const mainTrackId = timeline.interaction?.mainTrackId ?? 'V1';
-      if (timeline.interaction?.linkage === true && item.track === mainTrackId && item.startFrame !== oldStart) {
+      if (
+        timeline.interaction?.linkage === true &&
+        oldTrack === mainTrackId &&
+        item.track === mainTrackId &&
+        item.startFrame !== oldStart
+      ) {
         this.shiftLinkedFollowers(timeline, item.id, item.startFrame - oldStart);
       }
       const newEnd = item.startFrame + item.durationInFrames;
@@ -5014,6 +5050,7 @@ export class SessionEngine {
       if (typeof trackVal === 'string') {
         const nextTrack = resolveTrackId(draftTl, trackVal);
         this.assertTrackUnlocked(draftTl, nextTrack);
+        this.assertTrackKindCompatible(draftTl, nextTrack, item.kind);
         item.track = nextTrack;
       }
       const startVal = rawEntry.fromFrame ?? rawEntry.startFrame;
@@ -5169,6 +5206,7 @@ export class SessionEngine {
     const trackRef = typeof rawTrack === 'string' ? rawTrack : undefined;
     const trackId = resolveTrackId(timeline, trackRef, preferredTrackKind);
     this.assertTrackUnlocked(timeline, trackId);
+    this.assertTrackKindCompatible(timeline, trackId, typeStr);
     const startFrameRaw = raw.fromFrame ?? raw.startFrame;
     const startFrame =
       typeof startFrameRaw === 'number' && Number.isFinite(startFrameRaw)

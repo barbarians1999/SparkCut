@@ -120,10 +120,27 @@ export function ProjectDashboard({
       <header className="zrjd-dash-header">
         <div className="zrjd-dash-brand">
           <div className="zrjd-logo-mark">
-            <Film size={18} />
+            <svg width="34" height="34" viewBox="0 0 512 512" aria-hidden="true">
+              <defs>
+                <linearGradient id="sparkcut-dash-bg" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#222733" />
+                  <stop offset="100%" stopColor="#0B0D11" />
+                </linearGradient>
+                <linearGradient id="sparkcut-dash-blade" x1="250" y1="120" x2="360" y2="390" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stopColor="#FF5442" />
+                  <stop offset="100%" stopColor="#C91D13" />
+                </linearGradient>
+              </defs>
+              <rect x="32" y="32" width="448" height="448" rx="104" fill="url(#sparkcut-dash-bg)" />
+              <rect x="34" y="34" width="444" height="444" rx="102" fill="none" stroke="#FFFFFF" strokeOpacity="0.14" strokeWidth="4" />
+              <path d="M96 154h184l-26 48H144v108h86l-26 48H96z" fill="#F4F6FA" />
+              <path d="M366 154h50v204H264l26-48h78V202h-28z" fill="#F4F6FA" />
+              <path d="M294 114l56 14-88 270-56-14z" fill="url(#sparkcut-dash-blade)" />
+              <path d="M342 224l46 32-46 32z" fill="#FF5442" />
+            </svg>
           </div>
           <div>
-            <div className="zrjd-brand-title">{tt('左人剪刀 2.0', 'ZuorenJiandao 2.0')}</div>
+            <div className="zrjd-brand-title">{tt('星火剪', 'SparkCut')}</div>
             <div className="zrjd-brand-sub">
               {tt(
                 '全效果所见即所得 · 硬件加速流畅剪辑 · 支持智能助手协作',

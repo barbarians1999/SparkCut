@@ -33,6 +33,7 @@ import {
   formatFramesTimecode,
   formatVolumeDbText,
   getTrackHeightPx,
+  isTrackCompatibleWithClipKind,
   rangeIntersectsWindow,
   trackKindOfTimeline,
   type TimelineFrameWindow,
@@ -517,7 +518,8 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
   const volPrefix = locale === 'en' ? 'Drag volume:' : '拖动调整音量：';
   const cfg = timeline.tracks[trackId];
   const isLocked = cfg?.locked === true;
-  const isCaptionTrack = trackKindOfTimeline(timeline, trackId) === 'caption';
+  const laneTrackKind = trackKindOfTimeline(timeline, trackId);
+  const isCaptionTrack = laneTrackKind === 'caption';
   const isForbiddenLane = forbiddenDropState?.trackId === trackId;
 
   const visibleEntries = useMemo(() => {
@@ -707,6 +709,12 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
         const inTr = transitionByIncomingId.get(id) ?? null;
         const isGrouped = groupByItemId.has(id);
         const isCollisionForbidden = isDragged && forbiddenDropState?.reason === 'collision';
+        const isTrackMismatch = !isTrackCompatibleWithClipKind(laneTrackKind, item.kind);
+        const trackMismatchLabel = isTrackMismatch
+          ? laneTrackKind === 'audio'
+            ? tt('无画面·可拖回视频轨', 'No video · drag to video track')
+            : tt('轨道不匹配·可拖回', 'Wrong track · drag to fix')
+          : undefined;
 
         const effFadeIn =
           fadeDragPreview?.itemId === id && fadeDragPreview.side === 'in'
@@ -777,6 +785,7 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
             fadeInPrefix={fadeInPrefix}
             fadeOutPrefix={fadeOutPrefix}
             volPrefix={volPrefix}
+            trackMismatchLabel={trackMismatchLabel}
             locale={locale}
             onSetDropHoverTrackId={onSetDropHoverTrackId}
             onSetAltDropClipId={onSetAltDropClipId}
@@ -934,6 +943,7 @@ interface ClipNodeProps {
   fadeInPrefix: string;
   fadeOutPrefix: string;
   volPrefix: string;
+  trackMismatchLabel?: string;
   locale: 'zh' | 'en';
   onSetDropHoverTrackId: (trackId: TrackId | null) => void;
   onSetAltDropClipId: (clipId: string | null) => void;
@@ -990,6 +1000,7 @@ const ClipNode = memo(function ClipNode({
   fadeInPrefix,
   fadeOutPrefix,
   volPrefix,
+  trackMismatchLabel,
   locale,
   onSetDropHoverTrackId,
   onSetAltDropClipId,
@@ -1062,7 +1073,7 @@ const ClipNode = memo(function ClipNode({
       }}
       onDoubleClick={(e) => onClipDoubleClick(e, item)}
       onContextMenu={(e) => onClipContextMenu(e, item)}
-      title={`${item.name} · ${kindText}`}
+      title={trackMismatchLabel ? `${item.name} · ${kindText}（${trackMismatchLabel}）` : `${item.name} · ${kindText}`}
     >
       <div className="zrjd-clip-surface">
         {(item.kind === 'video' || item.kind === 'audio') && !isNarrowClip && visibleWindow && (
@@ -1091,6 +1102,23 @@ const ClipNode = memo(function ClipNode({
             {!isCompactClip && <span className="zrjd-clip-kind">{kindText}</span>}
             {isGrouped && !isCompactClip && (
               <span className="zrjd-clip-group-tag">{groupTagLabel}</span>
+            )}
+            {trackMismatchLabel && (
+              <span
+                style={{
+                  marginRight: 5,
+                  padding: '1px 5px',
+                  borderRadius: 4,
+                  fontSize: 10,
+                  fontWeight: 700,
+                  background: 'rgba(245, 158, 11, 0.94)',
+                  color: '#111827',
+                  flexShrink: 0,
+                  lineHeight: 1.3,
+                }}
+              >
+                {trackMismatchLabel}
+              </span>
             )}
             <span className="zrjd-clip-name">{item.name}</span>
           </div>

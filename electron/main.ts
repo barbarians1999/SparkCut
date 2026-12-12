@@ -1698,18 +1698,18 @@ async function runDesktopApp(): Promise<void> {
   const iconCandidates =
     process.platform === 'win32'
       ? [
-          path.join(dirs.assetsDir, 'branding', 'zuoren-jiandao-icon.ico'),
-          path.join(dirs.publicDir, 'zuoren-jiandao-icon.png'),
+          path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.ico'),
+          path.join(dirs.publicDir, 'sparkcut-icon.png'),
         ]
       : process.platform === 'darwin'
         ? [
-            path.join(dirs.assetsDir, 'branding', 'zuoren-jiandao-icon.icns'),
-            path.join(dirs.publicDir, 'zuoren-jiandao-icon.png'),
+            path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.icns'),
+            path.join(dirs.publicDir, 'sparkcut-icon.png'),
           ]
         : [
-            path.join(dirs.publicDir, 'zuoren-jiandao-icon.png'),
-            path.join(dirs.assetsDir, 'branding', 'zuoren-jiandao-icon.png'),
-            path.join(dirs.assetsDir, 'branding', 'zuoren-jiandao-icon.ico'),
+            path.join(dirs.publicDir, 'sparkcut-icon.png'),
+            path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.png'),
+            path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.ico'),
           ];
   const iconPath = iconCandidates.find((p) => existsSync(p)) ?? '';
   mainWindow = new BrowserWindow({

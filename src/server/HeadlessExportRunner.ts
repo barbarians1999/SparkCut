@@ -385,6 +385,11 @@ export function findElectronBinary(appRoot = resolveAppRoot()): string {
     const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
     const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
     packagedCandidates.push(
+      path.resolve(cliDir, '..', '..', 'SparkCut.exe'),
+      path.join(localAppData, 'Programs', '星火剪', 'SparkCut.exe'),
+      path.join(localAppData, 'Programs', 'SparkCut', 'SparkCut.exe'),
+      path.join(programFiles, '星火剪', 'SparkCut.exe'),
+      path.join(programFiles, 'SparkCut', 'SparkCut.exe'),
       path.resolve(cliDir, '..', '..', 'ZuorenJiandao2.exe'),
       path.join(localAppData, 'Programs', '左人剪刀 2.0', 'ZuorenJiandao2.exe'),
       path.join(localAppData, 'Programs', 'ZuorenJiandao 2.0', 'ZuorenJiandao2.exe'),
@@ -392,6 +397,8 @@ export function findElectronBinary(appRoot = resolveAppRoot()): string {
     );
   } else if (process.platform === 'darwin') {
     packagedCandidates.push(
+      path.resolve(cliDir, '..', '..', 'MacOS', 'SparkCut'),
+      '/Applications/SparkCut.app/Contents/MacOS/SparkCut',
       path.resolve(cliDir, '..', '..', 'MacOS', 'ZuorenJiandao 2.0'),
       '/Applications/ZuorenJiandao 2.0.app/Contents/MacOS/ZuorenJiandao 2.0',
     );
@@ -399,6 +406,10 @@ export function findElectronBinary(appRoot = resolveAppRoot()): string {
     const appImage = process.env.APPIMAGE?.trim();
     if (appImage) packagedCandidates.push(appImage);
     packagedCandidates.push(
+      path.resolve(cliDir, '..', '..', 'SparkCut'),
+      '/opt/SparkCut/sparkcut',
+      '/opt/SparkCut/zuoren-jiandao-2',
+      path.join(os.homedir(), 'Applications', 'SparkCut.AppImage'),
       path.resolve(cliDir, '..', '..', 'zuoren-jiandao-2'),
       path.resolve(cliDir, '..', '..', 'ZuorenJiandao2'),
       path.resolve(cliDir, '..', '..', 'ZuorenJiandao 2.0'),

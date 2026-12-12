@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
-  <title>左人剪刀：切帧</title>
-  <rect x="40" y="40" width="432" height="432" rx="82" fill="#F3E8C9"/>
-  <g fill="#090909">
-    <path d="M84 170h229l-19 37H119v98h146l-19 36H84z"/>
-    <path d="M393 170h35v171H281l19-36h93v-98h-19z"/>
-  </g>
-  <path d="m316 141 43 12-40 75-43-12z" fill="#D83C2D"/>
-</svg>

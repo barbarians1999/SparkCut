@@ -1,11 +1,4 @@
 import type {
-  AssistantChatMessage,
-  AssistantChatRequest,
-  AssistantChatResult,
-  AssistantSkill,
-  AssistantToolCallTrace,
-} from '../ai/assistantAgent';
-import type {
   AssistantConfigPatch,
   AssistantProvider,
   AssistantStorageMode,
@@ -425,7 +418,7 @@ export interface ZrjdApi {
   semanticSearch: (opts: SemanticSearchOptions) => Promise<SemanticSearchResult>;
   trackObject: (opts: ObjectTrackingOptions) => Promise<ObjectTrackingResult>;
 
-  // M4 Stale Session Recovery, Built-in AI Assistant, Stock Media & Export Progress/Preflight
+  // M4 Stale Session Recovery, Stock Media & Export Progress/Preflight
   listStaleEditSessions: (projectId?: string) => Promise<StaleSessionInfo[]>;
   forceReleaseStaleSessions: (projectId?: string) => Promise<{
     releasedCount: number;
@@ -434,12 +427,6 @@ export interface ZrjdApi {
   }>;
   assistantConfigGet: () => Promise<SanitizedAssistantConfig>;
   assistantConfigSet: (patch: AssistantConfigPatch) => Promise<SanitizedAssistantConfig>;
-  assistantListSkills: () => Promise<AssistantSkill[]>;
-  assistantChat: (
-    messagesOrReq: AssistantChatMessage[] | AssistantChatRequest,
-    projectId?: string,
-    opts?: { timelineId?: string; skillId?: string; maxToolRounds?: number },
-  ) => Promise<AssistantChatResult>;
   stockSearch: (
     queryOrOpts: string | StockSearchOptions,
     provider?: StockProviderId,
@@ -461,6 +448,12 @@ export interface ZrjdApi {
   installCliPath: () => Promise<CliInstallResult>;
   onUpdateProgress: (callback: (event: UpdateProgressEvent) => void) => () => void;
 }
+
+export type ActiveSubSelection =
+  | { kind: 'effect'; itemId: string; effectId: string; label?: string }
+  | { kind: 'mask'; itemId: string }
+  | { kind: 'motion-keyframe'; itemId: string; localFrame: number }
+  | { kind: 'transition'; transitionId: string };
 
 export interface HeadlessJobInitPayload {
   job: HeadlessExportJob;
