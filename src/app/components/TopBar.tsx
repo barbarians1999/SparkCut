@@ -1,0 +1,509 @@
+import { useCallback, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  ArrowLeft,
+  Bot,
+  Cpu,
+  Download,
+  History,
+  Keyboard,
+  Mic,
+  Redo2,
+  ScanLine,
+  Settings,
+  ShieldAlert,
+  Sparkles,
+  Undo2,
+  Zap,
+} from 'lucide-react';
+import type { RenderTelemetry } from '../../core/contracts';
+import type { ProjectDoc, TimelineDoc } from '../../core/types';
+import type { HwPolicy } from '../../platform/types';
+import { useT } from '../i18n/locale';
+import { useShortcuts, type ShortcutPreset } from '../shortcuts';
+import type { ProjectLockStatus } from '../types';
+import { formatAspectLabel } from '../utils/format';
+import { AiAssistantDrawer } from './AiAssistantDrawer';
+import { SkinPicker } from './SkinPicker';
+
+interface StaleSessionEntry {
+  sessionId: string;
+  projectId?: string;
+  owner?: string;
+  pid?: number;
+}
+
+interface TopBarProps {
+  project: ProjectDoc;
+  timeline: TimelineDoc;
+  telemetry: RenderTelemetry | null;
+  hwPolicy: HwPolicy | null;
+  lockStatus: ProjectLockStatus;
+  platform: string;
+  saveState?: 'saved' | 'saving' | 'error';
+  onRetrySave?: () => void;
+  onBackToDashboard: () => void;
+  onSwitchTimeline: (timelineId: string) => void;
+  onUndo: () => void;
+  onRedo: () => void;
+  onRecoverLock: () => void;
+  onOpenExport: () => void;
+  onOpenShortcuts?: () => void;
+  onOpenVersionHistory?: () => void;
+  onOpenMcpGuide?: () => void;
+  onOpenSettings?: () => void;
+  onOpenTranscriptWorkspace?: () => void;
+  onOpenSceneDetect?: () => void;
+  onWindowControl: (action: 'minimize' | 'maximize' | 'close') => void;
+}
+
+export function TopBar({
+  project,
+  timeline,
+  telemetry,
+  hwPolicy,
+  lockStatus,
+  platform,
+  saveState = 'saved',
+  onRetrySave,
+  onBackToDashboard,
+  onSwitchTimeline,
+  onUndo,
+  onRedo,
+  onRecoverLock,
+  onOpenExport,
+  onOpenShortcuts,
+  onOpenVersionHistory,
+  onOpenMcpGuide,
+  onOpenSettings,
+  onOpenTranscriptWorkspace,
+  onOpenSceneDetect,
+  onWindowControl,
+}: TopBarProps) {
+  const { tt } = useT();
+  const { preset, setPreset } = useShortcuts();
+  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
+  const [staleSessions, setStaleSessions] = useState<StaleSessionEntry[]>([]);
+  const [releasingStale, setReleasingStale] = useState(false);
+
+  const refreshStaleSessions = useCallback(async () => {
+    const api = window.zrjdApi as Record<string, any> | undefined;
+    if (typeof api?.listStaleEditSessions !== 'function') {
+      setStaleSessions([]);
+      return;
+    }
+    try {
+      const list = (await api.listStaleEditSessions(project.id)) as unknown;
+      if (Array.isArray(list)) {
+        setStaleSessions(list as StaleSessionEntry[]);
+      } else {
+        setStaleSessions([]);
+      }
+    } catch {
+      // ignore polling error
+    }
+  }, [project.id]);
+
+  useEffect(() => {
+    void refreshStaleSessions();
+    const timer = window.setInterval(() => {
+      void refreshStaleSessions();
+    }, 12_000);
+    const api = window.zrjdApi as Record<string, any> | undefined;
+    const unsub =
+      typeof api?.onProjectCommitted === 'function'
+        ? api.onProjectCommitted(() => {
+            void refreshStaleSessions();
+          })
+        : undefined;
+    return () => {
+      window.clearInterval(timer);
+      if (typeof unsub === 'function') unsub();
+    };
+  }, [refreshStaleSessions]);
+
+  const handleForceReleaseStale = useCallback(async () => {
+    if (releasingStale) return;
+    const api = window.zrjdApi as Record<string, any> | undefined;
+    setReleasingStale(true);
+    try {
+      if (typeof api?.forceReleaseStaleSessions === 'function') {
+        await api.forceReleaseStaleSessions(project.id);
+      } else {
+        onRecoverLock();
+      }
+      await refreshStaleSessions();
+    } finally {
+      setReleasingStale(false);
+    }
+  }, [releasingStale, project.id, onRecoverLock, refreshStaleSessions]);
+
+  const externalLock =
+    lockStatus.locked && lockStatus.lock && lockStatus.lock.owner !== 'ui';
+  const timelines = Object.values(project.timelines)
+    .filter((t) => !t.hidden)
+    .sort((a, b) => a.order - b.order);
+  const isGpu = telemetry?.backend !== 'cpu-fallback';
+  const hasHwEncode = Boolean(hwPolicy && !hwPolicy.hwEncodeH264.startsWith('lib'));
+
+  return (
+    <header className="zrjd-topbar zrjd-row-40">
+      <div className="zrjd-topbar-left">
+        <button
+          type="button"
+          className="zrjd-icon-btn"
+          onClick={onBackToDashboard}
+          title={tt('返回工程列表', 'Back to Projects')}
+          aria-label={tt('返回工程列表', 'Back to Projects')}
+        >
+          <ArrowLeft size={16} />
+        </button>
+
+        <div className="zrjd-topbar-project">
+          <span className="zrjd-topbar-title" title={project.name}>
+            {project.name}
+          </span>
+          <span className="zrjd-badge zrjd-topbar-meta" style={{ whiteSpace: 'nowrap' }}>
+            {formatAspectLabel(timeline.width, timeline.height)} · {timeline.fps}{' '}
+            {tt('帧/秒', 'fps')}
+          </span>
+        </div>
+
+        {timelines.length > 1 && (
+          <select
+            className="zrjd-select zrjd-select-sm"
+            aria-label={tt('切换时间轴草稿', 'Switch Timeline')}
+            value={timeline.id}
+            onChange={(e) => onSwitchTimeline(e.target.value)}
+          >
+            {timelines.map((tl) => (
+              <option key={tl.id} value={tl.id}>
+                {tl.name}
+              </option>
+            ))}
+          </select>
+        )}
+
+        <div className="zrjd-topbar-divider" />
+
+        <div
+          className="zrjd-btn-group"
+          role="group"
+          aria-label={tt('撤销与重做', 'Undo and Redo')}
+        >
+          <button
+            type="button"
+            className="zrjd-icon-btn"
+            onClick={onUndo}
+            disabled={Boolean(externalLock)}
+            title={tt('撤销 (Ctrl+Z)', 'Undo (Ctrl+Z)')}
+            aria-label={tt('撤销', 'Undo')}
+          >
+            <Undo2 size={15} />
+          </button>
+          <span className="zrjd-btn-group-divider" aria-hidden="true" />
+          <button
+            type="button"
+            className="zrjd-icon-btn"
+            onClick={onRedo}
+            disabled={Boolean(externalLock)}
+            title={tt('重做 (Ctrl+Y)', 'Redo (Ctrl+Y)')}
+            aria-label={tt('重做', 'Redo')}
+          >
+            <Redo2 size={15} />
+          </button>
+        </div>
+      </div>
+
+      <div className="zrjd-topbar-center">
+        {staleSessions.length > 0 && (
+          <div className="zrjd-agent-banner" data-stale-session-count={staleSessions.length}>
+            <ShieldAlert size={13} />
+            <span>
+              {tt('挂起会话 ({n})', 'Stale Sessions ({n})', { n: staleSessions.length })}
+            </span>
+            <button
+              type="button"
+              className="zrjd-banner-btn"
+              data-force-release-stale="true"
+              disabled={releasingStale}
+              onClick={() => void handleForceReleaseStale()}
+            >
+              {releasingStale
+                ? tt('释放中…', 'Releasing…')
+                : tt('强制释放挂起会话', 'Force Release Stale Sessions')}
+            </button>
+          </div>
+        )}
+        {externalLock ? (
+          <div className="zrjd-agent-banner">
+            <Bot size={14} />
+            <span>
+              {tt(
+                '外部助手正在编辑此工程（已切换为只读保护）',
+                'External assistant is editing (read-only protection)',
+              )}
+            </span>
+            {!lockStatus.alive && (
+              <button type="button" className="zrjd-banner-btn" onClick={onRecoverLock}>
+                <ShieldAlert size={12} />
+                {tt('解除旧锁定', 'Clear Stale Lock')}
+              </button>
+            )}
+          </div>
+        ) : saveState === 'saving' ? (
+          <span className="zrjd-rev-label" data-save-state="saving" style={{ whiteSpace: 'nowrap' }}>
+            ◌ {tt('保存中…', 'Saving…')}
+          </span>
+        ) : saveState === 'error' ? (
+          <button
+            type="button"
+            className="zrjd-banner-btn"
+            data-save-state="error"
+            onClick={onRetrySave}
+            style={{
+              color: 'var(--danger)',
+              borderColor: 'color-mix(in srgb, var(--danger) 45%, transparent)',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            ● {tt('保存失败，点击重试', 'Save failed — click to retry')}
+          </button>
+        ) : (
+          <span
+            className="zrjd-rev-label"
+            data-save-state="saved"
+            title={tt('已自动保存到本机（第 {rev} 次保存）', 'Auto-saved locally (Save #{rev})', {
+              rev: project.revision,
+            })}
+            style={{ whiteSpace: 'nowrap' }}
+          >
+            <span style={{ color: 'var(--success)', marginRight: 4 }}>●</span>
+            {tt('已保存', 'Saved')}
+          </span>
+        )}
+      </div>
+
+      <div className="zrjd-topbar-right">
+        <div
+          className={`zrjd-status-pill ${isGpu ? 'gpu' : 'cpu'}`}
+          title={
+            telemetry?.fallbackReason
+              ? tt('当前使用兼容模式：{reason}', 'Compatibility mode: {reason}', {
+                  reason: telemetry.fallbackReason,
+                })
+              : tt(
+                  '显卡渲染加速已就绪，预览画面与成片完全一致',
+                  'GPU acceleration ready — preview matches export',
+                )
+          }
+        >
+          {isGpu ? <Zap size={12} /> : <Cpu size={12} />}
+          <span>{isGpu ? tt('显卡加速就绪', 'GPU Ready') : tt('处理器兼容模式', 'Compatibility Mode')}</span>
+          {telemetry && (
+            <span className="zrjd-status-ms">{telemetry.frameMs.toFixed(1)} ms</span>
+          )}
+        </div>
+
+        {hwPolicy && (
+          <span
+            className="zrjd-pill zrjd-pill-hw"
+            title={
+              hasHwEncode
+                ? tt('硬件加速编码器：{codec}', 'Hardware encoder: {codec}', {
+                    codec: hwPolicy.hwEncodeH264,
+                  })
+                : tt('当前使用处理器进行视频编码', 'Software video encoding active')
+            }
+          >
+            {hasHwEncode ? tt('硬件加速已开启', 'Hardware Accel') : tt('标准编码', 'Standard Encoder')}
+          </span>
+        )}
+
+        <div
+          className="zrjd-topbar-pill-group"
+          role="group"
+          aria-label={tt('快捷键方案', 'Shortcut Preset')}
+        >
+          <select
+            className="zrjd-select zrjd-select-sm"
+            aria-label={tt('切换快捷键方案', 'Switch shortcut preset')}
+            value={preset}
+            onChange={(e) => {
+              const next = e.target.value as ShortcutPreset;
+              setPreset(next);
+              void window.zrjdApi?.updateAppSettings?.({ shortcutPreset: next }).catch(() => {});
+              if (next === 'custom') {
+                onOpenShortcuts?.();
+              }
+            }}
+            style={{
+              width: 'auto',
+              height: 34,
+              border: 'none',
+              background: 'transparent',
+              padding: '0 8px 0 10px',
+              fontSize: 12,
+              cursor: 'pointer',
+            }}
+          >
+            <option value="jianying">{tt('剪映快捷键', 'Jianying Keys')}</option>
+            <option value="premiere">{tt('PR 快捷键', 'Premiere Keys')}</option>
+            <option value="custom">{tt('自定义…', 'Custom…')}</option>
+          </select>
+          {onOpenShortcuts && (
+            <>
+              <span className="zrjd-btn-group-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className="zrjd-icon-btn"
+                onClick={onOpenShortcuts}
+                title={tt('设置与自定义快捷键', 'Customize keyboard shortcuts')}
+                aria-label={tt('快捷键设置', 'Keyboard Shortcuts')}
+              >
+                <Keyboard size={15} />
+              </button>
+            </>
+          )}
+        </div>
+
+        <SkinPicker size="md" />
+
+        {(onOpenTranscriptWorkspace || onOpenSceneDetect) && (
+          <div
+            className="zrjd-topbar-pill-group"
+            role="group"
+            aria-label={tt('智能剪辑工具', 'Smart Edit Tools')}
+          >
+            {onOpenTranscriptWorkspace && (
+              <button
+                type="button"
+                className="zrjd-icon-btn zrjd-topbar-btn"
+                onClick={onOpenTranscriptWorkspace}
+                title={tt('本地语音转文字 / 删词剪辑 / 静音清理', 'Voice to Text / Text Cut / Silence Trim')}
+                aria-label={tt('文稿工作台', 'Transcript Workspace')}
+              >
+                <Mic size={15} />
+              </button>
+            )}
+            {onOpenTranscriptWorkspace && onOpenSceneDetect && (
+              <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            )}
+            {onOpenSceneDetect && (
+              <button
+                type="button"
+                className="zrjd-icon-btn zrjd-topbar-btn"
+                onClick={onOpenSceneDetect}
+                title={tt('镜头切分检测', 'Scene Cut Detection')}
+                aria-label={tt('镜头切分检测', 'Scene Cut Detection')}
+              >
+                <ScanLine size={15} />
+              </button>
+            )}
+          </div>
+        )}
+
+        {onOpenVersionHistory && (
+          <button
+            type="button"
+            className="zrjd-icon-btn"
+            onClick={onOpenVersionHistory}
+            title={tt('版本历史快照 (Ctrl+S)', 'Version History (Ctrl+S)')}
+            aria-label={tt('版本历史', 'Version History')}
+          >
+            <History size={15} />
+          </button>
+        )}
+
+        <button
+          type="button"
+          className={`zrjd-btn zrjd-btn-md ${aiDrawerOpen ? 'zrjd-btn-primary' : ''}`}
+          data-ai-assistant-toggle="true"
+          onClick={() => setAiDrawerOpen((v) => !v)}
+          title={tt('打开内置 AI 剪辑助手', 'Toggle Built-in AI Assistant')}
+          aria-label={tt('AI 助手', 'AI Assistant')}
+          aria-pressed={aiDrawerOpen}
+        >
+          <Sparkles size={14} />
+          <span>{tt('AI 助手', 'AI Assistant')}</span>
+        </button>
+
+        {onOpenMcpGuide && (
+          <button
+            type="button"
+            className="zrjd-icon-btn"
+            onClick={onOpenMcpGuide}
+            title={tt('智能助手连接 (MCP / CLI)', 'Smart Assistant Connection')}
+            aria-label={tt('智能助手连接', 'Assistant Connection')}
+          >
+            <Bot size={15} />
+          </button>
+        )}
+
+        {onOpenSettings && (
+          <button
+            type="button"
+            className="zrjd-icon-btn"
+            onClick={onOpenSettings}
+            title={tt('偏好设置', 'Settings')}
+            aria-label={tt('设置', 'Settings')}
+          >
+            <Settings size={15} />
+          </button>
+        )}
+
+        <button
+          type="button"
+          className="zrjd-btn zrjd-btn-primary zrjd-btn-md zrjd-topbar-export"
+          onClick={onOpenExport}
+        >
+          <Download size={14} />
+          {tt('导出视频', 'Export')}
+        </button>
+
+        {platform === 'win32' && (
+          <div className="zrjd-win-controls">
+            <button
+              type="button"
+              className="zrjd-win-btn"
+              onClick={() => onWindowControl('minimize')}
+              title={tt('最小化', 'Minimize')}
+              aria-label={tt('最小化', 'Minimize')}
+            >
+              ─
+            </button>
+            <button
+              type="button"
+              className="zrjd-win-btn"
+              onClick={() => onWindowControl('maximize')}
+              title={tt('最大化', 'Maximize')}
+              aria-label={tt('最大化', 'Maximize')}
+            >
+              □
+            </button>
+            <button
+              type="button"
+              className="zrjd-win-btn zrjd-win-close"
+              onClick={() => onWindowControl('close')}
+              title={tt('关闭', 'Close')}
+              aria-label={tt('关闭', 'Close')}
+            >
+              ✕
+            </button>
+          </div>
+        )}
+      </div>
+      {typeof document !== 'undefined' &&
+        createPortal(
+          <AiAssistantDrawer
+            open={aiDrawerOpen}
+            onClose={() => setAiDrawerOpen(false)}
+            projectId={project.id}
+            timelineId={timeline.id}
+            onOpenSettings={onOpenSettings}
+          />,
+          document.body,
+        )}
+    </header>
+  );
+}

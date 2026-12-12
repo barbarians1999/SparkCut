@@ -1,0 +1,4092 @@
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type WheelEvent as ReactWheelEvent,
+} from 'react';
+import {
+  Anchor,
+  ArrowDown,
+  ArrowLeftRight,
+  ArrowUp,
+  Bookmark,
+  ChevronDown,
+  Copy,
+  Crosshair,
+  Eye,
+  EyeOff,
+  Film,
+  FolderArchive,
+  Keyboard,
+  Link2,
+  Lock,
+  Magnet,
+  Maximize2,
+  Mic,
+  MousePointer2,
+  MoveHorizontal,
+  Music,
+  Plus,
+  ScanLine,
+  Scissors,
+  Sparkles,
+  Star,
+  Subtitles,
+  Trash2,
+  Type,
+  Ungroup,
+  Unlock,
+  Users,
+  Volume2,
+  VolumeX,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { ASPECT_PRESETS } from '../../core/catalogs';
+import type {
+  DragCollisionMode,
+  Marker,
+  ProjectDoc,
+  TimelineDoc,
+  TimelineItem,
+  TrackId,
+  TrackKind,
+  TransitionItem,
+  TransitionType,
+} from '../../core/types';
+import type { ProxyStatus } from '../../media/ProxyManager';
+import { useT } from '../i18n/locale';
+import { setPlaybackActivity, usePlaybackBusy } from '../renderer/playbackActivity';
+import { formatAspectLabel } from '../utils/format';
+import { ClipContextMenu } from './timeline/ClipContextMenu';
+import { MarkerPopover } from './timeline/MarkerPopover';
+import type { DroppedAssetPayload } from './timeline/NewTrackDropZone';
+import { SlipTwoUpPreview } from './timeline/SlipTwoUpPreview';
+import { TimelineSpeedPopover } from './timeline/TimelineSpeedPopover';
+import { TimelineTabs } from './timeline/TimelineTabs';
+import { TrackContextMenu } from './timeline/TrackContextMenu';
+import { TransitionContextMenu } from './timeline/TransitionContextMenu';
+import {
+  ViewportTrackCanvas,
+  buildTimelineIndices,
+  expandGroupSelectionFast,
+  findNearestSnapFast,
+  hasSortedTrackCollision,
+  insertFrameIntoSortedTargets,
+  querySortedTrackWindow,
+  type DragPreviewState,
+  type FadeDragPreviewState,
+  type ForbiddenDropState,
+  type VolumeDragPreviewState,
+} from './timeline/ViewportTrackCanvas';
+import {
+  TRACK_ROW_MAX_HEIGHT,
+  TRACK_ROW_MIN_HEIGHT,
+  canMoveTrackInGroup,
+  clampSlipSourceFrame,
+  collectSnapTargets,
+  computeTrackDeletePlan,
+  findOverlappingMainClip,
+  formatFramesTimecode,
+  formatVolumeDbText,
+  getMainTrackId,
+  getTrackHeightPx,
+  isTrackCompatibleWithClipKind,
+  planTrackCollisionResolution,
+  trackKindOfTimeline,
+  type TimelineToolMode,
+} from './timeline/timelineUtils';
+
+export interface TimelinePanelProps {
+  timeline: TimelineDoc;
+  playheadFrame: number;
+  isPlaying?: boolean;
+  totalFrames: number;
+  selectedItemId: string | null;
+  zoomPxPerSec: number;
+  disabled: boolean;
+  onZoomChange: (pxPerSec: number) => void;
+  onSeekFrame: (frame: number) => void;
+  onPreviewAxisFrame?: (frame: number | null) => void;
+  onSelectItem: (itemId: string | null) => void;
+  onAddTrack: (kind: 'video' | 'audio') => Promise<void>;
+  onToggleTrackProp: (trackId: TrackId, prop: 'hidden' | 'muted' | 'locked') => Promise<void>;
+  onSplitAtPlayhead: () => Promise<void>;
+  onDuplicateSelected: () => Promise<void>;
+  onDeleteSelected: () => Promise<void>;
+  onUpdateItemTiming: (
+    itemId: string,
+    patch: { track?: TrackId; startFrame?: number; durationInFrames?: number },
+  ) => Promise<void>;
+  // Phase 2 optional props
+  project?: ProjectDoc;
+  selectedIds?: string[];
+  onSelectIds?: (ids: string[]) => void;
+  activeTool?: TimelineToolMode;
+  onActiveToolChange?: (tool: TimelineToolMode) => void;
+  onRunTool?: (toolName: string, args: Record<string, unknown>) => Promise<void>;
+  onSwitchTimeline?: (timelineId: string) => void;
+  timelineNavStack?: string[];
+  onEnterSubdraft?: (timelineId: string) => void;
+  onExitSubdraft?: () => void;
+  onAddAssetToTrack?: (
+    assetId: string,
+    trackId: string,
+    startFrame: number,
+    opts?: { srcInFrame?: number; durationInFrames?: number },
+  ) => Promise<void>;
+  onToast?: (msg: string) => void;
+  decodeBaseUrl?: string;
+  decodeToken?: string;
+  onOpenShortcuts?: () => void;
+  onOpenTranscriptWorkspace?: () => void;
+  onOpenSceneDetect?: () => void;
+  onSetAspectRatio?: (ratio: string, fit: 'contain' | 'cover') => Promise<void>;
+  canPaste?: boolean;
+  canPasteFx?: boolean;
+  onCopy?: (anchorId?: string) => void;
+  onCut?: (anchorId?: string) => Promise<void> | void;
+  onPaste?: () => Promise<void> | void;
+  onCopyAttributes?: (anchorId?: string) => void;
+  onPasteAttributes?: (anchorId?: string) => Promise<void> | void;
+  selectedLibraryAssetId?: string | null;
+  onSelectTrack?: (trackId: TrackId) => void;
+  markerNoteTriggerSeq?: number;
+  previewQualityMode?: 'smooth' | 'original';
+  onTogglePreviewQualityMode?: (mode: 'smooth' | 'original') => void;
+}
+
+const P2_STYLE_ELEMENT_ID = 'zrjd-timeline-p2-styles';
+
+const TIMELINE_P2_CSS = `
+.zrjd-timeline-pane {
+  position: relative;
+}
+.zrjd-timeline-tabs {
+  height: 28px;
+  min-height: 28px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--cc-tl-side-panel, var(--bg-panel));
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.zrjd-timeline-tabs::-webkit-scrollbar {
+  display: none;
+}
+.zrjd-tl-tabs-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.zrjd-tl-tabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+.zrjd-tl-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.zrjd-tl-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.zrjd-tl-tab.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+.zrjd-tl-tab-name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zrjd-tl-tab-ratio {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--cc-inset, #141519);
+  color: var(--text-muted);
+}
+.zrjd-tl-tab-rename {
+  width: 110px;
+  height: 18px;
+  padding: 0 4px;
+  font-size: 11px;
+}
+.zrjd-tl-breadcrumb-btn {
+  height: 22px !important;
+  padding: 0 8px !important;
+  font-size: 11px !important;
+  border-color: var(--accent) !important;
+  background: var(--accent-soft) !important;
+  color: var(--text-primary) !important;
+  flex-shrink: 0;
+}
+.zrjd-tl-draft-menu-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+.zrjd-tl-draft-trigger {
+  height: 22px !important;
+  padding: 0 8px !important;
+  font-size: 11px !important;
+}
+.zrjd-tl-draft-popover {
+  position: absolute;
+  right: 0;
+  top: 26px;
+  z-index: 2150;
+  min-width: 185px;
+}
+.zrjd-timeline-toolbar .zrjd-btn-group {
+  height: 32px;
+  min-height: 32px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+}
+.zrjd-timeline-toolbar .zrjd-btn-group .zrjd-btn,
+.zrjd-timeline-toolbar .zrjd-btn-group .zrjd-icon-btn {
+  height: 30px;
+}
+.zrjd-timeline-toolbar .zrjd-tl-zoom > .zrjd-icon-btn {
+  height: 32px;
+  width: 32px;
+}
+.zrjd-tl-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.zrjd-tl-actions::-webkit-scrollbar {
+  display: none;
+}
+.zrjd-tl-add-track-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  flex-shrink: 0;
+}
+.zrjd-tl-tool-btn.is-active {
+  background: var(--accent-soft) !important;
+  color: var(--accent) !important;
+  font-weight: 600;
+}
+.zrjd-track-headers {
+  width: 176px;
+  min-width: 176px;
+  scrollbar-width: none;
+}
+.zrjd-track-headers::-webkit-scrollbar {
+  display: none;
+}
+.zrjd-track-header {
+  position: relative;
+  box-sizing: border-box;
+  padding: 0 6px;
+  gap: 4px;
+  cursor: pointer;
+  transition: background 0.1s;
+}
+.zrjd-track-header.is-selected {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.zrjd-track-head-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.zrjd-track-reorder-btns {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex-shrink: 0;
+}
+.zrjd-track-step-btn {
+  width: 14px;
+  height: 12px;
+  padding: 0;
+  border: none;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.zrjd-track-step-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.zrjd-track-step-btn:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+.zrjd-track-name-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  max-width: 68px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zrjd-track-name-badge.is-video {
+  background: color-mix(in srgb, var(--cc-track-video, #5ac8fa) 22%, transparent);
+  color: var(--cc-track-video, #5ac8fa);
+}
+.zrjd-track-name-badge.is-audio {
+  background: color-mix(in srgb, var(--cc-track-audio-a1, #30d158) 22%, transparent);
+  color: var(--cc-track-audio-a1, #30d158);
+}
+.zrjd-track-name-badge.is-caption {
+  background: color-mix(in srgb, var(--cc-track-caption, #bf5af2) 22%, transparent);
+  color: var(--cc-track-caption, #bf5af2);
+}
+.zrjd-track-name-badge.is-text {
+  background: color-mix(in srgb, var(--cc-clip-text, #563f73) 34%, transparent);
+  color: #e9d5ff;
+}
+.zrjd-track-name-badge.is-effect {
+  background: color-mix(in srgb, var(--cc-clip-mg, #6e3a50) 36%, transparent);
+  color: #fbcfe8;
+}
+.zrjd-track-rename-input {
+  width: 66px;
+  height: 20px;
+  padding: 0 4px;
+  font-size: 11px;
+}
+.zrjd-track-resize-handle {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -2px;
+  height: 4px;
+  cursor: ns-resize;
+  z-index: 4;
+}
+.zrjd-track-resize-handle:hover {
+  background: var(--accent);
+}
+.zrjd-mini-btn.is-solo-active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.zrjd-mini-btn.is-star-active {
+  color: var(--cc-gold, #e6b84c);
+}
+.zrjd-track-lane.is-locked {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.025) 0 6px,
+    transparent 6px 12px
+  );
+}
+.zrjd-track-lane.is-drop-target {
+  background-color: var(--accent-soft);
+}
+.zrjd-new-track-drop {
+  height: 20px;
+  min-height: 20px;
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  border-bottom: 1px dashed transparent;
+  font-size: 10.5px;
+  color: transparent;
+  transition: background 0.12s, border-color 0.12s, color 0.12s, height 0.12s;
+  user-select: none;
+}
+.zrjd-new-track-drop.is-armed {
+  border-color: rgba(var(--cc-accent-rgb, 59, 158, 255), 0.25);
+  color: var(--text-muted);
+}
+.zrjd-new-track-drop.is-drag-over {
+  height: 28px;
+  min-height: 28px;
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.zrjd-new-track-header-spacer {
+  height: 20px;
+  min-height: 20px;
+  border-bottom: 1px solid transparent;
+}
+.zrjd-clip.is-disabled {
+  opacity: 0.45;
+  filter: saturate(0.35);
+}
+.zrjd-clip.is-blade-mode {
+  cursor: crosshair;
+}
+.zrjd-clip.is-slip-mode {
+  cursor: ew-resize;
+}
+.zrjd-clip-group-tag {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.2);
+  color: #fff;
+  flex-shrink: 0;
+}
+.zrjd-clip-badges {
+  position: absolute;
+  left: 6px;
+  bottom: 2px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  pointer-events: none;
+  max-width: calc(100% - 12px);
+  overflow: hidden;
+}
+.zrjd-clip-badge {
+  font-size: 9px;
+  line-height: 1.25;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #f8fafc;
+  white-space: nowrap;
+}
+.zrjd-clip-badge.is-speed {
+  color: #fde047;
+}
+.zrjd-clip-badge.is-kf {
+  color: #67e8f9;
+}
+.zrjd-clip-badge.is-lut {
+  color: #fda4af;
+}
+.zrjd-clip-badge.is-mask {
+  color: #c4b5fd;
+}
+.zrjd-transition-pill {
+  pointer-events: auto;
+  cursor: pointer;
+}
+.zrjd-transition-pill.is-selected {
+  outline: 2px solid var(--accent);
+}
+.zrjd-marker-pin {
+  width: 9px;
+  height: 9px;
+  cursor: pointer;
+  z-index: 6;
+}
+.zrjd-marker-range-bar {
+  position: absolute;
+  top: 2px;
+  height: 4px;
+  border-radius: 2px;
+  opacity: 0.85;
+  cursor: pointer;
+  z-index: 5;
+}
+.zrjd-marquee-box {
+  position: absolute;
+  border: 1.5px solid var(--accent);
+  background: rgba(var(--cc-accent-rgb, 59, 158, 255), 0.16);
+  pointer-events: none;
+  z-index: 15;
+}
+.zrjd-snap-guide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #22d3ee;
+  box-shadow: 0 0 6px rgba(34, 211, 238, 0.75);
+  pointer-events: none;
+  z-index: 14;
+}
+.zrjd-linkage-svg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 12;
+  overflow: visible;
+}
+.zrjd-tl-menu {
+  min-width: 196px;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.zrjd-tl-menu-title {
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zrjd-tl-menu-sep {
+  height: 1px;
+  background: var(--border-subtle);
+  margin: 3px 6px;
+}
+.zrjd-tl-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.zrjd-tl-menu-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.zrjd-tl-menu-item:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.zrjd-tl-menu-item.is-danger:not(:disabled) {
+  color: var(--danger);
+}
+.zrjd-tl-menu-item.is-sub {
+  padding-left: 22px;
+  font-size: 11.5px;
+}
+.zrjd-tl-menu-item.is-active {
+  background: var(--accent-soft);
+}
+.zrjd-tl-menu-label {
+  flex: 1;
+  white-space: nowrap;
+}
+.zrjd-tl-menu-shortcut {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+.zrjd-tl-menu-check {
+  color: var(--accent);
+}
+.zrjd-tl-menu-s-badge {
+  width: 13px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+}
+.zrjd-tl-menu-submenu {
+  max-height: 180px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 0;
+}
+.zrjd-tl-menu-speed-row,
+.zrjd-track-height-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  flex-wrap: wrap;
+}
+.zrjd-track-height-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-right: 4px;
+}
+.zrjd-slip-two-up {
+  position: fixed;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2200;
+  padding: 10px 12px;
+  width: 390px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+.zrjd-slip-two-up-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.zrjd-slip-two-up-name {
+  flex: 1;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zrjd-slip-two-up-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.zrjd-slip-two-up-frame {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.zrjd-slip-two-up-media {
+  height: 98px;
+  border-radius: 6px;
+  background: #090a0d;
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.zrjd-slip-two-up-media video,
+.zrjd-slip-two-up-canvas {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.zrjd-slip-two-up-audio {
+  font-size: 22px;
+  color: var(--cc-track-audio-a1, #30d158);
+  letter-spacing: 4px;
+}
+.zrjd-slip-two-up-cap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.zrjd-slip-two-up-cap b {
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+}
+.zrjd-slip-two-up-limit {
+  font-size: 11px;
+  color: var(--warn);
+  text-align: center;
+}
+.zrjd-caption-lane-inner {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+.zrjd-caption-empty-hint {
+  position: sticky;
+  left: 12px;
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  padding: 0 10px;
+  font-size: 11px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+.zrjd-caption-track-cue {
+  cursor: grab;
+  user-select: none;
+  overflow: hidden;
+}
+.zrjd-caption-cue-text {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.zrjd-caption-cue-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: ew-resize;
+}
+.zrjd-caption-cue-handle.left { left: 0; }
+.zrjd-caption-cue-handle.right { right: 0; }
+.zrjd-caption-cue-handle:hover {
+  background: rgba(255, 255, 255, 0.25);
+}
+.zrjd-caption-inline-input {
+  width: 100%;
+  height: 22px;
+  background: var(--cc-bg, #101114);
+  color: var(--text-primary);
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  padding: 0 4px;
+  font-size: 11px;
+}
+.zrjd-marker-popover {
+  width: 268px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.zrjd-marker-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.zrjd-marker-pop-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.zrjd-marker-pop-title small {
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+.zrjd-marker-note-input {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 12px;
+}
+.zrjd-marker-color-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.zrjd-marker-swatch {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+.zrjd-marker-swatch.is-active {
+  border-color: var(--text-strong);
+  transform: scale(1.1);
+}
+.zrjd-marker-dur-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.zrjd-marker-dur-input {
+  width: 64px;
+}
+.zrjd-marker-pop-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+html[data-skin='constructivism'] :is(
+  .zrjd-tl-tab,
+  .zrjd-tl-tab-ratio,
+  .zrjd-track-name-badge,
+  .zrjd-clip-badge,
+  .zrjd-tl-menu-item,
+  .zrjd-slip-two-up-media
+) {
+  border-radius: 0 !important;
+}
+`;
+
+const EMPTY_SNAP_TARGETS: readonly number[] = [];
+
+interface ProxyControlCapsuleProps {
+  activeCount: number;
+  readyCount: number;
+  qualityMode: 'smooth' | 'original';
+  disabled: boolean;
+  onToggleMode: () => void;
+}
+
+const ProxyControlCapsule = memo(function ProxyControlCapsule({
+  activeCount,
+  readyCount,
+  qualityMode,
+  disabled,
+  onToggleMode,
+}: ProxyControlCapsuleProps) {
+  const { tt } = useT();
+  const playbackBusy = usePlaybackBusy();
+  return (
+    <div
+      className="zrjd-btn-group zrjd-proxy-capsule"
+      role="group"
+      data-proxy-capsule="true"
+      aria-label={tt('代理控制', 'Proxy Control')}
+      title={tt(
+        '流畅模式在剪辑时使用轻量化代理，导出成片永远使用原片画质',
+        'Smooth mode uses lightweight proxies during editing; exports always use original media',
+      )}
+      style={{ flexShrink: 0 }}
+    >
+      <span
+        className="zrjd-btn zrjd-btn-sm"
+        style={{ cursor: 'default', pointerEvents: 'none', gap: 5 }}
+        data-proxy-queue-status={
+          playbackBusy && activeCount > 0 ? 'paused' : activeCount > 0 ? 'active' : 'idle'
+        }
+      >
+        <span
+          style={{
+            width: 6,
+            height: 6,
+            borderRadius: '50%',
+            background:
+              activeCount > 0
+                ? playbackBusy
+                  ? 'var(--warn, #f59e0b)'
+                  : 'var(--accent, #3b9eff)'
+                : readyCount > 0
+                  ? 'var(--ok, #22c55e)'
+                  : 'var(--text-muted, #94a3b8)',
+            flexShrink: 0,
+          }}
+        />
+        <span>
+          {activeCount > 0
+            ? playbackBusy
+              ? tt('代理让路 {n}', 'Proxy Yield {n}', { n: activeCount })
+              : tt('代理 {n}', 'Proxy {n}', { n: activeCount })
+            : readyCount > 0
+              ? tt('代理就绪 {n}', 'Proxy Ready {n}', { n: readyCount })
+              : tt('代理', 'Proxy')}
+        </span>
+      </span>
+      <span className="zrjd-btn-group-divider" aria-hidden="true" />
+      <button
+        type="button"
+        className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${qualityMode === 'smooth' ? ' is-active' : ''}`}
+        data-proxy-mode-toggle="true"
+        aria-pressed={qualityMode === 'smooth'}
+        disabled={disabled}
+        onClick={onToggleMode}
+        title={
+          qualityMode === 'smooth'
+            ? tt('当前：流畅模式（点击切换原片画质）', 'Current: Smooth mode (click for Original)')
+            : tt('当前：原片画质（点击切换流畅模式）', 'Current: Original quality (click for Smooth)')
+        }
+      >
+        {qualityMode === 'smooth' ? tt('流畅', 'Smooth') : tt('原片', 'Original')}
+      </button>
+    </div>
+  );
+});
+
+export function TimelinePanel({
+  timeline,
+  playheadFrame,
+  isPlaying = false,
+  totalFrames,
+  selectedItemId,
+  zoomPxPerSec,
+  disabled,
+  onZoomChange,
+  onSeekFrame,
+  onPreviewAxisFrame,
+  onSelectItem,
+  onAddTrack,
+  onToggleTrackProp,
+  onSplitAtPlayhead,
+  onDuplicateSelected,
+  onDeleteSelected,
+  onUpdateItemTiming,
+  project,
+  selectedIds: controlledSelectedIds,
+  onSelectIds,
+  activeTool: controlledTool,
+  onActiveToolChange,
+  onRunTool,
+  onSwitchTimeline,
+  timelineNavStack,
+  onEnterSubdraft,
+  onExitSubdraft,
+  onAddAssetToTrack,
+  onToast,
+  decodeBaseUrl,
+  decodeToken,
+  onOpenShortcuts,
+  onOpenTranscriptWorkspace,
+  onOpenSceneDetect,
+  onSetAspectRatio,
+  canPaste = false,
+  canPasteFx = false,
+  onCopy,
+  onCut,
+  onPaste,
+  onCopyAttributes,
+  onPasteAttributes,
+  selectedLibraryAssetId,
+  onSelectTrack,
+  markerNoteTriggerSeq,
+  previewQualityMode: controlledPreviewQualityMode,
+  onTogglePreviewQualityMode,
+}: TimelinePanelProps) {
+  const { tt } = useT();
+  const paneRef = useRef<HTMLElement | null>(null);
+  const headersRef = useRef<HTMLDivElement | null>(null);
+  const lanesRef = useRef<HTMLDivElement | null>(null);
+  const addTrackWrapRef = useRef<HTMLDivElement | null>(null);
+
+  // Inject Phase 2 styles once cleanly without editing external CSS files
+  useLayoutEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (!document.getElementById(P2_STYLE_ELEMENT_ID)) {
+      const style = document.createElement('style');
+      style.id = P2_STYLE_ELEMENT_ID;
+      style.textContent = TIMELINE_P2_CSS;
+      document.head.appendChild(style);
+    }
+  }, []);
+
+  // Tool mode state (select | blade | ripple | slip)
+  const [internalTool, setInternalTool] = useState<TimelineToolMode>('select');
+  const activeTool = controlledTool ?? internalTool;
+  const setActiveTool = useCallback(
+    (next: TimelineToolMode) => {
+      if (onActiveToolChange) onActiveToolChange(next);
+      else setInternalTool(next);
+    },
+    [onActiveToolChange],
+  );
+
+  // Proxy Control Capsule state (queue status + smooth/original mode)
+  const [internalPreviewQualityMode, setInternalPreviewQualityMode] = useState<'smooth' | 'original'>('smooth');
+  const effectiveQualityMode = controlledPreviewQualityMode ?? internalPreviewQualityMode;
+  const proxyStatusesRef = useRef<Map<string, ProxyStatus>>(new Map());
+  const [proxyQueueCounts, setProxyQueueCounts] = useState<{ active: number; ready: number }>({
+    active: 0,
+    ready: 0,
+  });
+
+  useEffect(() => {
+    const api = typeof window !== 'undefined' ? window.zrjdApi : undefined;
+    if (!api) return;
+    let alive = true;
+    if (!controlledPreviewQualityMode && api.getAppSettings) {
+      void api
+        .getAppSettings()
+        .then((cfg) => {
+          if (alive && (cfg?.previewQualityMode === 'original' || cfg?.previewQualityMode === 'smooth')) {
+            setInternalPreviewQualityMode(cfg.previewQualityMode);
+          }
+        })
+        .catch(() => {});
+    }
+    const unsub = api.onProxyUpdated?.((ev) => {
+      if (!ev?.assetId) return;
+      proxyStatusesRef.current.set(ev.assetId, ev.status);
+      let active = 0;
+      let ready = 0;
+      for (const st of proxyStatusesRef.current.values()) {
+        if (st === 'queued' || st === 'probing' || st === 'running') active += 1;
+        else if (st === 'ready') ready += 1;
+      }
+      setProxyQueueCounts({ active, ready });
+    });
+    return () => {
+      alive = false;
+      unsub?.();
+    };
+  }, [controlledPreviewQualityMode]);
+
+  const handleToggleProxyQualityMode = useCallback(() => {
+    const next: 'smooth' | 'original' = effectiveQualityMode === 'smooth' ? 'original' : 'smooth';
+    if (onTogglePreviewQualityMode) {
+      onTogglePreviewQualityMode(next);
+      return;
+    }
+    setInternalPreviewQualityMode(next);
+    void window.zrjdApi?.updateAppSettings?.({ previewQualityMode: next }).catch(() => {});
+  }, [effectiveQualityMode, onTogglePreviewQualityMode]);
+
+  // O(N) Precomputed Timeline Indices
+  const timelineIndices = useMemo(() => buildTimelineIndices(timeline), [timeline]);
+
+  // Multi-selection state (controlled via selectedIds/onSelectIds or fallback)
+  const [internalSelectedIds, setInternalSelectedIds] = useState<string[]>([]);
+  const effectiveSelectedIds = useMemo(() => {
+    if (controlledSelectedIds) return controlledSelectedIds;
+    if (internalSelectedIds.length > 0) return internalSelectedIds;
+    return selectedItemId ? [selectedItemId] : [];
+  }, [controlledSelectedIds, internalSelectedIds, selectedItemId]);
+  const effectiveSelectedIdSet = useMemo(
+    () => new Set(effectiveSelectedIds),
+    [effectiveSelectedIds],
+  );
+
+  const selectionAnchorRef = useRef<string | null>(null);
+  const effectiveSelectedIdsRef = useRef<string[]>(effectiveSelectedIds);
+  effectiveSelectedIdsRef.current = effectiveSelectedIds;
+
+  const commitSelection = useCallback(
+    (ids: string[], expandGroup = true) => {
+      const unique = expandGroup
+        ? expandGroupSelectionFast(timeline, ids, timelineIndices.groupByItemId)
+        : [...new Set(ids)];
+      const filtered = unique.filter((id) => Boolean(timeline.items[id]));
+      effectiveSelectedIdsRef.current = filtered;
+      if (onSelectIds) {
+        onSelectIds(filtered);
+      } else {
+        setInternalSelectedIds(filtered);
+        onSelectItem(filtered[0] ?? null);
+      }
+    },
+    [onSelectIds, onSelectItem, timeline, timelineIndices.groupByItemId],
+  );
+
+  // Selected caption cue
+  const [selectedCueId, setSelectedCueId] = useState<string | null>(null);
+
+  // Target track & default import tracks
+  const [selectedTrackId, setSelectedTrackId] = useState<TrackId | null>(
+    () => timeline.interaction?.selectedTrackId ?? null,
+  );
+  useEffect(() => {
+    setSelectedTrackId(timeline.interaction?.selectedTrackId ?? null);
+  }, [timeline.interaction?.selectedTrackId]);
+  const [localDefaultImport, setLocalDefaultImport] = useState<Partial<Record<TrackKind, TrackId>>>(
+    () => timeline.interaction?.defaultImportTracks ?? {},
+  );
+  useEffect(() => {
+    if (timeline.interaction?.defaultImportTracks) {
+      setLocalDefaultImport(timeline.interaction.defaultImportTracks);
+    }
+  }, [timeline.interaction?.defaultImportTracks]);
+
+  // Top 4 Timeline Interaction Toggles & Collision Mode
+  const readLocalInteractionBool = (tid: string, key: string, fallback: boolean): boolean => {
+    try {
+      if (typeof localStorage === 'undefined') return fallback;
+      const raw = localStorage.getItem(`zrjd.tl.${tid}.${key}`);
+      if (raw === '1') return true;
+      if (raw === '0') return false;
+    } catch {
+      // ignore
+    }
+    return fallback;
+  };
+  const writeLocalInteraction = (tid: string, key: string, val: string): void => {
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(`zrjd.tl.${tid}.${key}`, val);
+    } catch {
+      // ignore
+    }
+  };
+  const readLocalCollision = (tid: string): DragCollisionMode => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(`zrjd.tl.${tid}.dragCollisionMode`);
+        if (raw === 'forbid' || raw === 'overwrite' || raw === 'ripple') return raw;
+      }
+    } catch {
+      // ignore
+    }
+    return 'forbid';
+  };
+
+  const [snapping, setSnapping] = useState<boolean>(timeline.interaction?.snapping !== false);
+  const [mainTrackMagnet, setMainTrackMagnet] = useState<boolean>(
+    timeline.interaction?.mainTrackMagnet ??
+      timeline.interaction?.magnet ??
+      readLocalInteractionBool(timeline.id, 'mainTrackMagnet', true),
+  );
+  const [linkage, setLinkage] = useState<boolean>(timeline.interaction?.linkage ?? true);
+  const [previewAxis, setPreviewAxis] = useState<boolean>(
+    timeline.interaction?.previewAxis ?? readLocalInteractionBool(timeline.id, 'previewAxis', false),
+  );
+  const [dragCollisionMode, setDragCollisionMode] = useState<DragCollisionMode>(
+    timeline.interaction?.dragCollisionMode ?? readLocalCollision(timeline.id),
+  );
+
+  useEffect(() => {
+    if (typeof timeline.interaction?.snapping === 'boolean') {
+      setSnapping(timeline.interaction.snapping);
+    }
+  }, [timeline.interaction?.snapping]);
+  useEffect(() => {
+    const persisted = timeline.interaction?.mainTrackMagnet ?? timeline.interaction?.magnet;
+    if (typeof persisted === 'boolean') {
+      setMainTrackMagnet(persisted);
+    }
+  }, [timeline.interaction?.mainTrackMagnet, timeline.interaction?.magnet]);
+  useEffect(() => {
+    if (typeof timeline.interaction?.linkage === 'boolean') {
+      setLinkage(timeline.interaction.linkage);
+    }
+  }, [timeline.interaction?.linkage]);
+  useEffect(() => {
+    if (typeof timeline.interaction?.previewAxis === 'boolean') {
+      setPreviewAxis(timeline.interaction.previewAxis);
+    }
+  }, [timeline.interaction?.previewAxis]);
+  useEffect(() => {
+    if (timeline.interaction?.dragCollisionMode) {
+      setDragCollisionMode(timeline.interaction.dragCollisionMode);
+    }
+  }, [timeline.interaction?.dragCollisionMode]);
+
+  // Custom track heights fallback
+  const [customHeights, setCustomHeights] = useState<Record<string, number>>({});
+
+  // Add-track dropdown state
+  const [addTrackOpen, setAddTrackOpen] = useState(false);
+  const [addTrackPos, setAddTrackPos] = useState({ left: 0, top: 0 });
+  useEffect(() => {
+    if (!addTrackOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (!addTrackWrapRef.current?.contains(e.target as Node)) setAddTrackOpen(false);
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => window.removeEventListener('pointerdown', onDown, true);
+  }, [addTrackOpen]);
+
+  // Track inline rename
+  const [renamingTrackId, setRenamingTrackId] = useState<TrackId | null>(null);
+  const [renameTrackText, setRenameTrackText] = useState('');
+
+  // Track delete confirmation
+  const [deleteConfirmTrack, setDeleteConfirmTrack] = useState<{
+    trackId: string;
+    trackName: string;
+    itemCount: number;
+  } | null>(null);
+
+  // Context menus & marker popover
+  const [trackMenu, setTrackMenu] = useState<{ trackId: TrackId; x: number; y: number } | null>(null);
+  const [clipMenu, setClipMenu] = useState<{ item: TimelineItem; x: number; y: number } | null>(null);
+  const [transitionMenu, setTransitionMenu] = useState<{
+    transition: TransitionItem;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [selectedTransitionId, setSelectedTransitionId] = useState<string | null>(null);
+  const [markerPopover, setMarkerPopover] = useState<{
+    marker: Marker;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  // Drag / Marquee / Snap / Slip / Drop states
+  const [dragPreview, setDragPreview] = useState<DragPreviewState | null>(null);
+  const [slipPreview, setSlipPreview] = useState<{
+    item: TimelineItem;
+    srcInFrame: number;
+    sourceOutFrame: number;
+    appliedDeltaFrames: number;
+    clamped: boolean;
+  } | null>(null);
+  const [snapGuideFrame, setSnapGuideFrame] = useState<number | null>(null);
+  const [marqueeBox, setMarqueeBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
+  const [dropHoverTrackId, setDropHoverTrackId] = useState<TrackId | null>(null);
+  const [forbiddenDropState, setForbiddenDropState] = useState<ForbiddenDropState | null>(null);
+  const [altDropClipId, setAltDropClipId] = useState<string | null>(null);
+  const [previewAxisHoverFrame, setPreviewAxisHoverFrame] = useState<number | null>(null);
+  const [trimTooltip, setTrimTooltip] = useState<{
+    side: 'left' | 'right';
+    startFrame: number;
+    durationInFrames: number;
+    deltaFrames: number;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
+  const [fadeDragPreview, setFadeDragPreview] = useState<FadeDragPreviewState | null>(null);
+  const [volumeDragPreview, setVolumeDragPreview] = useState<VolumeDragPreviewState | null>(null);
+
+  const dragRafRef = useRef<number | null>(null);
+  const marqueeRafRef = useRef<number | null>(null);
+  const scrubRafRef = useRef<number | null>(null);
+  const zoomRafRef = useRef<number | null>(null);
+  const pendingZoomRef = useRef<{
+    targetZoom: number;
+    anchorFrame: number;
+    cursorOffsetX: number;
+  } | null>(null);
+  const zoomSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previewAxisLastEmitRef = useRef<number>(0);
+  const previewAxisTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const previewAxisLatestRef = useRef<number | null>(null);
+  const isScrubbingRulerRef = useRef(false);
+  useEffect(() => {
+    return () => {
+      if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
+      if (marqueeRafRef.current !== null) cancelAnimationFrame(marqueeRafRef.current);
+      if (scrubRafRef.current !== null) cancelAnimationFrame(scrubRafRef.current);
+      if (zoomRafRef.current !== null) cancelAnimationFrame(zoomRafRef.current);
+      if (zoomSettleTimerRef.current !== null) clearTimeout(zoomSettleTimerRef.current);
+      if (previewAxisTimerRef.current !== null) clearTimeout(previewAxisTimerRef.current);
+      setPlaybackActivity({ scrubbing: false, zooming: false });
+    };
+  }, []);
+
+  const emitPreviewAxisFrame = useCallback(
+    (frame: number | null) => {
+      if (frame === null) {
+        if (previewAxisTimerRef.current !== null) {
+          clearTimeout(previewAxisTimerRef.current);
+          previewAxisTimerRef.current = null;
+        }
+        previewAxisLatestRef.current = null;
+        setPreviewAxisHoverFrame(null);
+        onPreviewAxisFrame?.(null);
+        return;
+      }
+      const clamped = Math.max(0, Math.min(Math.max(0, totalFrames - 1), Math.round(frame)));
+      setPreviewAxisHoverFrame(clamped);
+      previewAxisLatestRef.current = clamped;
+      const now = performance.now();
+      const elapsed = now - previewAxisLastEmitRef.current;
+      if (elapsed >= 34) {
+        if (previewAxisTimerRef.current !== null) {
+          clearTimeout(previewAxisTimerRef.current);
+          previewAxisTimerRef.current = null;
+        }
+        previewAxisLastEmitRef.current = now;
+        onPreviewAxisFrame?.(clamped);
+      } else if (previewAxisTimerRef.current === null) {
+        previewAxisTimerRef.current = setTimeout(() => {
+          previewAxisTimerRef.current = null;
+          previewAxisLastEmitRef.current = performance.now();
+          onPreviewAxisFrame?.(previewAxisLatestRef.current);
+        }, Math.max(1, 34 - elapsed));
+      }
+    },
+    [onPreviewAxisFrame, totalFrames],
+  );
+
+  useEffect(() => {
+    if (!previewAxis || isPlaying || dragPreview || slipPreview || fadeDragPreview || volumeDragPreview) {
+      emitPreviewAxisFrame(null);
+    }
+  }, [dragPreview, emitPreviewAxisFrame, fadeDragPreview, isPlaying, previewAxis, slipPreview, volumeDragPreview]);
+
+  const fps = Math.max(1, timeline.fps);
+  const pxPerFrame = zoomPxPerSec / fps;
+  const minTimelineFrames = Math.max(totalFrames + fps * 10, fps * 30);
+  const laneWidthPx = Math.max(900, Math.round(minTimelineFrames * pxPerFrame));
+  const playheadFrameRef = useRef(playheadFrame);
+  playheadFrameRef.current = playheadFrame;
+  const pxPerFrameRef = useRef(pxPerFrame);
+  pxPerFrameRef.current = pxPerFrame;
+
+  const notify = useCallback(
+    (msg: string) => {
+      onToast?.(msg);
+    },
+    [onToast],
+  );
+
+  const runTool = useCallback(
+    async (toolName: string, args: Record<string, unknown>): Promise<boolean> => {
+      if (!onRunTool) return false;
+      try {
+        await onRunTool(toolName, args);
+        return true;
+      } catch (err) {
+        notify(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [notify, onRunTool],
+  );
+
+  const kindLabel = useCallback(
+    (kind: string): string => {
+      switch (kind) {
+        case 'video':
+          return tt('视频', 'Video');
+        case 'image':
+          return tt('图片', 'Image');
+        case 'gif':
+          return tt('动图', 'GIF');
+        case 'svg':
+          return tt('矢量', 'Vector');
+        case 'audio':
+          return tt('音频', 'Audio');
+        case 'text':
+          return tt('文字', 'Text');
+        case 'solid':
+          return tt('底板', 'Backdrop');
+        case 'shape':
+          return tt('图形', 'Shape');
+        case 'motion-graphic':
+          return tt('科普卡', 'Card');
+        case 'camera':
+          return tt('镜头', 'Camera');
+        case 'mosaic':
+          return tt('马赛克', 'Mosaic');
+        case 'sequence':
+          return tt('复合片段', 'Compound');
+        case 'captions':
+          return tt('字幕', 'Captions');
+        default:
+          return kind;
+      }
+    },
+    [tt],
+  );
+
+  const frameFromClientX = useCallback((clientX: number): number => {
+    const el = lanesRef.current;
+    if (!el) return playheadFrameRef.current;
+    const rect = el.getBoundingClientRect();
+    const x = Math.max(0, clientX - rect.left + el.scrollLeft);
+    return Math.max(0, Math.round(x / pxPerFrameRef.current));
+  }, []);
+
+  // Track geometry for hit-testing Y coordinate -> trackId (plus O(1) lookup map)
+  const trackRowLayout = useMemo(() => {
+    const rows: Array<{ trackId: TrackId; top: number; height: number; bottom: number }> = [];
+    const byId = new Map<TrackId, { trackId: TrackId; top: number; height: number; bottom: number }>();
+    // Ruler = 26px (no top auto-create drop zone)
+    let y = 26;
+    for (const trackId of timeline.trackOrder) {
+      const h = customHeights[trackId] ?? getTrackHeightPx(timeline, trackId);
+      const row = { trackId, top: y, height: h, bottom: y + h };
+      rows.push(row);
+      byId.set(trackId, row);
+      y += h;
+    }
+    return { rows, byId, totalBottom: y };
+  }, [customHeights, timeline]);
+
+  const trackFromClientY = useCallback(
+    (clientY: number): { trackId: TrackId | null } => {
+      const el = lanesRef.current;
+      if (!el) return { trackId: null };
+      const rect = el.getBoundingClientRect();
+      const relY = clientY - rect.top + el.scrollTop;
+      if (relY < 26) return { trackId: null };
+      for (const r of trackRowLayout.rows) {
+        if (relY >= r.top && relY < r.bottom) return { trackId: r.trackId };
+      }
+      return { trackId: null };
+    },
+    [trackRowLayout],
+  );
+
+  const hasCaptionTrack = useMemo(
+    () => timeline.trackOrder.some((id) => trackKindOfTimeline(timeline, id) === 'caption'),
+    [timeline],
+  );
+
+  // Snap targets memoized ONLY when caption track exists, and WITHOUT playheadFrame
+  const dragExcludedKey = useMemo(
+    () => (dragPreview ? Object.keys(dragPreview.overrides).join(',') : ''),
+    [dragPreview],
+  );
+
+  const baseSnapTargets = useMemo(() => {
+    if (!hasCaptionTrack) return EMPTY_SNAP_TARGETS;
+    const excluded = new Set<string>(dragExcludedKey ? dragExcludedKey.split(',') : []);
+    return collectSnapTargets(timeline, excluded, 0, timeline.markers);
+  }, [dragExcludedKey, hasCaptionTrack, timeline]);
+
+  const snapTargets = useMemo(() => {
+    if (!hasCaptionTrack) return EMPTY_SNAP_TARGETS;
+    return insertFrameIntoSortedTargets(baseSnapTargets, playheadFrame);
+  }, [baseSnapTargets, hasCaptionTrack, playheadFrame]);
+
+  // ── Ruler Scrub (rAF-throttled) ──
+  const handleRulerMouseDownImpl = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('.zrjd-marker-pin, .zrjd-marker-range-bar')) return;
+    isScrubbingRulerRef.current = true;
+    emitPreviewAxisFrame(null);
+    setPlaybackActivity({ scrubbing: true });
+    onSeekFrame(frameFromClientX(e.clientX));
+    const onMove = (ev: MouseEvent) => {
+      if (scrubRafRef.current !== null) cancelAnimationFrame(scrubRafRef.current);
+      const cx = ev.clientX;
+      scrubRafRef.current = requestAnimationFrame(() => {
+        scrubRafRef.current = null;
+        onSeekFrame(frameFromClientX(cx));
+      });
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (scrubRafRef.current !== null) {
+        cancelAnimationFrame(scrubRafRef.current);
+        scrubRafRef.current = null;
+      }
+      isScrubbingRulerRef.current = false;
+      setPlaybackActivity({ scrubbing: false });
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // ── Explicit Separation: rAF-coalesced Ctrl+Wheel Zoom & Shift+Wheel Horizontal Scroll ──
+  const handleLanesWheelImpl = (e: ReactWheelEvent<HTMLDivElement>) => {
+    const el = lanesRef.current;
+    if (!el) return;
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      if (!pendingZoomRef.current) {
+        const rect = el.getBoundingClientRect();
+        const cursorOffsetX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+        const anchorFrame = (el.scrollLeft + cursorOffsetX) / pxPerFrame;
+        pendingZoomRef.current = {
+          targetZoom: zoomPxPerSec,
+          anchorFrame,
+          cursorOffsetX,
+        };
+      }
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      pendingZoomRef.current.targetZoom = Math.max(
+        8,
+        Math.min(180, pendingZoomRef.current.targetZoom * factor),
+      );
+      if (zoomRafRef.current === null) {
+        zoomRafRef.current = requestAnimationFrame(() => {
+          zoomRafRef.current = null;
+          const pending = pendingZoomRef.current;
+          pendingZoomRef.current = null;
+          if (!pending) return;
+          if (Math.abs(pending.targetZoom - zoomPxPerSec) < 0.001) return;
+          setPlaybackActivity({ zooming: true });
+          if (zoomSettleTimerRef.current !== null) clearTimeout(zoomSettleTimerRef.current);
+          zoomSettleTimerRef.current = setTimeout(() => {
+            zoomSettleTimerRef.current = null;
+            setPlaybackActivity({ zooming: false });
+          }, 100);
+          onZoomChange(pending.targetZoom);
+          requestAnimationFrame(() => {
+            if (!lanesRef.current) return;
+            const nextPxPerFrame = pending.targetZoom / fps;
+            lanesRef.current.scrollLeft = Math.max(
+              0,
+              pending.anchorFrame * nextPxPerFrame - pending.cursorOffsetX,
+            );
+          });
+        });
+      }
+      return;
+    }
+    if (e.shiftKey) {
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (delta !== 0 && el.scrollWidth > el.clientWidth) {
+        e.preventDefault();
+        el.scrollLeft = Math.max(0, el.scrollLeft + delta);
+      }
+      return;
+    }
+    if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && el.scrollWidth > el.clientWidth) {
+      // Allow vertical wheel if tracks overflow vertically; otherwise pan horizontally smoothly
+      if (el.scrollHeight <= el.clientHeight + 2) {
+        el.scrollLeft += e.deltaY;
+      }
+    }
+  };
+
+  // ── Fit Timeline to Viewport (Shift+Z) ──
+  const fitTimelineToViewport = useCallback(() => {
+    const vw = lanesRef.current?.clientWidth ?? 1000;
+    const durSec = Math.max(5, totalFrames / fps);
+    const targetZoom = Math.max(8, Math.min(180, (vw * 0.88) / durSec));
+    onZoomChange(targetZoom);
+    if (lanesRef.current) lanesRef.current.scrollLeft = 0;
+  }, [fps, onZoomChange, totalFrames]);
+
+  // ── Track Actions ──
+  const handleCreateTrackImpl = async (
+    kind: TrackKind,
+    visualRole?: 'text' | 'effect',
+    name?: string,
+  ) => {
+    setAddTrackOpen(false);
+    if (disabled) return;
+    if (onRunTool) {
+      await runTool('edit_track', {
+        action: 'create',
+        kind,
+        ...(visualRole ? { visualRole } : {}),
+        ...(name ? { name } : {}),
+      });
+    } else {
+      await onAddTrack(kind === 'audio' ? 'audio' : 'video');
+    }
+  };
+
+  const handleRequestDeleteTrack = (trackId: TrackId) => {
+    const plan = computeTrackDeletePlan(timeline, trackId);
+    if (plan.blockedReason === 'main-track') {
+      notify(tt('主视频轨受保护，无法删除', 'Main video track is protected and cannot be deleted'));
+      return;
+    }
+    if (plan.blockedReason === 'last-video') {
+      notify(tt('至少需要保留一条视频轨道，无法删除', 'At least one video track must remain'));
+      return;
+    }
+    if (plan.blockedReason === 'locked') {
+      notify(tt('轨道已锁定，请先解锁后再删除', 'Track is locked; unlock it before deleting'));
+      return;
+    }
+    const trackName = timeline.tracks[trackId]?.name ?? trackId;
+    if (plan.requiresConfirmation) {
+      setDeleteConfirmTrack({ trackId, trackName, itemCount: plan.itemCount });
+      return;
+    }
+    void runTool('edit_track', { action: 'delete', trackId, cascade: true });
+  };
+
+  const handleSetDefaultImportTrack = (trackId: TrackId) => {
+    const kind = trackKindOfTimeline(timeline, trackId);
+    setLocalDefaultImport((prev) => ({ ...prev, [kind]: trackId }));
+    if (onRunTool) {
+      void runTool('edit_track', {
+        action: 'set_default_import',
+        trackId,
+        defaultFor: kind,
+      });
+    }
+    notify(
+      tt('已将「{name}」设为默认导入轨道', 'Set "{name}" as default import track', {
+        name: timeline.tracks[trackId]?.name ?? trackId,
+      }),
+    );
+  };
+
+  // ── Clip Batch Actions ──
+  const getBatchIdsFor = useCallback(
+    (anchorId?: string): string[] => {
+      const base =
+        anchorId && !effectiveSelectedIdSet.has(anchorId)
+          ? [anchorId]
+          : effectiveSelectedIds.length > 0
+            ? effectiveSelectedIds
+            : anchorId
+              ? [anchorId]
+              : [];
+      return expandGroupSelectionFast(timeline, base, timelineIndices.groupByItemId).filter(
+        (id) => timeline.items[id] && !timeline.tracks[timeline.items[id]!.track]?.locked,
+      );
+    },
+    [effectiveSelectedIdSet, effectiveSelectedIds, timeline, timelineIndices.groupByItemId],
+  );
+
+  const handleDeleteBatch = useCallback(
+    async (ids: string[], ripple: boolean) => {
+      if (disabled || ids.length === 0) return;
+      const mainId = getMainTrackId(timeline);
+      const expanded = new Set(ids);
+      if (linkage && !ripple && !mainTrackMagnet) {
+        for (const id of ids) {
+          const it = timeline.items[id];
+          if (it && it.track === mainId) {
+            const followers = timelineIndices.followersByMainClipId.get(it.id);
+            if (followers) {
+              for (const other of followers) {
+                if (!timeline.tracks[other.track]?.locked) {
+                  expanded.add(other.id);
+                }
+              }
+            }
+          }
+        }
+      } else if ((ripple || mainTrackMagnet) && timeline.interaction?.linkage === true) {
+        for (const id of [...expanded]) {
+          const it = timeline.items[id];
+          if (it?.mainClipId && expanded.has(it.mainClipId)) {
+            expanded.delete(id);
+          }
+        }
+      }
+      const targetIds = [...expanded];
+      if (onRunTool) {
+        await runTool('edit_item', {
+          deletes: targetIds.map((itemId) => ({
+            itemId,
+            ripple: ripple || (mainTrackMagnet && timeline.items[itemId]?.track === mainId),
+          })),
+        });
+        commitSelection([]);
+      } else if (targetIds.length === 1 && !ripple) {
+        await onDeleteSelected();
+      }
+    },
+    [
+      commitSelection,
+      disabled,
+      linkage,
+      mainTrackMagnet,
+      onDeleteSelected,
+      onRunTool,
+      runTool,
+      timeline,
+      timelineIndices.followersByMainClipId,
+    ],
+  );
+
+  const handleTrimEdgeToPlayhead = useCallback(
+    async (side: 'left' | 'right', anchorId?: string) => {
+      if (disabled) return;
+      const targetId = anchorId ?? effectiveSelectedIds[0];
+      const item = targetId
+        ? timeline.items[targetId]
+        : Object.values(timeline.items).find(
+            (it) =>
+              playheadFrame > it.startFrame &&
+              playheadFrame < it.startFrame + it.durationInFrames &&
+              !timeline.tracks[it.track]?.locked,
+          );
+      if (!item) return;
+      if (timeline.tracks[item.track]?.locked) {
+        notify(tt('轨道已锁定，无法裁剪', 'Track is locked'));
+        return;
+      }
+      const end = item.startFrame + item.durationInFrames;
+      if (playheadFrame <= item.startFrame || playheadFrame >= end) {
+        notify(tt('请先将播放头移动到片段内部', 'Move playhead inside the clip first'));
+        return;
+      }
+      const isMain = item.track === getMainTrackId(timeline);
+      const shouldRipple = mainTrackMagnet && isMain;
+      if (onRunTool) {
+        await runTool('edit_timeline_ops', {
+          action: side === 'left' ? 'trim_left' : 'trim_right',
+          itemId: item.id,
+          atFrame: playheadFrame,
+          ripple: shouldRipple,
+        });
+        return;
+      }
+      if (side === 'left') {
+        const nextDur = end - playheadFrame;
+        await onUpdateItemTiming(item.id, { startFrame: playheadFrame, durationInFrames: nextDur });
+      } else {
+        const nextDur = playheadFrame - item.startFrame;
+        await onUpdateItemTiming(item.id, { durationInFrames: nextDur });
+      }
+    },
+    [disabled, effectiveSelectedIds, mainTrackMagnet, notify, onRunTool, onUpdateItemTiming, playheadFrame, runTool, timeline, tt],
+  );
+
+  const handleGroupSelection = useCallback(
+    async (ungroup: boolean) => {
+      if (disabled || !onRunTool) return;
+      const ids = getBatchIdsFor();
+      if (ids.length === 0) return;
+      if (!ungroup && ids.length < 2) {
+        notify(tt('请先选中至少 2 个片段再成组', 'Select at least 2 clips to group'));
+        return;
+      }
+      await runTool('edit_timeline_ops', {
+        action: ungroup ? 'ungroup' : 'group',
+        itemIds: ids,
+      });
+    },
+    [disabled, getBatchIdsFor, notify, onRunTool, runTool, tt],
+  );
+
+  const handlePackCompound = useCallback(async () => {
+    if (disabled || !onRunTool) return;
+    const ids = getBatchIdsFor();
+    if (ids.length === 0) return;
+    await runTool('manage_timelines', {
+      action: 'pack_compound',
+      itemIds: ids,
+      name: tt('复合片段', 'Compound Clip'),
+    });
+    commitSelection([]);
+  }, [commitSelection, disabled, getBatchIdsFor, onRunTool, runTool, tt]);
+
+  const handleAddMarker = useCallback(
+    async (openEditor: boolean) => {
+      if (disabled || !onRunTool) return;
+      const frame = Math.max(0, Math.round(playheadFrame));
+      await runTool('manage_markers', {
+        action: 'create',
+        fromFrame: frame,
+        durationFrames: 0,
+        color: 'yellow',
+        note: tt('标记', 'Marker'),
+      });
+      if (openEditor) {
+        const rect = paneRef.current?.getBoundingClientRect();
+        const placeholder: Marker = {
+          id: `mk-pending-${frame}`,
+          scope: 'project',
+          fromFrame: frame,
+          durationFrames: 0,
+          color: 'yellow',
+          note: tt('标记', 'Marker'),
+        };
+        setMarkerPopover({
+          marker: placeholder,
+          x: (rect?.left ?? 200) + 120,
+          y: (rect?.top ?? 400) + 20,
+        });
+      }
+    },
+    [disabled, onRunTool, playheadFrame, runTool, tt],
+  );
+
+  // Sync pending marker popover with newly created server marker
+  useEffect(() => {
+    if (!markerPopover) return;
+    if (markerPopover.marker.id.startsWith('mk-pending-')) {
+      const found = timeline.markers.find((m) => m.fromFrame === markerPopover.marker.fromFrame);
+      if (found) {
+        setMarkerPopover((prev) => (prev ? { ...prev, marker: found } : null));
+      }
+    } else {
+      const fresh = timeline.markers.find((m) => m.id === markerPopover.marker.id);
+      if (fresh && fresh !== markerPopover.marker) {
+        setMarkerPopover((prev) => (prev ? { ...prev, marker: fresh } : null));
+      }
+    }
+  }, [markerPopover, timeline.markers]);
+
+  const prevMarkerTriggerRef = useRef(markerNoteTriggerSeq ?? 0);
+  useEffect(() => {
+    if (
+      typeof markerNoteTriggerSeq === 'number' &&
+      markerNoteTriggerSeq > prevMarkerTriggerRef.current
+    ) {
+      prevMarkerTriggerRef.current = markerNoteTriggerSeq;
+      void handleAddMarker(true);
+    }
+  }, [markerNoteTriggerSeq, handleAddMarker]);
+
+  // ── Blank-Area Pointer: Middle-Mouse Pan OR Left-Click Marquee Selection ──
+  const handleLanesCanvasMouseDownImpl = (e: ReactMouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement;
+    if (
+      target.closest(
+        '.zrjd-clip, .zrjd-transition-pill, .zrjd-ruler, .zrjd-caption-track-cue, .zrjd-new-track-drop',
+      )
+    ) {
+      return;
+    }
+
+    const container = lanesRef.current;
+    if (!container) return;
+
+    // Middle-mouse pan
+    if (e.button === 1) {
+      e.preventDefault();
+      const origX = e.clientX;
+      const origY = e.clientY;
+      const origLeft = container.scrollLeft;
+      const origTop = container.scrollTop;
+      const onMove = (ev: MouseEvent) => {
+        container.scrollLeft = Math.max(0, origLeft - (ev.clientX - origX));
+        container.scrollTop = Math.max(0, origTop - (ev.clientY - origY));
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      return;
+    }
+
+    if (e.button !== 0) return;
+
+    const canvasRect = e.currentTarget.getBoundingClientRect();
+    const startX = e.clientX - canvasRect.left;
+    const startY = e.clientY - canvasRect.top;
+    let moved = false;
+
+    const onMove = (ev: MouseEvent) => {
+      const curX = ev.clientX - canvasRect.left;
+      const curY = ev.clientY - canvasRect.top;
+      if (!moved && Math.hypot(curX - startX, curY - startY) < 4) return;
+      moved = true;
+      const left = Math.min(startX, curX);
+      const top = Math.min(startY, curY);
+      const width = Math.abs(curX - startX);
+      const height = Math.abs(curY - startY);
+
+      if (marqueeRafRef.current !== null) cancelAnimationFrame(marqueeRafRef.current);
+      marqueeRafRef.current = requestAnimationFrame(() => {
+        marqueeRafRef.current = null;
+        setMarqueeBox({ left, top, width, height });
+
+        const minFrame = left / pxPerFrame;
+        const maxFrame = (left + width) / pxPerFrame;
+        const hitIds: string[] = [];
+        for (const row of trackRowLayout.rows) {
+          if (row.bottom < top || row.top > top + height) continue;
+          if (timeline.tracks[row.trackId]?.locked) continue;
+          const hits = querySortedTrackWindow(
+            timelineIndices.tracks.get(row.trackId),
+            minFrame,
+            maxFrame,
+          );
+          for (const h of hits) {
+            hitIds.push(h.id);
+          }
+        }
+        commitSelection(hitIds);
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (marqueeRafRef.current !== null) {
+        cancelAnimationFrame(marqueeRafRef.current);
+        marqueeRafRef.current = null;
+      }
+      setMarqueeBox(null);
+      if (!moved) {
+        commitSelection([]);
+        setSelectedCueId(null);
+        setSelectedTransitionId(null);
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // ── Clip Pointer Down (Select, Blade Split, Slip, Group/Linkage Move, Trim/Ripple) ──
+  const handleClipMouseDownImpl = (
+    e: ReactMouseEvent<HTMLDivElement>,
+    item: TimelineItem,
+    mode: 'move' | 'trim-left' | 'trim-right',
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+
+    const trackLocked = timeline.tracks[item.track]?.locked === true;
+
+    // Blade tool: split immediately at click frame
+    if (activeTool === 'blade' && mode === 'move') {
+      if (disabled || trackLocked) {
+        if (trackLocked) notify(tt('该轨道已锁定，无法切分', 'Track is locked'));
+        return;
+      }
+      const clickFrame = frameFromClientX(e.clientX);
+      if (clickFrame > item.startFrame && clickFrame < item.startFrame + item.durationInFrames) {
+        if (onRunTool) {
+          void runTool('split_item', { itemId: item.id, atFrame: clickFrame });
+        } else {
+          commitSelection([item.id]);
+          onSeekFrame(clickFrame);
+        }
+      }
+      return;
+    }
+
+    // Selection handling (Ctrl/Cmd toggle, Shift range, or plain select)
+    if (e.ctrlKey || e.metaKey) {
+      const curSelected = effectiveSelectedIdsRef.current;
+      const exists = curSelected.includes(item.id);
+      const next = exists
+        ? curSelected.filter((id) => id !== item.id)
+        : [...curSelected, item.id];
+      commitSelection(next);
+      selectionAnchorRef.current = item.id;
+      return;
+    }
+
+    if (e.shiftKey && selectionAnchorRef.current && timeline.items[selectionAnchorRef.current]) {
+      const anchor = timeline.items[selectionAnchorRef.current]!;
+      const lo = Math.min(anchor.startFrame, item.startFrame);
+      const hi = Math.max(
+        anchor.startFrame + anchor.durationInFrames,
+        item.startFrame + item.durationInFrames,
+      );
+      const rangeIds: string[] = [];
+      for (const trackId of timeline.trackOrder) {
+        if (timeline.tracks[trackId]?.locked) continue;
+        const hits = querySortedTrackWindow(timelineIndices.tracks.get(trackId), lo, hi);
+        for (const h of hits) {
+          if (h.end > lo && h.start < hi) {
+            rangeIds.push(h.id);
+          }
+        }
+      }
+      commitSelection(rangeIds);
+      return;
+    }
+
+    if (!effectiveSelectedIdSet.has(item.id)) {
+      commitSelection([item.id]);
+    }
+    selectionAnchorRef.current = item.id;
+
+    if (disabled || trackLocked) {
+      if (trackLocked) notify(tt('该轨道已锁定，无法修改', 'Track is locked'));
+      return;
+    }
+
+    // Slip mode (activeTool === 'slip' or Alt-drag on move)
+    if (mode === 'move' && (activeTool === 'slip' || e.altKey)) {
+      const originX = e.clientX;
+      let latestDeltaFrames = 0;
+      let slipScrubActive = false;
+      const initSlip = clampSlipSourceFrame(item, 0);
+      setSlipPreview({
+        item,
+        srcInFrame: initSlip.nextSrcInFrame,
+        sourceOutFrame: initSlip.sourceOutFrame,
+        appliedDeltaFrames: 0,
+        clamped: false,
+      });
+
+      const onMove = (ev: MouseEvent) => {
+        const deltaFrames = Math.round((ev.clientX - originX) / pxPerFrame);
+        latestDeltaFrames = deltaFrames;
+        const clamped = clampSlipSourceFrame(item, deltaFrames);
+        if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = requestAnimationFrame(() => {
+          dragRafRef.current = null;
+          if (!slipScrubActive) {
+            slipScrubActive = true;
+            setPlaybackActivity({ scrubbing: true });
+          }
+          setSlipPreview({
+            item,
+            srcInFrame: clamped.nextSrcInFrame,
+            sourceOutFrame: clamped.sourceOutFrame,
+            appliedDeltaFrames: clamped.appliedDelta,
+            clamped: clamped.clamped,
+          });
+        });
+      };
+
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        if (dragRafRef.current !== null) {
+          cancelAnimationFrame(dragRafRef.current);
+          dragRafRef.current = null;
+        }
+        setSlipPreview(null);
+        if (slipScrubActive) setPlaybackActivity({ scrubbing: false });
+        const clamped = clampSlipSourceFrame(item, latestDeltaFrames);
+        if (clamped.appliedDelta !== 0 && onRunTool) {
+          void runTool('edit_item', {
+            updates: [
+              {
+                itemId: item.id,
+                operation: 'slip',
+                deltaInFrames: clamped.appliedDelta,
+              },
+            ],
+          });
+        }
+      };
+
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      return;
+    }
+
+    // Collect items participating in this drag (multi-select + group + main-track linkage) in O(N)
+    const activeIds = effectiveSelectedIdSet.has(item.id)
+      ? expandGroupSelectionFast(timeline, effectiveSelectedIds, timelineIndices.groupByItemId)
+      : expandGroupSelectionFast(timeline, [item.id], timelineIndices.groupByItemId);
+    const activeIdSet = new Set(activeIds);
+
+    const mainTrackId = getMainTrackId(timeline);
+    const linkedFollowerIds: string[] = [];
+    if (mode === 'move' && linkage) {
+      const seedIds = [...activeIds];
+      for (const id of seedIds) {
+        const it = timeline.items[id];
+        if (it && it.track === mainTrackId) {
+          const followers = timelineIndices.followersByMainClipId.get(it.id);
+          if (followers) {
+            for (const candidate of followers) {
+              if (!activeIdSet.has(candidate.id) && !timeline.tracks[candidate.track]?.locked) {
+                activeIdSet.add(candidate.id);
+                activeIds.push(candidate.id);
+                linkedFollowerIds.push(candidate.id);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const origMap = new Map<string, { track: TrackId; startFrame: number; durationInFrames: number }>();
+    const excludedFrameCounts = new Map<number, number>();
+    let minOrigStart = Number.POSITIVE_INFINITY;
+    for (const id of activeIds) {
+      const it = timeline.items[id];
+      if (it && !timeline.tracks[it.track]?.locked) {
+        origMap.set(id, {
+          track: it.track,
+          startFrame: it.startFrame,
+          durationInFrames: it.durationInFrames,
+        });
+        const sf = Math.max(0, Math.round(it.startFrame));
+        const ef = Math.max(0, Math.round(it.startFrame + it.durationInFrames));
+        excludedFrameCounts.set(sf, (excludedFrameCounts.get(sf) ?? 0) + 1);
+        excludedFrameCounts.set(ef, (excludedFrameCounts.get(ef) ?? 0) + 1);
+        if (it.startFrame < minOrigStart) {
+          minOrigStart = it.startFrame;
+        }
+      }
+    }
+    if (!Number.isFinite(minOrigStart)) minOrigStart = 0;
+
+    const originX = e.clientX;
+    const origStart = item.startFrame;
+    const origDur = item.durationInFrames;
+    const thresholdFrames = Math.max(2, Math.round(8 / Math.max(0.01, pxPerFrame)));
+    const excludeSet = new Set(origMap.keys());
+    const sortedSnapFrames = timelineIndices.sortedSnapFrames;
+    const snapFrameCounts = timelineIndices.snapFrameCounts;
+    const safePlayheadSnap = Math.max(0, Math.round(playheadFrame));
+
+    let latestOverrides: Record<string, { track?: TrackId; startFrame: number; durationInFrames: number }> = {
+      [item.id]: { track: item.track, startFrame: origStart, durationInFrames: origDur },
+    };
+    let latestForbidden: {
+      trackId: TrackId;
+      startFrame: number;
+      durationInFrames: number;
+      reason: 'locked' | 'collision' | 'incompatible';
+    } | null = null;
+
+    let dragScrubActive = false;
+    emitPreviewAxisFrame(null);
+
+    const onMove = (ev: MouseEvent) => {
+      const rawDeltaFrames = Math.round((ev.clientX - originX) / pxPerFrame);
+      let guide: number | null = null;
+      let nextForbidden: typeof latestForbidden = null;
+      const nextOverrides: Record<
+        string,
+        { track?: TrackId; startFrame: number; durationInFrames: number }
+      > = {};
+
+      if (mode === 'move') {
+        let delta = Math.max(-minOrigStart, rawDeltaFrames);
+
+        if (snapping) {
+          const candStart = origStart + delta;
+          const candEnd = candStart + origDur;
+          const snap = findNearestSnapFast(
+            sortedSnapFrames,
+            [candStart, candEnd],
+            thresholdFrames,
+            snapFrameCounts,
+            excludedFrameCounts,
+            safePlayheadSnap,
+          );
+          if (snap.guideFrame !== null) {
+            delta = Math.max(-minOrigStart, delta + snap.delta);
+            guide = snap.guideFrame;
+          }
+        }
+
+        // Cross-track drag detection for single non-linked move (never auto-creates tracks!)
+        let targetTrackOverride: TrackId | undefined;
+        let hoveredTrack: TrackId | null = null;
+        if (origMap.size === 1) {
+          const hit = trackFromClientY(ev.clientY);
+          hoveredTrack = hit.trackId;
+          if (hit.trackId && hit.trackId !== item.track) {
+            const srcKind = trackKindOfTimeline(timeline, item.track);
+            const dstKind = trackKindOfTimeline(timeline, hit.trackId);
+            const dstLocked = timeline.tracks[hit.trackId]?.locked === true;
+            if (dstLocked) {
+              nextForbidden = {
+                trackId: hit.trackId,
+                startFrame: Math.max(0, origStart + delta),
+                durationInFrames: origDur,
+                reason: 'locked',
+              };
+            } else if (srcKind !== dstKind) {
+              nextForbidden = {
+                trackId: hit.trackId,
+                startFrame: Math.max(0, origStart + delta),
+                durationInFrames: origDur,
+                reason: 'incompatible',
+              };
+            } else {
+              targetTrackOverride = hit.trackId;
+            }
+          }
+        }
+
+        for (const [id, orig] of origMap.entries()) {
+          const effTrack = id === item.id && targetTrackOverride ? targetTrackOverride : orig.track;
+          const effStart = Math.max(0, orig.startFrame + delta);
+          nextOverrides[id] = {
+            track: effTrack,
+            startFrame: effStart,
+            durationInFrames: orig.durationInFrames,
+          };
+          if (!nextForbidden && dragCollisionMode === 'forbid') {
+            const col = hasSortedTrackCollision(
+              timelineIndices.tracks.get(effTrack),
+              effStart,
+              orig.durationInFrames,
+              excludeSet,
+            );
+            if (col) {
+              nextForbidden = {
+                trackId: effTrack,
+                startFrame: effStart,
+                durationInFrames: orig.durationInFrames,
+                reason: 'collision',
+              };
+            }
+          }
+        }
+        if (hoveredTrack && !nextForbidden && timeline.tracks[hoveredTrack]?.locked) {
+          nextForbidden = {
+            trackId: hoveredTrack,
+            startFrame: Math.max(0, origStart + delta),
+            durationInFrames: origDur,
+            reason: 'locked',
+          };
+        }
+      } else if (mode === 'trim-left') {
+        let clampedDelta = Math.min(origDur - 1, Math.max(-origStart, rawDeltaFrames));
+        if (snapping) {
+          const candStart = origStart + clampedDelta;
+          const snap = findNearestSnapFast(
+            sortedSnapFrames,
+            [candStart],
+            thresholdFrames,
+            snapFrameCounts,
+            excludedFrameCounts,
+            safePlayheadSnap,
+          );
+          if (snap.guideFrame !== null) {
+            clampedDelta = Math.min(origDur - 1, Math.max(-origStart, clampedDelta + snap.delta));
+            guide = snap.guideFrame;
+          }
+        }
+        const nextStart = origStart + clampedDelta;
+        const nextDur = Math.max(1, origDur - clampedDelta);
+        if (dragCollisionMode === 'forbid') {
+          const col = hasSortedTrackCollision(
+            timelineIndices.tracks.get(item.track),
+            nextStart,
+            nextDur,
+            excludeSet,
+          );
+          if (col) {
+            nextForbidden = {
+              trackId: item.track,
+              startFrame: nextStart,
+              durationInFrames: nextDur,
+              reason: 'collision',
+            };
+          }
+        }
+        nextOverrides[item.id] = {
+          track: item.track,
+          startFrame: nextStart,
+          durationInFrames: nextDur,
+        };
+      } else {
+        let nextDur = Math.max(1, origDur + rawDeltaFrames);
+        if (snapping) {
+          const candEnd = origStart + nextDur;
+          const snap = findNearestSnapFast(
+            sortedSnapFrames,
+            [candEnd],
+            thresholdFrames,
+            snapFrameCounts,
+            excludedFrameCounts,
+            safePlayheadSnap,
+          );
+          if (snap.guideFrame !== null) {
+            nextDur = Math.max(1, nextDur + snap.delta);
+            guide = snap.guideFrame;
+          }
+        }
+        if (dragCollisionMode === 'forbid') {
+          const col = hasSortedTrackCollision(
+            timelineIndices.tracks.get(item.track),
+            origStart,
+            nextDur,
+            excludeSet,
+          );
+          if (col) {
+            nextForbidden = {
+              trackId: item.track,
+              startFrame: origStart,
+              durationInFrames: nextDur,
+              reason: 'collision',
+            };
+          }
+        }
+        nextOverrides[item.id] = {
+          track: item.track,
+          startFrame: origStart,
+          durationInFrames: nextDur,
+        };
+      }
+
+      latestOverrides = nextOverrides;
+      latestForbidden = nextForbidden;
+      const primaryNext = nextOverrides[item.id]!;
+      const capturedTrimTip =
+        mode === 'trim-left' || mode === 'trim-right'
+          ? {
+              side: mode === 'trim-left' ? ('left' as const) : ('right' as const),
+              startFrame: primaryNext.startFrame,
+              durationInFrames: primaryNext.durationInFrames,
+              deltaFrames:
+                mode === 'trim-left'
+                  ? primaryNext.startFrame - origStart
+                  : primaryNext.durationInFrames - origDur,
+              clientX: ev.clientX,
+              clientY: ev.clientY,
+            }
+          : null;
+      if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
+      const capturedGuide = guide;
+      const capturedForbidden = nextForbidden;
+      dragRafRef.current = requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        if (!dragScrubActive) {
+          dragScrubActive = true;
+          setPlaybackActivity({ scrubbing: true });
+        }
+        setSnapGuideFrame(capturedGuide);
+        setForbiddenDropState(capturedForbidden);
+        setTrimTooltip(capturedTrimTip);
+        setDragPreview({
+          overrides: nextOverrides,
+          primaryId: item.id,
+          linkedMainId: linkedFollowerIds.length > 0 ? item.id : undefined,
+          linkedFollowerIds: linkedFollowerIds.length > 0 ? linkedFollowerIds : undefined,
+        });
+      });
+    };
+
+    const onUp = async () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      setDragPreview(null);
+      setSnapGuideFrame(null);
+      setForbiddenDropState(null);
+      setTrimTooltip(null);
+      if (dragScrubActive) setPlaybackActivity({ scrubbing: false });
+
+      if (latestForbidden) {
+        if (latestForbidden.reason === 'locked') {
+          notify(tt('目标轨道已锁定，无法放置片段', 'Target track is locked and cannot accept clips'));
+        } else if (latestForbidden.reason === 'incompatible') {
+          notify(tt('轨道类型不匹配，无法放置到该轨道', 'Track type is incompatible with this clip'));
+        } else {
+          notify(
+            tt(
+              '该位置已有片段重叠，已拦截放置（不会自动新建轨道）',
+              'Clip overlaps an existing clip on this track; drop blocked',
+            ),
+          );
+        }
+        return;
+      }
+
+      const primaryLatest = latestOverrides[item.id];
+      if (!primaryLatest) return;
+
+      const changedUpdates: Array<{
+        itemId: string;
+        track?: TrackId;
+        startFrame: number;
+        durationInFrames: number;
+      }> = [];
+      for (const [id, nextVal] of Object.entries(latestOverrides)) {
+        const orig = origMap.get(id);
+        if (!orig) continue;
+        if (
+          nextVal.startFrame !== orig.startFrame ||
+          nextVal.durationInFrames !== orig.durationInFrames ||
+          (nextVal.track && nextVal.track !== orig.track)
+        ) {
+          changedUpdates.push({
+            itemId: id,
+            ...(nextVal.track && nextVal.track !== orig.track ? { track: nextVal.track } : {}),
+            startFrame: nextVal.startFrame,
+            durationInFrames: nextVal.durationInFrames,
+          });
+        }
+      }
+
+      const changedIdSet = new Set(changedUpdates.map((u) => u.itemId));
+      const mainTrackIdForCommit = getMainTrackId(timeline);
+      const effectiveUpdates =
+        mode === 'move' && timeline.interaction?.linkage === true
+          ? changedUpdates.filter((u) => {
+              const origItem = timeline.items[u.itemId];
+              if (
+                origItem?.mainClipId &&
+                changedIdSet.has(origItem.mainClipId) &&
+                timeline.items[origItem.mainClipId]?.track === mainTrackIdForCommit &&
+                !u.track
+              ) {
+                return false;
+              }
+              return true;
+            })
+          : changedUpdates;
+
+      if (effectiveUpdates.length === 0) return;
+
+      // Resolve overwrite/ripple collisions on destination track(s)
+      const colUpdates: Array<Record<string, unknown>> = [];
+      const colAdds: Array<Record<string, unknown>> = [];
+      const colDeletes: Array<{ itemId: string; ripple: boolean }> = [];
+      if (dragCollisionMode === 'overwrite' || dragCollisionMode === 'ripple') {
+        for (const u of effectiveUpdates) {
+          const origItem = timeline.items[u.itemId];
+          if (!origItem) continue;
+          const targetTrack = u.track ?? origItem.track;
+          const plan = planTrackCollisionResolution(timeline, {
+            mode: dragCollisionMode,
+            trackId: targetTrack,
+            startFrame: u.startFrame,
+            durationInFrames: u.durationInFrames,
+            excludeIds: excludeSet,
+          });
+          colUpdates.push(...plan.updates);
+          colAdds.push(...plan.adds);
+          colDeletes.push(...plan.deletes);
+        }
+      }
+
+      const shouldRippleTrim =
+        mode !== 'move' &&
+        (activeTool === 'ripple' || (mainTrackMagnet && item.track === mainTrackIdForCommit));
+
+      if (onRunTool && (colUpdates.length > 0 || colAdds.length > 0 || colDeletes.length > 0)) {
+        const mergedUpdates = new Map<string, Record<string, unknown>>();
+        for (const cu of colUpdates) {
+          const id = String(cu.itemId);
+          mergedUpdates.set(id, { ...(mergedUpdates.get(id) ?? {}), ...cu });
+        }
+        for (const eu of effectiveUpdates) {
+          mergedUpdates.set(eu.itemId, { ...(mergedUpdates.get(eu.itemId) ?? {}), ...eu });
+        }
+        await runTool('edit_item', {
+          ...(colAdds.length > 0 ? { adds: colAdds } : {}),
+          updates: [...mergedUpdates.values()],
+          ...(colDeletes.length > 0 ? { deletes: colDeletes } : {}),
+        });
+      } else if (onRunTool && (effectiveUpdates.length > 1 || shouldRippleTrim)) {
+        if (effectiveUpdates.length === 1 && shouldRippleTrim) {
+          await runTool('set_item_timing', {
+            itemId: effectiveUpdates[0]!.itemId,
+            startFrame: effectiveUpdates[0]!.startFrame,
+            durationInFrames: effectiveUpdates[0]!.durationInFrames,
+            ripple: true,
+          });
+        } else {
+          await runTool('edit_item', { updates: effectiveUpdates });
+        }
+      } else {
+        const first = effectiveUpdates[0]!;
+        await onUpdateItemTiming(first.itemId, {
+          ...(first.track ? { track: first.track } : {}),
+          startFrame: first.startFrame,
+          durationInFrames: first.durationInFrames,
+        });
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // ── In-Track Fine Control: Fade-In / Fade-Out Dot Drag ──
+  const handleFadeDotMouseDownImpl = (
+    e: ReactMouseEvent<HTMLDivElement>,
+    item: TimelineItem,
+    side: 'in' | 'out',
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    if (disabled || timeline.tracks[item.track]?.locked) return;
+    if (!effectiveSelectedIdSet.has(item.id)) commitSelection([item.id]);
+
+    const originX = e.clientX;
+    const origFadeIn = item.fadeInFrames ?? 0;
+    const origFadeOut = item.fadeOutFrames ?? 0;
+    const maxAllowed =
+      side === 'in'
+        ? Math.max(0, item.durationInFrames - origFadeOut)
+        : Math.max(0, item.durationInFrames - origFadeIn);
+    let latestFrames = side === 'in' ? origFadeIn : origFadeOut;
+
+    setFadeDragPreview({
+      itemId: item.id,
+      side,
+      frames: latestFrames,
+      clientX: e.clientX,
+      clientY: e.clientY,
+    });
+
+    const onMove = (ev: MouseEvent) => {
+      const deltaFrames = Math.round((ev.clientX - originX) / pxPerFrame);
+      const raw = side === 'in' ? origFadeIn + deltaFrames : origFadeOut - deltaFrames;
+      latestFrames = Math.max(0, Math.min(maxAllowed, raw));
+      setFadeDragPreview({
+        itemId: item.id,
+        side,
+        frames: latestFrames,
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      setFadeDragPreview(null);
+      const prevFrames = side === 'in' ? origFadeIn : origFadeOut;
+      if (latestFrames !== prevFrames && onRunTool) {
+        void runTool('edit_item', {
+          updates: [
+            {
+              itemId: item.id,
+              ...(side === 'in' ? { fadeInFrames: latestFrames } : { fadeOutFrames: latestFrames }),
+            },
+          ],
+        });
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // ── In-Track Fine Control: Volume Line Drag ──
+  const handleVolumeLineMouseDownImpl = (
+    e: ReactMouseEvent<HTMLDivElement>,
+    item: TimelineItem,
+    rowHeight: number,
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    if (!effectiveSelectedIdSet.has(item.id)) commitSelection([item.id]);
+    if (disabled || timeline.tracks[item.track]?.locked) return;
+
+    const originY = e.clientY;
+    const origVol = Math.max(0, Math.min(2, item.volume ?? 1));
+    const usableH = Math.max(20, rowHeight - 10);
+    let latestVol = origVol;
+
+    setVolumeDragPreview({
+      itemId: item.id,
+      volume: latestVol,
+      clientX: e.clientX,
+      clientY: e.clientY,
+    });
+
+    const onMove = (ev: MouseEvent) => {
+      const dy = originY - ev.clientY;
+      const deltaVol = (dy / usableH) * 2.0;
+      latestVol = Math.round(Math.max(0, Math.min(2, origVol + deltaVol)) * 100) / 100;
+      setVolumeDragPreview({
+        itemId: item.id,
+        volume: latestVol,
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      setVolumeDragPreview(null);
+      if (Math.abs(latestVol - origVol) >= 0.005 && onRunTool) {
+        void runTool('edit_item', {
+          updates: [{ itemId: item.id, volume: latestVol }],
+        });
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  // ── Drop asset from Library onto existing track (NEVER auto-creates tracks) ──
+  const handleDropAssetOnTrackImpl = async (
+    payload: DroppedAssetPayload,
+    trackId: TrackId,
+    startFrame: number,
+  ) => {
+    if (disabled) return;
+    if (!timeline.tracks[trackId]) {
+      notify(tt('目标轨道不存在，请先点击「添加轨道」', 'Target track does not exist; create a track first'));
+      return;
+    }
+    if (timeline.tracks[trackId]?.locked) {
+      notify(tt('该轨道已锁定，无法放置或修改', 'This track is locked and cannot be modified'));
+      return;
+    }
+
+    const asset = project?.media[payload.assetId];
+    const itemType =
+      asset?.kind === 'audio' || payload.kind === 'audio'
+        ? 'audio'
+        : asset?.kind ?? payload.kind ?? 'video';
+    const trackKind = trackKindOfTimeline(timeline, trackId);
+    if (!isTrackCompatibleWithClipKind(trackKind, itemType)) {
+      notify(
+        tt('轨道类型不匹配，请拖入对应类型的已有轨道', 'Incompatible track type for this asset'),
+      );
+      return;
+    }
+
+    const estDuration =
+      typeof payload.durationInFrames === 'number'
+        ? Math.max(1, Math.round(payload.durationInFrames))
+        : asset
+          ? Math.max(1, Math.round((asset.durationInFrames / (asset.fps || fps)) * fps))
+          : Math.round(fps * 3);
+
+    const colPlan = planTrackCollisionResolution(timeline, {
+      mode: dragCollisionMode,
+      trackId,
+      startFrame,
+      durationInFrames: estDuration,
+    });
+    if (colPlan.blocked) {
+      notify(
+        tt(
+          '该位置已有片段重叠，已拦截放置（不会自动新建轨道）',
+          'Clip overlaps an existing clip on this track; drop blocked',
+        ),
+      );
+      return;
+    }
+
+    if (onRunTool && (colPlan.updates.length > 0 || colPlan.adds.length > 0 || colPlan.deletes.length > 0)) {
+      await runTool('edit_item', {
+        adds: [
+          ...colPlan.adds,
+          {
+            type: itemType,
+            assetId: payload.assetId,
+            track: trackId,
+            startFrame,
+            ...(typeof payload.srcInFrame === 'number' ? { srcInFrame: payload.srcInFrame } : {}),
+            ...(typeof payload.durationInFrames === 'number'
+              ? { durationInFrames: payload.durationInFrames }
+              : {}),
+          },
+        ],
+        ...(colPlan.updates.length > 0 ? { updates: colPlan.updates } : {}),
+        ...(colPlan.deletes.length > 0 ? { deletes: colPlan.deletes } : {}),
+      });
+      return;
+    }
+
+    if (onAddAssetToTrack) {
+      await onAddAssetToTrack(payload.assetId, trackId, startFrame, {
+        ...(typeof payload.srcInFrame === 'number' ? { srcInFrame: payload.srcInFrame } : {}),
+        ...(typeof payload.durationInFrames === 'number'
+          ? { durationInFrames: payload.durationInFrames }
+          : {}),
+      });
+      return;
+    }
+    if (onRunTool) {
+      await runTool('edit_item', {
+        adds: [
+          {
+            type: itemType,
+            assetId: payload.assetId,
+            track: trackId,
+            startFrame,
+            ...(typeof payload.srcInFrame === 'number' ? { srcInFrame: payload.srcInFrame } : {}),
+            ...(typeof payload.durationInFrames === 'number'
+              ? { durationInFrames: payload.durationInFrames }
+              : {}),
+          },
+        ],
+      });
+    }
+  };
+
+  const mainTrackId = getMainTrackId(timeline);
+
+  // Linkage visual connector lines during drag (O(1) track row lookup)
+  const linkageLines = useMemo(() => {
+    if (!dragPreview?.linkedMainId || !dragPreview.linkedFollowerIds?.length) return [];
+    const mainOv = dragPreview.overrides[dragPreview.linkedMainId];
+    const mainOrig = timeline.items[dragPreview.linkedMainId];
+    if (!mainOv || !mainOrig) return [];
+    const mainRow = trackRowLayout.byId.get(mainOv.track ?? mainOrig.track);
+    if (!mainRow) return [];
+    const x1 = (mainOv.startFrame + mainOv.durationInFrames / 2) * pxPerFrame;
+    const y1 = mainRow.top + mainRow.height / 2;
+
+    return dragPreview.linkedFollowerIds
+      .map((fid) => {
+        const fOv = dragPreview.overrides[fid];
+        const fOrig = timeline.items[fid];
+        if (!fOv || !fOrig) return null;
+        const fRow = trackRowLayout.byId.get(fOv.track ?? fOrig.track);
+        if (!fRow) return null;
+        const x2 = (fOv.startFrame + fOv.durationInFrames / 2) * pxPerFrame;
+        const y2 = fRow.top + fRow.height / 2;
+        return { id: fid, x1, y1, x2, y2 };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [dragPreview, pxPerFrame, timeline.items, trackRowLayout.byId]);
+
+  const anyTrackSoloed = useMemo(
+    () => timeline.trackOrder.some((id) => timeline.tracks[id]?.soloed === true),
+    [timeline.trackOrder, timeline.tracks],
+  );
+
+  const handleOpenMarkerPopover = useCallback(
+    (marker: Marker, x: number, y: number) => {
+      setMarkerPopover({ marker, x, y });
+    },
+    [],
+  );
+
+  const handleClipContextMenu = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!effectiveSelectedIdSet.has(item.id)) {
+        commitSelection([item.id]);
+      }
+      setClipMenu({ item, x: e.clientX, y: e.clientY });
+    },
+    [commitSelection, effectiveSelectedIdSet],
+  );
+
+  const handleClipDoubleClick = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem) => {
+      e.stopPropagation();
+      if (item.kind === 'sequence' && item.timelineId) {
+        if (onEnterSubdraft) onEnterSubdraft(item.timelineId);
+        else if (onSwitchTimeline) onSwitchTimeline(item.timelineId);
+      }
+    },
+    [onEnterSubdraft, onSwitchTimeline],
+  );
+
+  const handleTransitionMouseDown = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem, incomingItemId: string) => {
+      e.stopPropagation();
+      setSelectedTransitionId(tr.id);
+      commitSelection([incomingItemId]);
+    },
+    [commitSelection],
+  );
+
+  const handleTransitionContextMenu = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setSelectedTransitionId(tr.id);
+      setTransitionMenu({ transition: tr, x: e.clientX, y: e.clientY });
+    },
+    [],
+  );
+
+  const handleCanvasMouseMove = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => {
+      if (
+        previewAxis &&
+        !isPlaying &&
+        !isScrubbingRulerRef.current &&
+        !dragPreview &&
+        !slipPreview &&
+        !fadeDragPreview &&
+        !volumeDragPreview
+      ) {
+        emitPreviewAxisFrame(frameFromClientX(e.clientX));
+      }
+    },
+    [
+      dragPreview,
+      emitPreviewAxisFrame,
+      fadeDragPreview,
+      frameFromClientX,
+      isPlaying,
+      previewAxis,
+      slipPreview,
+      volumeDragPreview,
+    ],
+  );
+
+  const handleLanesMouseLeave = useCallback(() => {
+    emitPreviewAxisFrame(null);
+  }, [emitPreviewAxisFrame]);
+
+  // Keep stable callback identities for memoized ViewportTrackCanvas/VirtualizedTrackLane/ClipNode
+  const latestHandlersRef = useRef({
+    handleRulerMouseDownImpl,
+    handleLanesWheelImpl,
+    handleCreateTrackImpl,
+    handleLanesCanvasMouseDownImpl,
+    handleClipMouseDownImpl,
+    handleFadeDotMouseDownImpl,
+    handleVolumeLineMouseDownImpl,
+    handleDropAssetOnTrackImpl,
+  });
+  latestHandlersRef.current = {
+    handleRulerMouseDownImpl,
+    handleLanesWheelImpl,
+    handleCreateTrackImpl,
+    handleLanesCanvasMouseDownImpl,
+    handleClipMouseDownImpl,
+    handleFadeDotMouseDownImpl,
+    handleVolumeLineMouseDownImpl,
+    handleDropAssetOnTrackImpl,
+  };
+
+  const handleRulerMouseDown = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => latestHandlersRef.current.handleRulerMouseDownImpl(e),
+    [],
+  );
+  const handleLanesWheel = useCallback(
+    (e: ReactWheelEvent<HTMLDivElement>) => latestHandlersRef.current.handleLanesWheelImpl(e),
+    [],
+  );
+  const handleCreateTrack = useCallback(
+    (kind: TrackKind, visualRole?: 'text' | 'effect', name?: string) =>
+      latestHandlersRef.current.handleCreateTrackImpl(kind, visualRole, name),
+    [],
+  );
+  const handleLanesCanvasMouseDown = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>) => latestHandlersRef.current.handleLanesCanvasMouseDownImpl(e),
+    [],
+  );
+  const handleClipMouseDown = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem, mode: 'move' | 'trim-left' | 'trim-right') =>
+      latestHandlersRef.current.handleClipMouseDownImpl(e, item, mode),
+    [],
+  );
+  const handleFadeDotMouseDown = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem, side: 'in' | 'out') =>
+      latestHandlersRef.current.handleFadeDotMouseDownImpl(e, item, side),
+    [],
+  );
+  const handleVolumeLineMouseDown = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem, rowHeight: number) =>
+      latestHandlersRef.current.handleVolumeLineMouseDownImpl(e, item, rowHeight),
+    [],
+  );
+  const handleDropAssetOnTrack = useCallback(
+    (payload: DroppedAssetPayload, trackId: TrackId, startFrame: number) =>
+      latestHandlersRef.current.handleDropAssetOnTrackImpl(payload, trackId, startFrame),
+    [],
+  );
+
+  return (
+    <section ref={paneRef} className="zrjd-timeline-pane">
+      {/* Multi-draft & Subdraft Tab Strip */}
+      <TimelineTabs
+        project={project}
+        activeTimeline={timeline}
+        timelineNavStack={timelineNavStack}
+        disabled={disabled}
+        onSwitchTimeline={onSwitchTimeline}
+        onExitSubdraft={onExitSubdraft}
+        onRunTool={onRunTool}
+        onToast={notify}
+      />
+
+      {/* Compact 32px Toolbar */}
+      <div className="zrjd-timeline-toolbar zrjd-row-32">
+        <div className="zrjd-tl-actions">
+          {/* Categorized Add Track Dropdown */}
+          <div className="zrjd-tl-add-track-wrap" ref={addTrackWrapRef}>
+            <div className="zrjd-btn-group" role="group" aria-label={tt('添加轨道', 'Add Track')}>
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-sm"
+                disabled={disabled}
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setAddTrackPos({ left: rect.left, top: rect.bottom + 4 });
+                  setAddTrackOpen((v) => !v);
+                }}
+                aria-expanded={addTrackOpen}
+                title={tt('新建轨道（视频 / 特效 / 文字 / 音频 / 字幕）', 'Add track')}
+              >
+                <Plus size={13} />
+                {tt('添加轨道', 'Add Track')}
+                <ChevronDown size={11} />
+              </button>
+            </div>
+
+            {addTrackOpen && (
+              <div
+                className="zrjd-popover zrjd-tl-menu"
+                role="menu"
+                style={{ position: 'fixed', left: addTrackPos.left, top: addTrackPos.top, zIndex: 2150 }}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="zrjd-tl-menu-item"
+                  onClick={() => void handleCreateTrack('video')}
+                >
+                  <Film size={13} />
+                  <span className="zrjd-tl-menu-label">{tt('视频轨', 'Video Track')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="zrjd-tl-menu-item"
+                  onClick={() => void handleCreateTrack('video', 'effect')}
+                >
+                  <Sparkles size={13} />
+                  <span className="zrjd-tl-menu-label">{tt('特效轨', 'Effect Track')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="zrjd-tl-menu-item"
+                  onClick={() => void handleCreateTrack('video', 'text')}
+                >
+                  <Type size={13} />
+                  <span className="zrjd-tl-menu-label">{tt('文字轨', 'Text Track')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="zrjd-tl-menu-item"
+                  onClick={() => void handleCreateTrack('audio')}
+                >
+                  <Music size={13} />
+                  <span className="zrjd-tl-menu-label">{tt('音频轨', 'Audio Track')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="zrjd-tl-menu-item"
+                  onClick={() => void handleCreateTrack('caption')}
+                >
+                  <Subtitles size={13} />
+                  <span className="zrjd-tl-menu-label">{tt('字幕轨', 'Caption Track')}</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Tool Modes (Select A / Blade B / Ripple N / Slip U) */}
+          <div className="zrjd-btn-group" role="group" aria-label={tt('剪辑工具模式', 'Edit Tools')}>
+            <button
+              type="button"
+              className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${activeTool === 'select' ? ' is-active' : ''}`}
+              onClick={() => setActiveTool('select')}
+              title={tt('选择工具 (A)', 'Select (A)')}
+            >
+              <MousePointer2 size={13} />
+            </button>
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${activeTool === 'blade' ? ' is-active' : ''}`}
+              onClick={() => setActiveTool('blade')}
+              title={tt('刀片切分工具 (B)', 'Blade (B)')}
+            >
+              <Scissors size={13} />
+            </button>
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${activeTool === 'ripple' ? ' is-active' : ''}`}
+              onClick={() => setActiveTool('ripple')}
+              title={tt('波纹修剪工具 (N)', 'Ripple Trim (N)')}
+            >
+              <MoveHorizontal size={13} />
+            </button>
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${activeTool === 'slip' ? ' is-active' : ''}`}
+              onClick={() => setActiveTool('slip')}
+              title={tt('滑移工具 (U) — 或按住 Alt 拖动片段', 'Slip (U) — or Alt-drag')}
+            >
+              <ArrowLeftRight size={13} />
+              <span style={{ fontSize: 11, fontWeight: 600 }}>{tt('滑移', 'Slip')}</span>
+            </button>
+          </div>
+
+          {/* Clip Actions */}
+          <div className="zrjd-btn-group" role="group" aria-label={tt('片段编辑', 'Clip Actions')}>
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm"
+              disabled={disabled || effectiveSelectedIds.length === 0}
+              onClick={() => {
+                if (effectiveSelectedIds[0] && onRunTool) {
+                  void runTool('split_item', {
+                    itemId: effectiveSelectedIds[0],
+                    atFrame: playheadFrame,
+                  });
+                } else {
+                  void onSplitAtPlayhead();
+                }
+              }}
+              title={tt('在当前指针处切分选中片段 (Ctrl+B)', 'Split selected clip at playhead')}
+            >
+              <Scissors size={13} />
+              {tt('切分', 'Split')}
+            </button>
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm"
+              disabled={disabled || effectiveSelectedIds.length === 0}
+              onClick={() => {
+                if (effectiveSelectedIds.length > 1 && onRunTool) {
+                  void (async () => {
+                    for (const id of getBatchIdsFor()) {
+                      await runTool('duplicate_item', { itemId: id });
+                    }
+                  })();
+                } else {
+                  void onDuplicateSelected();
+                }
+              }}
+              title={tt('复制一份选中片段', 'Duplicate selected clip')}
+            >
+              <Copy size={13} />
+              {tt('复制', 'Duplicate')}
+            </button>
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm zrjd-btn-danger"
+              disabled={disabled || effectiveSelectedIds.length === 0}
+              onClick={() => void handleDeleteBatch(getBatchIdsFor(), false)}
+              title={tt('删除选中片段 (Delete)', 'Delete selected clip')}
+            >
+              <Trash2 size={13} />
+              {tt('删除', 'Delete')}
+            </button>
+            {onRunTool && (
+              <>
+                <span className="zrjd-btn-group-divider" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm"
+                  disabled={disabled || effectiveSelectedIds.length < 2}
+                  onClick={() => void handleGroupSelection(false)}
+                  title={tt('成组 (Ctrl+G)', 'Group (Ctrl+G)')}
+                >
+                  <Users size={13} />
+                </button>
+                <span className="zrjd-btn-group-divider" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm"
+                  disabled={disabled || effectiveSelectedIds.length === 0}
+                  onClick={() => void handleGroupSelection(true)}
+                  title={tt('解组 (Ctrl+Shift+G)', 'Ungroup (Ctrl+Shift+G)')}
+                >
+                  <Ungroup size={13} />
+                </button>
+                <span className="zrjd-btn-group-divider" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm"
+                  disabled={disabled || effectiveSelectedIds.length === 0}
+                  onClick={() => void handlePackCompound()}
+                  title={tt('合并为复合片段 / 子草稿 (Alt+G)', 'Merge to subdraft (Alt+G)')}
+                >
+                  <FolderArchive size={13} />
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Clip Speed Popover (Target Seconds & Stretch-to-Fill) */}
+          {(() => {
+            const primarySelectedItem =
+              effectiveSelectedIds[0] ? timeline.items[effectiveSelectedIds[0]] ?? null : null;
+            return (
+              <TimelineSpeedPopover
+                item={primarySelectedItem}
+                timeline={timeline}
+                fps={timeline.fps}
+                onChangeRate={(rate, resultingFrames) => {
+                  if (!primarySelectedItem || disabled) return;
+                  if (onRunTool) {
+                    void runTool('edit_item', {
+                      updates: [
+                        {
+                          itemId: primarySelectedItem.id,
+                          playbackRate: rate,
+                          ...(resultingFrames
+                            ? { durationInFrames: resultingFrames, scaleKeyframes: true }
+                            : {}),
+                        },
+                      ],
+                    });
+                  }
+                }}
+                onFillToNext={(plan) => {
+                  if (!primarySelectedItem || disabled) return;
+                  if (onRunTool) {
+                    void runTool('edit_item', {
+                      updates: [
+                        {
+                          itemId: primarySelectedItem.id,
+                          playbackRate: plan.rate,
+                          durationInFrames: plan.resultingFrames,
+                          scaleKeyframes: true,
+                        },
+                      ],
+                    });
+                  }
+                }}
+              />
+            );
+          })()}
+
+          {/* Transcript Workspace & Scene Cut Triggers */}
+          {(onOpenTranscriptWorkspace || onOpenSceneDetect) && (
+            <div className="zrjd-btn-group" role="group" aria-label={tt('智能剪辑工具', 'Smart Edit Tools')}>
+              {onOpenTranscriptWorkspace && (
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm"
+                  disabled={disabled}
+                  onClick={onOpenTranscriptWorkspace}
+                  title={tt('本地语音转文字 / 删词剪辑 / 静音清理', 'Transcript, Text Cut & Silence Trim')}
+                >
+                  <Mic size={13} />
+                  {tt('文稿/静音', 'Transcript')}
+                </button>
+              )}
+              {onOpenTranscriptWorkspace && onOpenSceneDetect && (
+                <span className="zrjd-btn-group-divider" aria-hidden="true" />
+              )}
+              {onOpenSceneDetect && (
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm"
+                  disabled={disabled}
+                  onClick={onOpenSceneDetect}
+                  title={tt('智能检测视频镜头切点并切分或打点', 'Detect Video Scene Cuts')}
+                >
+                  <ScanLine size={13} />
+                  {tt('镜头切分', 'Scene Cut')}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Quick Aspect Ratio Switcher */}
+          {onSetAspectRatio && (
+            <div className="zrjd-btn-group" role="group" aria-label={tt('画幅比例', 'Aspect Ratio')}>
+              {(() => {
+                const curRatio = formatAspectLabel(timeline.width, timeline.height);
+                const activeRatio = ASPECT_PRESETS.some((p) => p.label === curRatio)
+                  ? curRatio
+                  : '16:9';
+                const activeFit = timeline.fit === 'cover' ? 'cover' : 'contain';
+                return (
+                  <>
+                    <select
+                      className="zrjd-select zrjd-select-sm"
+                      aria-label={tt('画幅比例', 'Aspect Ratio')}
+                      disabled={disabled}
+                      value={activeRatio}
+                      onChange={(e) => void onSetAspectRatio(e.target.value, activeFit)}
+                      style={{
+                        width: 'auto',
+                        height: 26,
+                        border: 'none',
+                        background: 'transparent',
+                        padding: '0 6px 0 8px',
+                        fontSize: 11,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {ASPECT_PRESETS.map((p) => (
+                        <option key={p.label} value={p.label}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="zrjd-btn-group-divider" aria-hidden="true" />
+                    <button
+                      type="button"
+                      className={`zrjd-btn zrjd-btn-sm${activeFit === 'cover' ? ' is-active' : ''}`}
+                      disabled={disabled}
+                      onClick={() =>
+                        void onSetAspectRatio(
+                          activeRatio,
+                          activeFit === 'cover' ? 'contain' : 'cover',
+                        )
+                      }
+                      title={
+                        activeFit === 'cover'
+                          ? tt('当前：铺满裁剪（点击切换为完整保留）', 'Current: Fill/Crop (click for Fit)')
+                          : tt('当前：完整保留（点击切换为铺满裁剪）', 'Current: Fit Inside (click for Fill)')
+                      }
+                    >
+                      {activeFit === 'cover' ? tt('铺满', 'Fill') : tt('完整', 'Fit')}
+                    </button>
+                  </>
+                );
+              })()}
+            </div>
+          )}
+
+          {/* Top 4 Timeline Switches: Snap, Main-Track Magnet, Linkage, Preview Axis + Collision Mode */}
+          <div className="zrjd-btn-group" role="group" aria-label={tt('辅助对齐与交互开关', 'Timeline Interaction Toggles')}>
+            <button
+              type="button"
+              className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${snapping ? ' is-active' : ''}`}
+              data-interaction-toggle="snapping"
+              onClick={() => {
+                const next = !snapping;
+                setSnapping(next);
+                if (onRunTool && !disabled) {
+                  void runTool('edit_timeline_ops', { action: 'set_interaction', snapping: next });
+                }
+              }}
+              title={tt('自动吸附开关 (S)', 'Toggle snapping (S)')}
+              aria-pressed={snapping}
+            >
+              <Magnet size={13} />
+              {tt('自动吸附', 'Snap')}
+            </button>
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${mainTrackMagnet ? ' is-active' : ''}`}
+              data-interaction-toggle="mainTrackMagnet"
+              onClick={() => {
+                const next = !mainTrackMagnet;
+                setMainTrackMagnet(next);
+                writeLocalInteraction(timeline.id, 'mainTrackMagnet', next ? '1' : '0');
+                if (onRunTool && !disabled) {
+                  void runTool('edit_timeline_ops', {
+                    action: 'set_interaction',
+                    mainTrackMagnet: next,
+                    magnet: next,
+                  });
+                }
+              }}
+              title={
+                mainTrackMagnet
+                  ? tt('当前：主轨磁吸（删除/裁剪主轨片段自动闭合空隙 · 快捷键 P）', 'Main track magnet ON (P)')
+                  : tt('当前：自由模式（保留主轨空隙 · 快捷键 P）', 'Free placement mode (P)')
+              }
+              aria-pressed={mainTrackMagnet}
+            >
+              <Anchor size={13} />
+              {mainTrackMagnet ? tt('主轨磁吸', 'Main Magnet') : tt('自由模式', 'Free Mode')}
+            </button>
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${linkage ? ' is-active' : ''}`}
+              data-interaction-toggle="linkage"
+              onClick={() => {
+                const next = !linkage;
+                setLinkage(next);
+                if (onRunTool && !disabled) {
+                  void runTool('edit_timeline_ops', { action: 'set_interaction', linkage: next });
+                }
+              }}
+              title={tt('轨道联动开关：拖动主轨片段时同步带动绑定片段', 'Track linkage')}
+              aria-pressed={linkage}
+            >
+              <Link2 size={13} />
+              {tt('轨道联动', 'Link')}
+            </button>
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${previewAxis ? ' is-active' : ''}`}
+              data-interaction-toggle="previewAxis"
+              onClick={() => {
+                const next = !previewAxis;
+                setPreviewAxis(next);
+                writeLocalInteraction(timeline.id, 'previewAxis', next ? '1' : '0');
+                if (!next) emitPreviewAxisFrame(null);
+                if (onRunTool && !disabled) {
+                  void runTool('edit_timeline_ops', { action: 'set_interaction', previewAxis: next });
+                }
+              }}
+              title={tt('预览轴开关 (Y)：鼠标悬停轨道实时预览画面，不移动播放头', 'Preview axis hover scrub (Y)')}
+              aria-pressed={previewAxis}
+            >
+              <Crosshair size={13} />
+              {tt('预览轴', 'Preview Axis')}
+            </button>
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <select
+              className="zrjd-select zrjd-select-sm"
+              aria-label={tt('拖拽碰撞模式', 'Drag Collision Mode')}
+              disabled={disabled}
+              value={dragCollisionMode}
+              onChange={(e) => {
+                const next = e.target.value as DragCollisionMode;
+                setDragCollisionMode(next);
+                writeLocalInteraction(timeline.id, 'dragCollisionMode', next);
+                if (onRunTool && !disabled) {
+                  void runTool('edit_timeline_ops', {
+                    action: 'set_interaction',
+                    dragCollisionMode: next,
+                  });
+                }
+              }}
+              title={tt('同轨拖拽/粘贴碰撞处理模式', 'Same-track drag/paste collision mode')}
+              style={{
+                width: 'auto',
+                height: 26,
+                border: 'none',
+                background: 'transparent',
+                padding: '0 6px 0 6px',
+                fontSize: 11,
+                cursor: 'pointer',
+              }}
+            >
+              <option value="forbid">{tt('禁叠', 'Block')}</option>
+              <option value="overwrite">{tt('覆盖', 'Overwrite')}</option>
+              <option value="ripple">{tt('顺延', 'Ripple')}</option>
+            </select>
+            {onRunTool && (
+              <>
+                <span className="zrjd-btn-group-divider" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm"
+                  disabled={disabled}
+                  onClick={() => void handleAddMarker(true)}
+                  title={tt('添加标记批注 (Ctrl+M)', 'Add marker (Ctrl+M)')}
+                >
+                  <Bookmark size={13} />
+                </button>
+              </>
+            )}
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm"
+              onClick={fitTimelineToViewport}
+              title={tt('适配全片到可视宽度 (Shift+Z)', 'Fit timeline (Shift+Z)')}
+            >
+              <Maximize2 size={13} />
+            </button>
+              {onOpenShortcuts && (
+              <>
+                <span className="zrjd-btn-group-divider" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm"
+                  onClick={onOpenShortcuts}
+                  title={tt('键盘快捷键设置', 'Keyboard shortcuts')}
+                >
+                  <Keyboard size={13} />
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Compact Proxy Control Capsule */}
+          <ProxyControlCapsule
+            activeCount={proxyQueueCounts.active}
+            readyCount={proxyQueueCounts.ready}
+            qualityMode={effectiveQualityMode}
+            disabled={disabled}
+            onToggleMode={handleToggleProxyQualityMode}
+          />
+        </div>
+
+        {/* Zoom Controls */}
+        <div className="zrjd-tl-zoom">
+          <button
+            type="button"
+            className="zrjd-icon-btn zrjd-btn-sm"
+            onClick={() => onZoomChange(Math.max(8, zoomPxPerSec * 0.75))}
+            title={tt('缩小时间轴视野', 'Zoom out timeline')}
+            aria-label={tt('缩小时间轴', 'Zoom out')}
+          >
+            <ZoomOut size={14} />
+          </button>
+          <input
+            type="range"
+            aria-label={tt('时间轴缩放比例', 'Timeline zoom')}
+            min={8}
+            max={180}
+            value={Math.round(zoomPxPerSec)}
+            onChange={(e) => onZoomChange(Number(e.target.value))}
+          />
+          <button
+            type="button"
+            className="zrjd-icon-btn zrjd-btn-sm"
+            onClick={() => onZoomChange(Math.min(180, zoomPxPerSec * 1.33))}
+            title={tt('放大时间轴视野', 'Zoom in timeline')}
+            aria-label={tt('放大时间轴', 'Zoom in')}
+          >
+            <ZoomIn size={14} />
+          </button>
+          <span className="zrjd-zoom-label">
+            {Math.round((zoomPxPerSec / 40) * 100)}%
+          </span>
+        </div>
+      </div>
+
+      {/* Body: Track Headers + Scrollable Virtualized Lanes */}
+      <div className="zrjd-timeline-body">
+        <div className="zrjd-track-headers" ref={headersRef}>
+          <div className="zrjd-ruler-corner">{tt('轨道', 'Tracks')}</div>
+
+          {timeline.trackOrder.map((trackId) => {
+            const cfg = timeline.tracks[trackId];
+            const kind = trackKindOfTimeline(timeline, trackId);
+            const isAudio = kind === 'audio';
+            const isCaption = kind === 'caption';
+            const isTextRole = cfg?.visualRole === 'text';
+            const isEffectRole = cfg?.visualRole === 'effect';
+            const rowHeight = customHeights[trackId] ?? getTrackHeightPx(timeline, trackId);
+            const isSelectedTrack = selectedTrackId === trackId;
+            const isDefaultImport = localDefaultImport[kind] === trackId;
+            const canUp = canMoveTrackInGroup(timeline, trackId, 'up');
+            const canDown = canMoveTrackInGroup(timeline, trackId, 'down');
+            const badgeClass = isCaption
+              ? 'is-caption'
+              : isAudio
+                ? 'is-audio'
+                : isTextRole
+                  ? 'is-text'
+                  : isEffectRole
+                    ? 'is-effect'
+                    : 'is-video';
+
+            return (
+              <div
+                key={trackId}
+                className={`zrjd-track-header${isSelectedTrack ? ' is-selected' : ''}`}
+                style={{ height: `${rowHeight}px` }}
+                onClick={() => {
+                  setSelectedTrackId(trackId);
+                  onSelectTrack?.(trackId);
+                  if (onRunTool && !disabled) {
+                    void runTool('edit_track', { action: 'select', trackId });
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setTrackMenu({ trackId, x: e.clientX, y: e.clientY });
+                }}
+              >
+                <div className="zrjd-track-head-left">
+                  {onRunTool && (
+                    <div className="zrjd-track-reorder-btns">
+                      <button
+                        type="button"
+                        className="zrjd-track-step-btn"
+                        disabled={disabled || !canUp}
+                        title={tt('上移轨道', 'Move up')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void runTool('edit_track', {
+                            action: 'reorder',
+                            trackId,
+                            direction: 'up',
+                          });
+                        }}
+                      >
+                        <ArrowUp size={9} />
+                      </button>
+                      <button
+                        type="button"
+                        className="zrjd-track-step-btn"
+                        disabled={disabled || !canDown}
+                        title={tt('下移轨道', 'Move down')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void runTool('edit_track', {
+                            action: 'reorder',
+                            trackId,
+                            direction: 'down',
+                          });
+                        }}
+                      >
+                        <ArrowDown size={9} />
+                      </button>
+                    </div>
+                  )}
+
+                  {renamingTrackId === trackId ? (
+                    <input
+                      autoFocus
+                      className="zrjd-input zrjd-input-sm zrjd-track-rename-input"
+                      value={renameTrackText}
+                      onChange={(e) => setRenameTrackText(e.target.value)}
+                      onClick={(e) => e.stopPropagation()}
+                      onBlur={() => {
+                        const next = renameTrackText.trim();
+                        setRenamingTrackId(null);
+                        if (next && next !== (cfg?.name ?? trackId) && onRunTool) {
+                          void runTool('edit_track', {
+                            action: 'update',
+                            trackId,
+                            name: next,
+                          });
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.currentTarget.blur();
+                        } else if (e.key === 'Escape') {
+                          setRenamingTrackId(null);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <span
+                      className={`zrjd-track-name-badge ${badgeClass}`}
+                      title={tt('{name}（双击重命名）', '{name} (double-click to rename)', {
+                        name: cfg?.name ?? trackId,
+                      })}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        if (disabled || !onRunTool) return;
+                        setRenamingTrackId(trackId);
+                        setRenameTrackText(cfg?.name ?? trackId);
+                      }}
+                    >
+                      {trackId === mainTrackId && '★ '}
+                      {cfg?.name ?? trackId}
+                    </span>
+                  )}
+                </div>
+
+                <div className="zrjd-track-toggles" onClick={(e) => e.stopPropagation()}>
+                  <button
+                    type="button"
+                    className={`zrjd-mini-btn${isDefaultImport ? ' is-star-active' : ''}`}
+                    disabled={disabled}
+                    onClick={() => handleSetDefaultImportTrack(trackId)}
+                    title={
+                      isDefaultImport
+                        ? tt('当前默认导入轨道', 'Default import track')
+                        : tt('设为默认导入轨道', 'Set as default import track')
+                    }
+                  >
+                    <Star size={11} fill={isDefaultImport ? 'currentColor' : 'none'} />
+                  </button>
+
+                  {!isAudio && (
+                    <button
+                      type="button"
+                      className={`zrjd-mini-btn ${cfg?.hidden ? 'off' : ''}`}
+                      disabled={disabled}
+                      onClick={() => void onToggleTrackProp(trackId, 'hidden')}
+                      title={cfg?.hidden ? tt('显示此轨道画面', 'Show track') : tt('隐藏此轨道画面', 'Hide track')}
+                      aria-label={cfg?.hidden ? tt('显示轨道', 'Show track') : tt('隐藏轨道', 'Hide track')}
+                    >
+                      {cfg?.hidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                    </button>
+                  )}
+
+                  {!isCaption && (
+                    <button
+                      type="button"
+                      className={`zrjd-mini-btn ${cfg?.muted || (anyTrackSoloed && !cfg?.soloed) ? 'off' : ''}`}
+                      disabled={disabled}
+                      onClick={() => void onToggleTrackProp(trackId, 'muted')}
+                      title={cfg?.muted ? tt('取消静音', 'Unmute track') : tt('轨道静音', 'Mute track')}
+                      aria-label={cfg?.muted ? tt('取消静音', 'Unmute track') : tt('静音', 'Mute track')}
+                    >
+                      {cfg?.muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                    </button>
+                  )}
+
+                  {!isCaption && onRunTool && (
+                    <button
+                      type="button"
+                      className={`zrjd-mini-btn${cfg?.soloed ? ' is-solo-active' : ''}`}
+                      disabled={disabled}
+                      onClick={() =>
+                        void runTool('edit_track', {
+                          action: 'update',
+                          trackId,
+                          soloed: !cfg?.soloed,
+                        })
+                      }
+                      title={cfg?.soloed ? tt('取消独奏', 'Unsolo track') : tt('独奏轨道', 'Solo track')}
+                    >
+                      <span style={{ fontSize: 10, fontWeight: 700 }}>S</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className={`zrjd-mini-btn ${cfg?.locked ? 'warn' : ''}`}
+                    disabled={disabled}
+                    onClick={() => void onToggleTrackProp(trackId, 'locked')}
+                    title={cfg?.locked ? tt('解锁轨道（允许修改）', 'Unlock track') : tt('锁定轨道（防止误改）', 'Lock track')}
+                    aria-label={cfg?.locked ? tt('解锁轨道', 'Unlock track') : tt('锁定轨道', 'Lock track')}
+                  >
+                    {cfg?.locked ? <Lock size={12} /> : <Unlock size={12} />}
+                  </button>
+                </div>
+
+                {/* Vertical track height resize handle */}
+                <div
+                  className="zrjd-track-resize-handle"
+                  title={tt('上下拖动调整轨道高度（双击恢复默认）', 'Drag to resize height')}
+                  onMouseDown={(e) => {
+                    if (e.button !== 0) return;
+                    e.stopPropagation();
+                    const startY = e.clientY;
+                    const startH = rowHeight;
+                    const onMove = (ev: MouseEvent) => {
+                      const nextH = Math.max(
+                        TRACK_ROW_MIN_HEIGHT,
+                        Math.min(TRACK_ROW_MAX_HEIGHT, Math.round(startH + (ev.clientY - startY))),
+                      );
+                      setCustomHeights((prev) => ({ ...prev, [trackId]: nextH }));
+                    };
+                    const onUp = () => {
+                      window.removeEventListener('mousemove', onMove);
+                      window.removeEventListener('mouseup', onUp);
+                    };
+                    window.addEventListener('mousemove', onMove);
+                    window.addEventListener('mouseup', onUp);
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    setCustomHeights((prev) => {
+                      const next = { ...prev };
+                      delete next[trackId];
+                      return next;
+                    });
+                  }}
+                />
+              </div>
+            );
+          })}
+
+          <div className="zrjd-explicit-track-header-spacer" aria-hidden="true" />
+        </div>
+
+        {/* Scrollable Virtualized Track Lanes */}
+        <ViewportTrackCanvas
+          lanesRef={lanesRef}
+          headersRef={headersRef}
+          timeline={timeline}
+          indices={timelineIndices}
+          laneWidthPx={laneWidthPx}
+          minTimelineFrames={minTimelineFrames}
+          totalTrackBottomPx={trackRowLayout.totalBottom}
+          fps={fps}
+          zoomPxPerSec={zoomPxPerSec}
+          pxPerFrame={pxPerFrame}
+          playheadFrame={playheadFrame}
+          isPlaying={isPlaying}
+          previewAxis={previewAxis}
+          previewAxisHoverFrame={previewAxisHoverFrame}
+          customHeights={customHeights}
+          disabled={disabled}
+          activeTool={activeTool}
+          effectiveSelectedIdSet={effectiveSelectedIdSet}
+          selectedTransitionId={selectedTransitionId}
+          selectedCueId={selectedCueId}
+          snapping={snapping}
+          snapTargets={snapTargets}
+          dragPreview={dragPreview}
+          dragCollisionMode={dragCollisionMode}
+          dropHoverTrackId={dropHoverTrackId}
+          forbiddenDropState={forbiddenDropState}
+          altDropClipId={altDropClipId}
+          fadeDragPreview={fadeDragPreview}
+          volumeDragPreview={volumeDragPreview}
+          snapGuideFrame={snapGuideFrame}
+          marqueeBox={marqueeBox}
+          linkageLines={linkageLines}
+          decodeBaseUrl={decodeBaseUrl}
+          decodeToken={decodeToken}
+          kindLabel={kindLabel}
+          frameFromClientX={frameFromClientX}
+          onWheel={handleLanesWheel}
+          onMouseLeave={handleLanesMouseLeave}
+          onCanvasMouseDown={handleLanesCanvasMouseDown}
+          onCanvasMouseMove={handleCanvasMouseMove}
+          onRulerMouseDown={handleRulerMouseDown}
+          onSeekFrame={onSeekFrame}
+          onOpenMarkerPopover={handleOpenMarkerPopover}
+          onSetDropHoverTrackId={setDropHoverTrackId}
+          onSetForbiddenDropState={setForbiddenDropState}
+          onSetAltDropClipId={setAltDropClipId}
+          onDropAssetOnTrack={handleDropAssetOnTrack}
+          onClipMouseDown={handleClipMouseDown}
+          onFadeDotMouseDown={handleFadeDotMouseDown}
+          onVolumeLineMouseDown={handleVolumeLineMouseDown}
+          onClipContextMenu={handleClipContextMenu}
+          onClipDoubleClick={handleClipDoubleClick}
+          onTransitionMouseDown={handleTransitionMouseDown}
+          onTransitionContextMenu={handleTransitionContextMenu}
+          onSelectCue={setSelectedCueId}
+          onSnapGuideChange={setSnapGuideFrame}
+          onRunTool={onRunTool}
+          onCreateTrack={handleCreateTrack}
+          onNotify={notify}
+        />
+      </div>
+
+      {/* Slip Two-Up Preview */}
+      {slipPreview && (
+        <SlipTwoUpPreview
+          item={slipPreview.item}
+          srcInFrame={slipPreview.srcInFrame}
+          sourceOutFrame={slipPreview.sourceOutFrame}
+          appliedDeltaFrames={slipPreview.appliedDeltaFrames}
+          clamped={slipPreview.clamped}
+          fps={fps}
+          decodeBaseUrl={decodeBaseUrl}
+          decodeToken={decodeToken}
+        />
+      )}
+
+      {/* Edge Trim / Fade / Volume Live Tooltip Bubble */}
+      {trimTooltip && (
+        <div
+          className="zrjd-tl-float-tooltip"
+          data-trim-tooltip="true"
+          style={{
+            left: `${Math.max(12, Math.min(window.innerWidth - 240, trimTooltip.clientX + 12))}px`,
+            top: `${Math.max(12, trimTooltip.clientY - 36)}px`,
+          }}
+        >
+          {trimTooltip.side === 'left' ? tt('左裁', 'In') : tt('右裁', 'Out')} ·{' '}
+          {formatFramesTimecode(
+            trimTooltip.side === 'left'
+              ? trimTooltip.startFrame
+              : trimTooltip.startFrame + trimTooltip.durationInFrames,
+            fps,
+          )}{' '}
+          · {tt('时长', 'Dur')} {(trimTooltip.durationInFrames / fps).toFixed(2)}s (
+          {trimTooltip.deltaFrames >= 0 ? `+${trimTooltip.deltaFrames}f` : `${trimTooltip.deltaFrames}f`})
+        </div>
+      )}
+      {fadeDragPreview && (
+        <div
+          className="zrjd-tl-float-tooltip"
+          data-fade-tooltip="true"
+          style={{
+            left: `${Math.max(12, Math.min(window.innerWidth - 200, fadeDragPreview.clientX + 10))}px`,
+            top: `${Math.max(12, fadeDragPreview.clientY - 34)}px`,
+          }}
+        >
+          {fadeDragPreview.side === 'in' ? tt('淡入', 'Fade In') : tt('淡出', 'Fade Out')}{' '}
+          {(fadeDragPreview.frames / fps).toFixed(2)}s ({fadeDragPreview.frames}f)
+        </div>
+      )}
+      {volumeDragPreview && (
+        <div
+          className="zrjd-tl-float-tooltip"
+          data-volume-tooltip="true"
+          style={{
+            left: `${Math.max(12, Math.min(window.innerWidth - 200, volumeDragPreview.clientX + 10))}px`,
+            top: `${Math.max(12, volumeDragPreview.clientY - 34)}px`,
+          }}
+        >
+          {tt('音量', 'Volume')} {formatVolumeDbText(volumeDragPreview.volume)}
+        </div>
+      )}
+
+      {/* Track Context Menu */}
+      {trackMenu && timeline.tracks[trackMenu.trackId] && (() => {
+        const tid = trackMenu.trackId;
+        const cfg = timeline.tracks[tid]!;
+        const kind = trackKindOfTimeline(timeline, tid);
+        const plan = computeTrackDeletePlan(timeline, tid);
+        const itemsOnTrack = (timeline.itemOrderByTrack[tid] ?? [])
+          .map((id) => timeline.items[id])
+          .filter((it): it is TimelineItem => Boolean(it));
+        const hasLeft = itemsOnTrack.some((it) => it.startFrame < playheadFrame);
+        const hasRight = itemsOnTrack.some((it) => it.startFrame + it.durationInFrames > playheadFrame);
+        const rowH = customHeights[tid] ?? getTrackHeightPx(timeline, tid);
+
+        return (
+          <TrackContextMenu
+            trackId={tid}
+            trackName={cfg.name ?? tid}
+            kind={kind}
+            x={trackMenu.x}
+            y={trackMenu.y}
+            hidden={cfg.hidden === true}
+            muted={cfg.muted === true}
+            soloed={cfg.soloed === true}
+            locked={cfg.locked === true}
+            canTighten={itemsOnTrack.length >= 1}
+            hasContents={plan.hasContents}
+            hasSelectable={itemsOnTrack.length > 0}
+            hasSelectableLeft={hasLeft}
+            hasSelectableRight={hasRight}
+            deleteBlockedReason={plan.blockedReason}
+            isDefaultImport={localDefaultImport[kind] === tid}
+            canSetDefaultImport={!cfg.locked}
+            rowHeight={rowH}
+            canMoveUp={canMoveTrackInGroup(timeline, tid, 'up')}
+            canMoveDown={canMoveTrackInGroup(timeline, tid, 'down')}
+            onInsert={
+              onRunTool
+                ? () => {
+                    if (kind === 'caption') {
+                      void runTool('edit_captions', {
+                        action: 'cue_add',
+                        captionTrackId: tid,
+                        json: {
+                          text: tt('新建字幕', 'New caption'),
+                          startMs: Math.round((playheadFrame / fps) * 1000),
+                          endMs: Math.round((playheadFrame / fps) * 1000) + 2000,
+                        },
+                      });
+                    } else if (kind === 'video') {
+                      void runTool('edit_item', {
+                        adds: [
+                          {
+                            type: 'text',
+                            track: tid,
+                            startFrame: playheadFrame,
+                            text: tt('标题文字', 'Title'),
+                          },
+                        ],
+                      });
+                    }
+                  }
+                : undefined
+            }
+            onTighten={() => void runTool('edit_track', { action: 'tighten', trackId: tid })}
+            onSelectAll={() => commitSelection(itemsOnTrack.map((i) => i.id))}
+            onSelectLeft={() =>
+              commitSelection(itemsOnTrack.filter((i) => i.startFrame < playheadFrame).map((i) => i.id))
+            }
+            onSelectRight={() =>
+              commitSelection(
+                itemsOnTrack
+                  .filter((i) => i.startFrame + i.durationInFrames > playheadFrame)
+                  .map((i) => i.id),
+              )
+            }
+            onClearTrack={() =>
+              void runTool('edit_item', {
+                deletes: itemsOnTrack.map((i) => ({ itemId: i.id, ripple: false })),
+              })
+            }
+            onToggleHidden={() => void onToggleTrackProp(tid, 'hidden')}
+            onToggleMuted={() => void onToggleTrackProp(tid, 'muted')}
+            onToggleSolo={() =>
+              void runTool('edit_track', { action: 'update', trackId: tid, soloed: !cfg.soloed })
+            }
+            onToggleLocked={() => void onToggleTrackProp(tid, 'locked')}
+            onRename={() => {
+              setRenamingTrackId(tid);
+              setRenameTrackText(cfg.name ?? tid);
+            }}
+            onSetDefaultImport={() => handleSetDefaultImportTrack(tid)}
+            onSetHeight={(h) => {
+              setCustomHeights((prev) => {
+                const next = { ...prev };
+                if (h === null) delete next[tid];
+                else next[tid] = h;
+                return next;
+              });
+            }}
+            onMoveUp={() => void runTool('edit_track', { action: 'reorder', trackId: tid, direction: 'up' })}
+            onMoveDown={() =>
+              void runTool('edit_track', { action: 'reorder', trackId: tid, direction: 'down' })
+            }
+            onDelete={() => handleRequestDeleteTrack(tid)}
+            onClose={() => setTrackMenu(null)}
+          />
+        );
+      })()}
+
+      {/* Clip Context Menu */}
+      {clipMenu && (() => {
+        const selectedLibAsset = selectedLibraryAssetId
+          ? project?.media[selectedLibraryAssetId]
+          : undefined;
+        const canReplaceWithLib = Boolean(
+          selectedLibAsset &&
+            (clipMenu.item.kind === 'audio') === (selectedLibAsset.kind === 'audio'),
+        );
+        return (
+        <ClipContextMenu
+          item={clipMenu.item}
+          timeline={timeline}
+          selectedIds={effectiveSelectedIds}
+          playheadFrame={playheadFrame}
+          x={clipMenu.x}
+          y={clipMenu.y}
+          canPaste={Boolean(canPaste)}
+          canPasteFx={Boolean(canPasteFx)}
+          canReplaceClip={canReplaceWithLib}
+          onCut={() => void onCut?.(clipMenu.item.id)}
+          onCopy={() => onCopy?.(clipMenu.item.id)}
+          onPaste={() => void onPaste?.()}
+          onCopyFx={() => onCopyAttributes?.(clipMenu.item.id)}
+          onPasteFx={() => void onPasteAttributes?.(clipMenu.item.id)}
+          onReplaceClip={
+            selectedLibraryAssetId && onRunTool
+              ? () => {
+                  void runTool('edit_timeline_ops', {
+                    action: 'replace_clip',
+                    itemId: clipMenu.item.id,
+                    assetId: selectedLibraryAssetId,
+                  });
+                }
+              : undefined
+          }
+          onSplit={() => {
+            if (onRunTool) {
+              void runTool('split_item', { itemId: clipMenu.item.id, atFrame: playheadFrame });
+            } else {
+              void onSplitAtPlayhead();
+            }
+          }}
+          onTrimLeft={() => void handleTrimEdgeToPlayhead('left', clipMenu.item.id)}
+          onTrimRight={() => void handleTrimEdgeToPlayhead('right', clipMenu.item.id)}
+          onDuplicate={() => void onDuplicateSelected()}
+          onDetachAudio={() => {
+            if (onRunTool) {
+              void runTool('edit_timeline_ops', {
+                action: 'detach_audio',
+                itemId: clipMenu.item.id,
+              });
+            }
+          }}
+          onToggleDisabled={() => {
+            const nextDisabled = !(clipMenu.item.pictureDisabled === true);
+            const ids = getBatchIdsFor(clipMenu.item.id);
+            void runTool('edit_item', {
+              updates: ids.map((id) => ({ itemId: id, pictureDisabled: nextDisabled })),
+            });
+          }}
+          onSetSpeed={(rate) => {
+            void runTool('edit_item', {
+              updates: [{ itemId: clipMenu.item.id, playbackRate: rate }],
+            });
+          }}
+          onGroup={() => void handleGroupSelection(false)}
+          onUngroup={() => void handleGroupSelection(true)}
+          onPackCompound={() => void handlePackCompound()}
+          onUnpackCompound={() =>
+            void runTool('manage_timelines', {
+              action: 'unpack_compound',
+              itemId: clipMenu.item.id,
+            })
+          }
+          onEnterSubdraft={(tid) => {
+            if (onEnterSubdraft) onEnterSubdraft(tid);
+            else if (onSwitchTimeline) onSwitchTimeline(tid);
+          }}
+          onToggleBindMainTrack={() => {
+            const it = clipMenu.item;
+            if (it.mainClipId) {
+              void runTool('edit_item', {
+                updates: [{ itemId: it.id, mainClipId: null }],
+              });
+            } else {
+              const targetMain = findOverlappingMainClip(
+                timeline,
+                it.startFrame,
+                it.durationInFrames,
+              );
+              if (targetMain) {
+                void runTool('edit_item', {
+                  updates: [{ itemId: it.id, mainClipId: targetMain.id }],
+                });
+              }
+            }
+          }}
+          onAddMarker={() => void handleAddMarker(true)}
+          onRippleDelete={() => void handleDeleteBatch(getBatchIdsFor(clipMenu.item.id), true)}
+          onDelete={() => void handleDeleteBatch(getBatchIdsFor(clipMenu.item.id), false)}
+          onClose={() => setClipMenu(null)}
+        />
+        );
+      })()}
+
+      {/* Transition Context Menu */}
+      {transitionMenu && (
+        <TransitionContextMenu
+          transition={transitionMenu.transition}
+          fps={fps}
+          locked={timeline.tracks[transitionMenu.transition.trackId]?.locked === true}
+          isAudioTrack={trackKindOfTimeline(timeline, transitionMenu.transition.trackId) === 'audio'}
+          x={transitionMenu.x}
+          y={transitionMenu.y}
+          onSetDuration={(durationInFrames) => {
+            void runTool('edit_item', {
+              updates: [
+                {
+                  type: 'transition',
+                  id: transitionMenu.transition.id,
+                  durationInFrames,
+                },
+              ],
+            });
+          }}
+          onReplaceType={(nextType: TransitionType) => {
+            void runTool('edit_item', {
+              updates: [
+                {
+                  type: 'transition',
+                  id: transitionMenu.transition.id,
+                  transitionType: nextType,
+                },
+              ],
+            });
+          }}
+          onDelete={() => {
+            void runTool('edit_item', {
+              deletes: [{ type: 'transition', id: transitionMenu.transition.id }],
+            });
+          }}
+          onClose={() => setTransitionMenu(null)}
+        />
+      )}
+
+      {/* Marker Popover */}
+      {markerPopover && (
+        <MarkerPopover
+          marker={markerPopover.marker}
+          fps={fps}
+          x={markerPopover.x}
+          y={markerPopover.y}
+          onUpdate={(patch) => {
+            if (markerPopover.marker.id.startsWith('mk-pending-')) return;
+            void runTool('manage_markers', {
+              action: 'update',
+              markerId: markerPopover.marker.id,
+              ...patch,
+            });
+          }}
+          onDelete={() => {
+            if (markerPopover.marker.id.startsWith('mk-pending-')) return;
+            void runTool('manage_markers', {
+              action: 'delete',
+              markerId: markerPopover.marker.id,
+            });
+          }}
+          onClose={() => setMarkerPopover(null)}
+        />
+      )}
+
+      {/* Non-Empty Track Delete Confirmation Dialog */}
+      {deleteConfirmTrack && (
+        <div
+          className="zrjd-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={tt('确认删除轨道', 'Confirm Track Deletion')}
+          onClick={() => setDeleteConfirmTrack(null)}
+        >
+          <div className="zrjd-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="zrjd-modal-header">
+              <h3>{tt('确认删除轨道', 'Confirm Track Deletion')}</h3>
+            </div>
+            <div className="zrjd-modal-body">
+              <p style={{ margin: 0, fontSize: 13 }}>
+                {tt(
+                  '轨道「{name}」包含 {count} 个片段或字幕内容，删除将一并移除并可撤销，确定删除？',
+                  'Track "{name}" contains {count} item(s). Deleting it will remove them (undoable). Continue?',
+                  {
+                    name: deleteConfirmTrack.trackName,
+                    count: deleteConfirmTrack.itemCount,
+                  },
+                )}
+              </p>
+            </div>
+            <div className="zrjd-modal-footer">
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-sm"
+                onClick={() => setDeleteConfirmTrack(null)}
+              >
+                {tt('取消', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-sm zrjd-btn-danger"
+                onClick={() => {
+                  const tid = deleteConfirmTrack.trackId;
+                  setDeleteConfirmTrack(null);
+                  void runTool('edit_track', { action: 'delete', trackId: tid, cascade: true });
+                }}
+              >
+                {tt('确定删除', 'Delete Track')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}

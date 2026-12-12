@@ -1,0 +1,36 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-electron/
+dist-cli/
+release/
+coverage/
+test-results/
+test-fixtures/
+.vite/
+*.tsbuildinfo
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.tmp
+*.temp
+*.bak
+
+# Local env & runtime caches
+.env
+.env.*
+!.env.example
+/.cache/
+/.tmp/
+/tmp/
+/temp/
+/scratch/
+/exports/
+/out.*

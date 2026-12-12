@@ -1,0 +1,339 @@
+// Unified LayerTextureProvider for ZuorenJiandao 2.0.
+// Rasterizes all parametric layers (paper presets, text, 7 vector shapes, svg,
+// watermark, 22 caption templates, and all 10 zuoren-explainer-* kits) directly
+// via Canvas2D / OffscreenCanvas (with pure-TS pixel fallback in headless Node).
+// Caches RgbaSurfaces in a bounded LRU keyed by (itemId, quantizedLocalFrame, propHash).
+
+import type {
+  LayerTextureProvider as ILayerTextureProvider,
+  PlannedCaptionOverlay,
+  PlannedLayer,
+  PlannedWatermark,
+  RgbaSurface,
+} from '../core/contracts';
+import { createSurfaceCanvas, drawStyledText, setCanvasFont } from './canvasBackend';
+import {
+  describeCaptionOverlayCacheState,
+  renderCaptionsOverlayToContext,
+} from './captions';
+import { renderExplainerToContext, resolveExplainerTemplateId } from './explainers/index';
+import { FontRegistry, sharedFontRegistry } from './FontRegistry';
+import { renderPaperBackgroundToContext } from './paperBackgrounds';
+import {
+  renderSvgLayerToContext,
+  renderTextLayerToContext,
+  renderVectorShapeToContext,
+  renderWatermarkToContext,
+  resolveTextStyle,
+  resolveVectorShape,
+} from './textAndShapes';
+
+export interface LayerTextureProviderOptions {
+  fps?: number;
+  maxCacheEntries?: number;
+  maxCacheBytes?: number;
+  fontRegistry?: FontRegistry;
+}
+
+interface CacheEntry {
+  key: string;
+  surface: RgbaSurface;
+  bytes: number;
+}
+
+// Dual 32-bit FNV-1a hash for deterministic prop hashing without Node crypto dependency
+function stableHashString(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((i & 0xff) << 1);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
+}
+
+function canonicalStringify(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  const t = typeof value;
+  if (t === 'number' || t === 'boolean') return String(value);
+  if (t === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalStringify(v)).join(',')}]`;
+  }
+  if (t === 'object') {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj).sort();
+    return `{${keys
+      .filter((k) => obj[k] !== undefined)
+      .map((k) => `${JSON.stringify(k)}:${canonicalStringify(obj[k])}`)
+      .join(',')}}`;
+  }
+  return String(value);
+}
+
+function isPlannedWatermark(
+  layer: PlannedLayer | PlannedCaptionOverlay | PlannedWatermark,
+): layer is PlannedWatermark {
+  return 'position' in layer && 'text' in layer && !('itemId' in layer);
+}
+
+function isPlannedCaptionOverlay(
+  layer: PlannedLayer | PlannedCaptionOverlay | PlannedWatermark,
+): layer is PlannedCaptionOverlay {
+  return 'captions' in layer && 'activePages' in layer && !('itemId' in layer);
+}
+
+function isStaticTextLayer(layer: PlannedLayer): boolean {
+  const s = resolveTextStyle(layer.props ?? {});
+  return (
+    s.entrance === 'none' &&
+    s.exit === 'none' &&
+    !s.strikeAnimated &&
+    !s.highlightAnimated &&
+    s.underlineMode === 'none'
+  );
+}
+
+function effectiveFrameKeyForLayer(layer: PlannedLayer): number {
+  if (layer.kind === 'solid') {
+    const shape = resolveVectorShape(layer.props);
+    if (!shape) return 0; // paper backgrounds are static
+    return shape.drawDurationSec > 0 ? layer.quantizedLocalFrame : 0;
+  }
+  if (layer.kind === 'shape') {
+    const shape = resolveVectorShape(layer.props);
+    if (!shape || shape.drawDurationSec <= 0) return 0;
+    return layer.quantizedLocalFrame;
+  }
+  if (layer.kind === 'svg') return 0;
+  if (layer.kind === 'text') {
+    return isStaticTextLayer(layer) ? 0 : layer.quantizedLocalFrame;
+  }
+  return layer.quantizedLocalFrame;
+}
+
+export class DefaultLayerTextureProvider implements ILayerTextureProvider {
+  private fps: number;
+  private readonly maxEntries: number;
+  private readonly maxBytes: number;
+  private readonly fonts: FontRegistry;
+  private readonly cache = new Map<string, CacheEntry>();
+  private totalBytes = 0;
+
+  constructor(options?: LayerTextureProviderOptions) {
+    this.fps = options?.fps && options.fps > 0 ? options.fps : 30;
+    this.maxEntries = options?.maxCacheEntries ?? 128;
+    this.maxBytes = options?.maxCacheBytes ?? 256 * 1024 * 1024;
+    this.fonts = options?.fontRegistry ?? sharedFontRegistry;
+    this.fonts.registerBundledFonts();
+  }
+
+  setFps(fps: number): void {
+    if (Number.isFinite(fps) && fps > 0) this.fps = fps;
+  }
+
+  get fontRegistry(): FontRegistry {
+    return this.fonts;
+  }
+
+  get cacheStats(): { entries: number; bytes: number } {
+    return { entries: this.cache.size, bytes: this.totalBytes };
+  }
+
+  clearCache(): void {
+    this.cache.clear();
+    this.totalBytes = 0;
+  }
+
+  private getCached(key: string): RgbaSurface | undefined {
+    const entry = this.cache.get(key);
+    if (!entry) return undefined;
+    // Refresh LRU order
+    this.cache.delete(key);
+    this.cache.set(key, entry);
+    return entry.surface;
+  }
+
+  private putCached(key: string, surface: RgbaSurface): void {
+    const bytes = surface.data.byteLength;
+    if (bytes > this.maxBytes) return;
+
+    const existing = this.cache.get(key);
+    if (existing) {
+      this.totalBytes -= existing.bytes;
+      this.cache.delete(key);
+    }
+
+    while (
+      (this.cache.size >= this.maxEntries || this.totalBytes + bytes > this.maxBytes) &&
+      this.cache.size > 0
+    ) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.cache.get(oldestKey);
+      if (oldest) this.totalBytes -= oldest.bytes;
+      this.cache.delete(oldestKey);
+    }
+
+    this.cache.set(key, { key, surface, bytes });
+    this.totalBytes += bytes;
+  }
+
+  private buildCacheKey(
+    layer: PlannedLayer | PlannedCaptionOverlay | PlannedWatermark,
+    width: number,
+    height: number,
+  ): string {
+    if (isPlannedWatermark(layer)) {
+      const hash = stableHashString(canonicalStringify(layer));
+      return `wm:${width}x${height}:0:${hash}`;
+    }
+    if (isPlannedCaptionOverlay(layer)) {
+      const state = describeCaptionOverlayCacheState(layer);
+      const hash = stableHashString(canonicalStringify(state));
+      return `cap:${width}x${height}:${hash}`;
+    }
+    const frameKey = effectiveFrameKeyForLayer(layer);
+    const propHash = stableHashString(
+      canonicalStringify({
+        kind: layer.kind,
+        src: layer.src,
+        templateId: layer.templateId,
+        width: layer.width,
+        height: layer.height,
+        props: layer.props,
+      }),
+    );
+    return `${layer.itemId}:${width}x${height}:${frameKey}:${propHash}`;
+  }
+
+  private async ensureLayerFonts(
+    layer: PlannedLayer | PlannedCaptionOverlay | PlannedWatermark,
+  ): Promise<void> {
+    if (isPlannedWatermark(layer)) {
+      await this.fonts.ensureFontLoaded('Geist', 700);
+      return;
+    }
+    if (isPlannedCaptionOverlay(layer)) {
+      const tplFamily = layer.captions.styleOverride?.fontFamily;
+      if (tplFamily) {
+        await this.fonts.ensureFontLoaded(
+          tplFamily,
+          layer.captions.styleOverride?.fontWeight ?? 700,
+          layer.captions.styleOverride?.fontAssetId,
+        );
+      }
+      await this.fonts.ensureFontLoaded('Noto Sans SC', 700);
+      return;
+    }
+    const ff = typeof layer.props?.fontFamily === 'string' ? layer.props.fontFamily : '';
+    const fa = typeof layer.props?.fontAssetId === 'string' ? layer.props.fontAssetId : undefined;
+    if (ff || fa) {
+      await this.fonts.ensureFontLoaded(
+        ff || 'Noto Sans SC',
+        Number(layer.props?.fontWeight ?? 700),
+        fa,
+      );
+    }
+  }
+
+  async getLayerSurface(
+    layer: PlannedLayer | PlannedCaptionOverlay | PlannedWatermark,
+    width: number,
+    height: number,
+  ): Promise<RgbaSurface> {
+    const w = Math.max(1, Math.round(width));
+    const h = Math.max(1, Math.round(height));
+    const cacheKey = this.buildCacheKey(layer, w, h);
+    const cached = this.getCached(cacheKey);
+    if (cached) return cached;
+
+    await this.ensureLayerFonts(layer);
+
+    const surfaceCanvas = createSurfaceCanvas(w, h);
+    const ctx = surfaceCanvas.ctx;
+
+    if (isPlannedWatermark(layer)) {
+      renderWatermarkToContext(ctx, layer, w, h, this.fonts);
+    } else if (isPlannedCaptionOverlay(layer)) {
+      renderCaptionsOverlayToContext(ctx, layer, w, h, this.fonts);
+    } else {
+      const layerFps =
+        typeof layer.props?.fps === 'number' && layer.props.fps > 0
+          ? layer.props.fps
+          : this.fps;
+
+      if (layer.kind === 'solid') {
+        const shape = resolveVectorShape(layer.props);
+        if (shape) {
+          renderVectorShapeToContext(ctx, shape, w, h, layer.quantizedLocalFrame, layerFps);
+        } else {
+          renderPaperBackgroundToContext(ctx, layer.props, w, h);
+        }
+      } else if (layer.kind === 'shape') {
+        const shape = resolveVectorShape(layer.props) ?? resolveVectorShape({
+          ...(layer.props ?? {}),
+          shapeKind: (layer.props?.shapeKind as string | undefined) ?? 'rect',
+        });
+        if (shape) {
+          renderVectorShapeToContext(ctx, shape, w, h, layer.quantizedLocalFrame, layerFps);
+        }
+      } else if (layer.kind === 'text') {
+        renderTextLayerToContext(ctx, layer, w, h, layerFps, this.fonts);
+      } else if (layer.kind === 'svg') {
+        await renderSvgLayerToContext(ctx, layer, w, h);
+      } else if (layer.kind === 'motion-graphic') {
+        const rendered = await renderExplainerToContext(
+          ctx,
+          layer,
+          w,
+          h,
+          layerFps,
+          this.fonts,
+        );
+        if (!rendered) {
+          const tplId = resolveExplainerTemplateId(layer) ?? layer.templateId ?? 'motion-graphic';
+          ctx.save();
+          ctx.fillStyle = 'rgba(28, 24, 22, 0.85)';
+          ctx.fillRect(w * 0.1, h * 0.4, w * 0.8, h * 0.2);
+          setCanvasFont(ctx, {
+            fontWeight: 700,
+            fontSize: Math.max(16, Math.round(h * 0.03)),
+            fontFamily: this.fonts.resolveCanvasFontFamily('Noto Sans SC'),
+          });
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          drawStyledText(ctx, String(tplId), w / 2, h / 2, { fillColor: '#f4ecda' });
+          ctx.restore();
+        }
+      } else if (layer.kind === 'captions' && layer.props?.captions) {
+        const captions = layer.props.captions as PlannedCaptionOverlay['captions'];
+        renderCaptionsOverlayToContext(
+          ctx,
+          {
+            enabled: true,
+            timelineMs: (layer.quantizedLocalFrame / layerFps) * 1000,
+            captions,
+            activePages: [],
+          },
+          w,
+          h,
+          this.fonts,
+        );
+      }
+    }
+
+    const surface = surfaceCanvas.toRgbaSurface();
+    this.putCached(cacheKey, surface);
+    return surface;
+  }
+}
+
+export function createLayerTextureProvider(
+  options?: LayerTextureProviderOptions,
+): DefaultLayerTextureProvider {
+  return new DefaultLayerTextureProvider(options);
+}

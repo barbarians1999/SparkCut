@@ -1,0 +1,790 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FolderPlus, RefreshCw, Search, Star, Trash2, Type, X } from 'lucide-react';
+import {
+  normalizeFontKey,
+  sharedFontRegistry,
+  type FontCategory,
+  type FontSearchEntry,
+  type ImportedFontRecord,
+  type SystemFontEntry,
+} from '../../layers/FontRegistry';
+import { useT } from '../i18n/locale';
+
+export interface FontSelectionResult {
+  fontFamily: string;
+  fontAssetId?: string;
+  displayName?: string;
+  source?: 'builtin' | 'imported' | 'system';
+}
+
+export interface FontPickerModalProps {
+  open: boolean;
+  value?: string;
+  fontAssetId?: string | null;
+  sampleText?: string;
+  onSelect: (choice: FontSelectionResult) => void;
+  onClose: () => void;
+  decodeBaseUrl?: string;
+  decodeToken?: string;
+}
+
+type FontTabId = Exclude<FontCategory, 'all'>;
+
+interface ImportDialogResponse {
+  canceled?: boolean;
+  imported?: ImportedFontRecord[];
+  skippedDuplicates?: number;
+  errors?: Array<{ path: string; error: string }>;
+}
+
+interface SystemFontsApiItem {
+  family: string;
+  fullName?: string;
+  postscriptName?: string;
+  path?: string;
+  format?: 'truetype' | 'opentype' | 'woff2' | 'collection';
+  weight?: number;
+  style?: 'normal' | 'italic';
+  faceIndex?: number;
+  aliases?: string[];
+}
+
+interface FontBridgeApi {
+  listImportedFonts?: () => Promise<ImportedFontRecord[]>;
+  importFontsDialog?: () => Promise<ImportDialogResponse | null>;
+  removeImportedFont?: (id: string) => Promise<{ ok: boolean }>;
+  listSystemFonts?: (
+    refresh?: boolean,
+  ) => Promise<
+    | SystemFontsApiItem[]
+    | { fonts?: SystemFontsApiItem[]; faces?: SystemFontsApiItem[] }
+  >;
+}
+
+const TABS: ReadonlyArray<{ id: FontTabId; zh: string; en: string }> = [
+  { id: 'builtin', zh: '内置精选', en: 'Built-in' },
+  { id: 'imported', zh: '已导入', en: 'Imported' },
+  { id: 'system', zh: '系统字体', en: 'System Fonts' },
+  { id: 'favorites', zh: '收藏', en: 'Favorites' },
+  { id: 'recent', zh: '最近使用', en: 'Recent' },
+];
+
+function getFontBridge(): FontBridgeApi | undefined {
+  if (typeof window === 'undefined') return undefined;
+  return window.zrjdApi as unknown as FontBridgeApi | undefined;
+}
+
+function isEntryFavorite(entry: FontSearchEntry, favorites: readonly string[]): boolean {
+  if (favorites.includes(entry.id)) return true;
+  if (favorites.includes(entry.family)) return true;
+  if (entry.fontAssetId && favorites.includes(entry.fontAssetId)) return true;
+  return false;
+}
+
+function isEntrySelected(
+  entry: FontSearchEntry,
+  value: string,
+  fontAssetId?: string | null,
+): boolean {
+  if (fontAssetId && fontAssetId.trim()) {
+    return entry.fontAssetId === fontAssetId.trim();
+  }
+  if (!value.trim() || entry.fontAssetId) return false;
+  const targetNorm = normalizeFontKey(value.split(',')[0] ?? value);
+  if (!targetNorm) return false;
+  if (normalizeFontKey(entry.family) === targetNorm) return true;
+  return entry.aliases.some((alias) => normalizeFontKey(alias) === targetNorm);
+}
+
+function formatWeightLabel(weight: number | undefined, tt: (zh: string, en: string) => string): string {
+  const w = weight ?? 400;
+  if (w <= 300) return tt('细体', 'Light');
+  if (w >= 700) return tt('粗体', 'Bold');
+  if (w >= 500) return tt('中粗', 'Medium');
+  return tt('常规', 'Regular');
+}
+
+interface FontPreviewCardProps {
+  entry: FontSearchEntry;
+  selected: boolean;
+  favorite: boolean;
+  sampleText: string;
+  busy: boolean;
+  onSelectEntry: (entry: FontSearchEntry) => void;
+  onToggleFavorite: (entry: FontSearchEntry) => void;
+  onDeleteImported?: (entry: FontSearchEntry) => void;
+}
+
+const FontPreviewCard = memo(function FontPreviewCard({
+  entry,
+  selected,
+  favorite,
+  sampleText,
+  busy,
+  onSelectEntry,
+  onToggleFavorite,
+  onDeleteImported,
+}: FontPreviewCardProps) {
+  const { tt } = useT();
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const [loaded, setLoaded] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const load = () => {
+      void sharedFontRegistry
+        .ensureFontLoaded(entry.family, entry.weight ?? 400, entry.fontAssetId)
+        .then(() => {
+          if (active) setLoaded(true);
+        })
+        .catch(() => undefined);
+    };
+
+    const node = cardRef.current;
+    if (typeof IntersectionObserver === 'undefined' || !node) {
+      load();
+      return () => {
+        active = false;
+      };
+    }
+
+    const observer = new IntersectionObserver(
+      (items) => {
+        if (items.some((item) => item.isIntersecting)) {
+          observer.disconnect();
+          load();
+        }
+      },
+      { rootMargin: '120px' },
+    );
+    observer.observe(node);
+    return () => {
+      active = false;
+      observer.disconnect();
+    };
+  }, [entry.family, entry.weight, entry.fontAssetId]);
+
+  const previewFontFamily = useMemo(
+    () => sharedFontRegistry.resolveCanvasFontFamily(entry.family, entry.fontAssetId),
+    [entry.family, entry.fontAssetId],
+  );
+
+  const sourceTag =
+    entry.category === 'builtin'
+      ? tt('内置', 'Built-in')
+      : entry.category === 'imported'
+        ? tt('已导入', 'Imported')
+        : tt('本机', 'System');
+
+  const formatTag =
+    entry.format === 'opentype'
+      ? 'OTF'
+      : entry.format === 'truetype'
+        ? 'TTF'
+        : entry.format === 'collection'
+          ? 'TTC'
+          : undefined;
+
+  const showSecondaryFamily =
+    normalizeFontKey(entry.displayName) !== normalizeFontKey(entry.family);
+
+  return (
+    <div
+      ref={cardRef}
+      role="option"
+      aria-selected={selected}
+      tabIndex={0}
+      onClick={() => {
+        if (!busy) onSelectEntry(entry);
+      }}
+      onKeyDown={(e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && !busy) {
+          e.preventDefault();
+          onSelectEntry(entry);
+        }
+      }}
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 12,
+        padding: '11px 13px',
+        borderRadius: 12,
+        cursor: busy ? 'wait' : 'pointer',
+        background: selected ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+        border: selected ? '2px solid var(--accent)' : '1px solid var(--border-subtle)',
+        transition: 'border-color 0.12s, background 0.12s',
+      }}
+    >
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+          <span style={{ fontSize: 13.5, fontWeight: 600, color: 'var(--text-primary)' }}>
+            {entry.displayName}
+          </span>
+          {showSecondaryFamily && (
+            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>{entry.family}</span>
+          )}
+          <span
+            style={{
+              fontSize: 10.5,
+              padding: '1px 7px',
+              borderRadius: 999,
+              background: 'var(--cc-inset, #141519)',
+              border: '1px solid var(--border-subtle)',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            {sourceTag}
+          </span>
+          <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+            {formatWeightLabel(entry.weight, tt)}
+            {entry.style === 'italic' ? ` · ${tt('斜体', 'Italic')}` : ''}
+            {formatTag ? ` · ${formatTag}` : ''}
+          </span>
+        </div>
+
+        <div
+          style={{
+            fontFamily: previewFontFamily,
+            fontWeight: entry.weight ?? 400,
+            fontStyle: entry.style ?? 'normal',
+            fontSize: 20,
+            lineHeight: 1.35,
+            color: 'var(--text-primary)',
+            opacity: loaded || entry.category === 'system' ? 1 : 0.88,
+            whiteSpace: 'nowrap',
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+          }}
+        >
+          {sampleText}
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+        <button
+          type="button"
+          className="zrjd-icon-btn zrjd-btn-sm"
+          aria-label={favorite ? tt('取消收藏', 'Remove from favorites') : tt('收藏字体', 'Add to favorites')}
+          aria-pressed={favorite}
+          title={favorite ? tt('取消收藏', 'Unfavorite') : tt('收藏字体', 'Favorite')}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleFavorite(entry);
+          }}
+          style={{
+            color: favorite ? 'var(--warn, #e6b84c)' : 'var(--text-muted)',
+          }}
+        >
+          <Star size={15} fill={favorite ? 'currentColor' : 'none'} />
+        </button>
+
+        {entry.category === 'imported' && entry.fontAssetId && onDeleteImported && (
+          <button
+            type="button"
+            className="zrjd-icon-btn zrjd-btn-sm zrjd-btn-danger"
+            aria-label={tt('移除已导入字体', 'Delete imported font')}
+            title={tt('从全局字体库移除', 'Remove from imported library')}
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDeleteImported(entry);
+            }}
+          >
+            <Trash2 size={14} />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+});
+
+export function FontPickerModal({
+  open,
+  value = '',
+  fontAssetId,
+  sampleText,
+  onSelect,
+  onClose,
+  decodeBaseUrl,
+  decodeToken,
+}: FontPickerModalProps) {
+  const { tt } = useT();
+  const [activeTab, setActiveTab] = useState<FontTabId>('builtin');
+  const [query, setQuery] = useState('');
+  const [resolvedEndpoint, setResolvedEndpoint] = useState<{ baseUrl: string; token: string }>({
+    baseUrl: decodeBaseUrl ?? '',
+    token: decodeToken ?? '',
+  });
+  const [importedRevision, setImportedRevision] = useState(0);
+  const [systemRevision, setSystemRevision] = useState(0);
+  const [systemLoaded, setSystemLoaded] = useState(false);
+  const [systemLoading, setSystemLoading] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [favorites, setFavorites] = useState<string[]>(() => sharedFontRegistry.getFavoriteFonts());
+  const [recent, setRecent] = useState<string[]>(() => sharedFontRegistry.getRecentFonts());
+
+  const effectiveBaseUrl = decodeBaseUrl ?? resolvedEndpoint.baseUrl;
+  const effectiveToken = decodeToken ?? resolvedEndpoint.token;
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
+  const refreshImportedFonts = useCallback(
+    async (baseOverride?: string, tokenOverride?: string) => {
+      const bridge = getFontBridge();
+      if (!bridge?.listImportedFonts) return;
+      try {
+        const records = await bridge.listImportedFonts();
+        if (Array.isArray(records)) {
+          sharedFontRegistry.registerImportedFonts(
+            records,
+            baseOverride ?? effectiveBaseUrl,
+            tokenOverride ?? effectiveToken,
+          );
+          setImportedRevision((v) => v + 1);
+        }
+      } catch {
+        // Ignore if main process font store is unavailable
+      }
+    },
+    [effectiveBaseUrl, effectiveToken],
+  );
+
+  const loadSystemFonts = useCallback(async (forceRefresh = false) => {
+    const bridge = getFontBridge();
+    if (!bridge?.listSystemFonts) {
+      setSystemLoaded(true);
+      return;
+    }
+    setSystemLoading(true);
+    setErrorMessage(null);
+    try {
+      const raw = await bridge.listSystemFonts(forceRefresh);
+      const list = Array.isArray(raw) ? raw : (raw?.fonts ?? raw?.faces ?? []);
+      const mapped: SystemFontEntry[] = list
+        .filter((item) => Boolean(item && typeof item.family === 'string' && item.family))
+        .map((item) => ({
+          family: item.family,
+          fullName: item.fullName,
+          postscriptName: item.postscriptName,
+          path: item.path ?? item.family,
+          format: item.format ?? 'truetype',
+          weight: item.weight,
+          style: item.style,
+          faceIndex: item.faceIndex,
+          aliases: item.aliases,
+        }));
+      sharedFontRegistry.registerSystemFonts(mapped);
+      setSystemLoaded(true);
+      setSystemRevision((v) => v + 1);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : tt('读取本机系统字体失败', 'Failed to scan system fonts'),
+      );
+    } finally {
+      setSystemLoading(false);
+    }
+  }, [tt]);
+
+  useEffect(() => {
+    if (!open) return;
+    sharedFontRegistry.registerBundledFonts();
+    setFavorites(sharedFontRegistry.getFavoriteFonts());
+    setRecent(sharedFontRegistry.getRecentFonts());
+    setStatusMessage(null);
+    setErrorMessage(null);
+
+    let active = true;
+    const bootstrap = async () => {
+      let base = decodeBaseUrl ?? '';
+      let tok = decodeToken ?? '';
+      if (!base && typeof window !== 'undefined' && window.zrjdApi?.getRuntimeConfig) {
+        try {
+          const cfg = await window.zrjdApi.getRuntimeConfig();
+          base = cfg.decodeBaseUrl ?? '';
+          tok = cfg.decodeToken ?? '';
+          if (active) setResolvedEndpoint({ baseUrl: base, token: tok });
+        } catch {
+          // ignore
+        }
+      }
+      if (active) {
+        await refreshImportedFonts(base, tok);
+      }
+    };
+    void bootstrap();
+    return () => {
+      active = false;
+    };
+  }, [open, decodeBaseUrl, decodeToken, refreshImportedFonts]);
+
+  useEffect(() => {
+    if (!open || systemLoaded || systemLoading) return;
+    if (activeTab === 'system' || activeTab === 'favorites' || activeTab === 'recent') {
+      void loadSystemFonts(false);
+    }
+  }, [open, activeTab, systemLoaded, systemLoading, loadSystemFonts]);
+
+  const handleImportFiles = useCallback(async () => {
+    const bridge = getFontBridge();
+    if (!bridge?.importFontsDialog) {
+      setErrorMessage(
+        tt(
+          '当前预览环境暂不支持批量导入本地字体，请在左人剪刀桌面端中使用。',
+          'Batch font import is available in the desktop application.',
+        ),
+      );
+      return;
+    }
+    setImporting(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const res = await bridge.importFontsDialog();
+      if (!res || res.canceled) return;
+      await refreshImportedFonts();
+      setActiveTab('imported');
+      setQuery('');
+
+      const importedCount = res.imported?.length ?? 0;
+      const skippedCount = res.skippedDuplicates ?? 0;
+      const errCount = res.errors?.length ?? 0;
+
+      if (importedCount > 0 || skippedCount > 0) {
+        const parts: string[] = [];
+        if (importedCount > 0) {
+          parts.push(tt('已成功导入 {count} 个字体', 'Imported {count} font(s)', { count: importedCount }));
+        }
+        if (skippedCount > 0) {
+          parts.push(tt('自动跳过 {count} 个重复字体', 'skipped {count} duplicate(s)', { count: skippedCount }));
+        }
+        setStatusMessage(parts.join('，'));
+      }
+      if (errCount > 0) {
+        const firstErr = res.errors?.[0]?.error;
+        setErrorMessage(
+          firstErr
+            ? tt('有 {count} 个文件无法读取：{reason}', '{count} file(s) failed: {reason}', {
+                count: errCount,
+                reason: firstErr,
+              })
+            : tt('有 {count} 个字体文件无法读取', '{count} font file(s) could not be read', {
+                count: errCount,
+              }),
+        );
+      }
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : tt('导入字体失败，请检查文件格式', 'Failed to import font files'),
+      );
+    } finally {
+      setImporting(false);
+    }
+  }, [refreshImportedFonts, tt]);
+
+  const handleDeleteImported = useCallback(
+    async (entry: FontSearchEntry) => {
+      if (!entry.fontAssetId) return;
+      const bridge = getFontBridge();
+      setErrorMessage(null);
+      try {
+        if (bridge?.removeImportedFont) {
+          await bridge.removeImportedFont(entry.fontAssetId);
+        }
+        sharedFontRegistry.unregisterImportedFont(entry.fontAssetId);
+        await refreshImportedFonts();
+        setImportedRevision((v) => v + 1);
+        setStatusMessage(
+          tt('已移除字体「{name}」', 'Removed "{name}"', { name: entry.displayName }),
+        );
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error ? err.message : tt('移除字体失败', 'Failed to remove font'),
+        );
+      }
+    },
+    [refreshImportedFonts, tt],
+  );
+
+  const handleToggleFavorite = useCallback((entry: FontSearchEntry) => {
+    const next = sharedFontRegistry.toggleFavoriteFont(entry.id);
+    setFavorites(next);
+  }, []);
+
+  const handleSelectEntry = useCallback(
+    (entry: FontSearchEntry) => {
+      const nextRecent = sharedFontRegistry.recordRecentFont(entry.id);
+      setRecent(nextRecent);
+      void sharedFontRegistry
+        .ensureFontLoaded(entry.family, entry.weight ?? 400, entry.fontAssetId)
+        .catch(() => undefined);
+      onSelect({
+        fontFamily: entry.family,
+        ...(entry.fontAssetId ? { fontAssetId: entry.fontAssetId } : {}),
+        displayName: entry.displayName,
+        source: entry.category,
+      });
+      onClose();
+    },
+    [onSelect, onClose],
+  );
+
+  const entries = useMemo(() => {
+    void importedRevision;
+    void systemRevision;
+    void favorites;
+    void recent;
+    return sharedFontRegistry.searchFonts(query, activeTab);
+  }, [query, activeTab, importedRevision, systemRevision, favorites, recent]);
+
+  const tabCounts = useMemo(() => {
+    void importedRevision;
+    void systemRevision;
+    void favorites;
+    void recent;
+    return {
+      builtin: sharedFontRegistry.searchFonts('', 'builtin').length,
+      imported: sharedFontRegistry.searchFonts('', 'imported').length,
+      system: sharedFontRegistry.searchFonts('', 'system').length,
+      favorites: sharedFontRegistry.searchFonts('', 'favorites').length,
+      recent: sharedFontRegistry.searchFonts('', 'recent').length,
+    };
+  }, [importedRevision, systemRevision, favorites, recent]);
+
+  if (!open) return null;
+
+  const previewSample =
+    sampleText?.trim() || tt('左人剪刀 · 视频字幕字体效果 Aa Bb 123', 'Zuoren Studio · Font Sample Aa Bb 123');
+
+  return (
+    <div
+      className="zrjd-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={tt('选择字体', 'Choose Font')}
+      onClick={onClose}
+    >
+      <div
+        className="zrjd-modal zrjd-modal-lg"
+        style={{ width: 'min(760px, 94vw)' }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="zrjd-modal-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Type size={16} />
+            <h3>{tt('选择字体', 'Choose Font')}</h3>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+              {tt('已导入字体全工程通用', 'Imported fonts work across all projects')}
+            </span>
+            <button
+              type="button"
+              className="zrjd-icon-btn zrjd-btn-sm"
+              onClick={onClose}
+              title={tt('关闭', 'Close')}
+              aria-label={tt('关闭', 'Close')}
+            >
+              <X size={15} />
+            </button>
+          </div>
+        </div>
+
+        <div className="zrjd-modal-body" style={{ gap: 10 }}>
+          {/* Top search + batch import bar (uniform 40px height tier) */}
+          <div className="zrjd-row-48" style={{ minHeight: 40, gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ position: 'relative', flex: '1 1 240px', minWidth: 200 }}>
+              <Search
+                size={14}
+                style={{
+                  position: 'absolute',
+                  left: 11,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                  color: 'var(--text-muted)',
+                  pointerEvents: 'none',
+                }}
+              />
+              <input
+                type="text"
+                autoFocus
+                className="zrjd-input"
+                style={{ height: 40, paddingLeft: 32, paddingRight: query ? 30 : 12 }}
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={tt(
+                  '搜索字体名、中文别名（思源黑体 / 得意黑 / 楷体）或文件名…',
+                  'Search font name, alias (Noto / Smiley), or filename…',
+                )}
+                aria-label={tt('搜索字体', 'Search fonts')}
+              />
+              {query && (
+                <button
+                  type="button"
+                  className="zrjd-icon-btn"
+                  style={{
+                    position: 'absolute',
+                    right: 4,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    width: 28,
+                    height: 28,
+                  }}
+                  aria-label={tt('清空搜索', 'Clear search')}
+                  onClick={() => setQuery('')}
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-primary"
+              style={{ height: 40, padding: '0 14px' }}
+              disabled={importing}
+              onClick={() => void handleImportFiles()}
+            >
+              <FolderPlus size={15} />
+              <span>
+                {importing
+                  ? tt('正在导入…', 'Importing…')
+                  : tt('+ 批量导入字体 (.ttf / .otf / .ttc)', '+ Import Fonts (.ttf / .otf / .ttc)')}
+              </span>
+            </button>
+          </div>
+
+          {/* 5 Category tabs */}
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: 8,
+            }}
+          >
+            <div className="zrjd-chip-group" role="tablist" aria-label={tt('字体分类', 'Font Categories')}>
+              {TABS.map((tab) => {
+                const selected = activeTab === tab.id;
+                const count = tabCounts[tab.id];
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={selected}
+                    className={`zrjd-chip${selected ? ' active' : ''}`}
+                    style={{ borderRadius: 999, fontWeight: selected ? 600 : 500 }}
+                    onClick={() => setActiveTab(tab.id)}
+                  >
+                    {tt(tab.zh, tab.en)}
+                    {count > 0 ? ` (${count})` : ''}
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeTab === 'system' && (
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-sm"
+                disabled={systemLoading}
+                onClick={() => void loadSystemFonts(true)}
+              >
+                <RefreshCw size={13} />
+                <span>{systemLoading ? tt('扫描中…', 'Scanning…') : tt('刷新本机字体', 'Refresh System')}</span>
+              </button>
+            )}
+          </div>
+
+          {statusMessage && (
+            <div className="zrjd-export-note" role="status">
+              {statusMessage}
+            </div>
+          )}
+
+          {errorMessage && (
+            <div className="zrjd-warn-hint" role="alert">
+              {errorMessage}
+            </div>
+          )}
+
+          {/* Font preview list */}
+          <div
+            role="listbox"
+            aria-label={tt('字体列表', 'Font List')}
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              minHeight: 240,
+              maxHeight: '50vh',
+              overflowY: 'auto',
+              paddingRight: 2,
+            }}
+          >
+            {activeTab === 'system' && systemLoading && entries.length === 0 && (
+              <div className="zrjd-empty-hint" style={{ textAlign: 'center', padding: 32 }}>
+                {tt('正在扫描本机已安装的字体…', 'Scanning installed system fonts…')}
+              </div>
+            )}
+
+            {entries.map((entry) => (
+              <FontPreviewCard
+                key={entry.id}
+                entry={entry}
+                selected={isEntrySelected(entry, value, fontAssetId)}
+                favorite={isEntryFavorite(entry, favorites)}
+                sampleText={previewSample}
+                busy={importing}
+                onSelectEntry={handleSelectEntry}
+                onToggleFavorite={handleToggleFavorite}
+                onDeleteImported={
+                  entry.category === 'imported' ? (item) => void handleDeleteImported(item) : undefined
+                }
+              />
+            ))}
+
+            {!systemLoading && entries.length === 0 && (
+              <div className="zrjd-empty-hint" style={{ textAlign: 'center', padding: 32 }}>
+                {query.trim()
+                  ? tt('没有找到匹配的字体，请尝试更换关键词（如“思源”“黑体”“楷体”）', 'No matching fonts found. Try another keyword.')
+                  : activeTab === 'imported'
+                    ? tt(
+                        '还没有导入字体。点击右上角「+ 批量导入字体」，支持一次多选 TTF、OTF、TTC 合集文件。',
+                        'No imported fonts yet. Click "+ Import Fonts" above to add TTF, OTF, or TTC files.',
+                      )
+                    : activeTab === 'favorites'
+                      ? tt('点击字体卡片右侧的星标即可收藏常用字体', 'Star any font card to save it here')
+                      : activeTab === 'recent'
+                        ? tt('最近使用过的字体会自动显示在这里', 'Recently used fonts will appear here')
+                        : tt('暂未发现可用的系统字体', 'No system fonts available')}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="zrjd-modal-footer" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+          <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+            {tt('点击任意字体卡片即可应用，不会改动现有文字内容和字号', 'Click a card to apply without changing text or size')}
+          </span>
+          <button type="button" className="zrjd-btn zrjd-btn-sm" onClick={onClose}>
+            {tt('关闭', 'Close')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

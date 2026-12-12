@@ -1,0 +1,48 @@
+{
+  "name": "zuoren-jiandao-2",
+  "private": true,
+  "version": "0.1.0",
+  "description": "ZuorenJiandao 2.0 (左人剪刀 2.0) — Cross-platform local-first video editor with unified GPU compositor and AI MCP/CLI automation.",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "main": "dist-electron/main.mjs",
+  "bin": {
+    "zrjd": "dist-cli/zrjd.mjs",
+    "zrjd2": "dist-cli/zrjd.mjs"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build:renderer": "vite build",
+    "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=esm --packages=external --sourcemap --outfile=dist-electron/main.mjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist-electron/preload.cjs && esbuild src/ai/workers/asrWorker.ts src/ai/workers/rhythmWorker.ts src/ai/workers/semanticWorker.ts src/ai/workers/visionWorker.ts --bundle --platform=node --format=esm --packages=external --sourcemap --outdir=dist-electron/workers --out-extension:.js=.mjs",
+    "build:cli": "esbuild src/cli/zrjd.ts --bundle --platform=node --format=esm --external:electron --banner:js=\"#!/usr/bin/env node\" --outfile=dist-cli/zrjd.mjs",
+    "build": "npm run build:renderer && npm run build:electron && npm run build:cli",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.node.json --noEmit",
+    "start": "npm run build:electron && electron dist-electron/main.mjs",
+    "desktop:dist:win": "npm run build && electron-builder --config electron-builder.config.mjs --win --x64 --publish never",
+    "desktop:dist:mac": "npm run build && electron-builder --config electron-builder.config.mjs --mac --publish never",
+    "desktop:dist:linux": "npm run build && electron-builder --config electron-builder.config.mjs --linux --publish never",
+    "verify:isolation": "tsx tests/verify-isolation.ts",
+    "verify:all": "tsx tests/verify-all.ts",
+    "verify:export-benchmark:short": "tsx tests/verify-export-benchmark.ts --mode short",
+    "verify:export-benchmark:full": "tsx tests/verify-export-benchmark.ts --mode full"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "lucide-react": "^1.89.0",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.2",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^6.0.3",
+    "electron": "43.7.0",
+    "electron-builder": "26.15.7",
+    "esbuild": "^0.28.1",
+    "tsx": "^4.23.1",
+    "typescript": "~6.0.2",
+    "vite": "^8.1.1"
+  }
+}

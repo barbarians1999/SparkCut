@@ -1,0 +1,47 @@
+export {
+  JIANYING_KEYMAP,
+  PREMIERE_KEYMAP,
+  SHORTCUT_ACTIONS,
+  SHORTCUT_ACTION_BY_ID,
+  SHORTCUT_CATEGORIES,
+  type ShortcutActionDef,
+  type ShortcutActionId,
+  type ShortcutCategory,
+  type ShortcutPreset,
+} from './catalog';
+
+export {
+  getCustomBasePreset,
+  getCustomKeymap,
+  getEffectiveKeymap,
+  getPresetKeymap,
+  getShortcutPreset,
+  isCustomBindingModified,
+  resetAllCustomBindings,
+  resetCustomBinding,
+  setCustomBasePreset,
+  setCustomKeymap,
+  setShortcutPreset,
+  subscribeShortcuts,
+  updateCustomBinding,
+  useShortcuts,
+  type BuiltinShortcutPreset,
+  type Keymap,
+  type UseShortcutsReturn,
+} from './keymap';
+
+export {
+  chordSignature,
+  comboFromKeyboardEvent,
+  eventShortcutKey,
+  findShortcutConflicts,
+  formatShortcutForDisplay,
+  isEditableTarget,
+  isMacPlatform,
+  matchShortcutEvent,
+  normalizeShortcutKey,
+  parseBindingAlts,
+  parseChord,
+  type ParsedChord,
+  type ShortcutConflict,
+} from './match';

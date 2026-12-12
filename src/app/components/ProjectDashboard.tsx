@@ -1,0 +1,510 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Bot,
+  Copy,
+  Film,
+  FolderOpen,
+  Globe,
+  Plus,
+  RotateCcw,
+  Settings,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { ASPECT_PRESETS } from '../../core/catalogs';
+import type { ProjectSummary } from '../../core/projectStore';
+import type { HwPolicy } from '../../platform/types';
+import { useT } from '../i18n/locale';
+import type { RuntimeConfig } from '../types';
+
+interface ProjectDashboardProps {
+  projects: ProjectSummary[];
+  deletedProjects: ProjectSummary[];
+  hwPolicy: HwPolicy | null;
+  runtimeConfig: RuntimeConfig | null;
+  loading: boolean;
+  onOpenProject: (projectId: string) => void;
+  onCreateProject: (opts: { name: string; width: number; height: number; fps: number }) => Promise<void>;
+  onDuplicateProject: (projectId: string) => Promise<void>;
+  onDeleteProject: (projectId: string, permanent: boolean) => Promise<void>;
+  onRestoreProject: (projectId: string) => Promise<void>;
+  onOpenMcpGuide?: () => void;
+  onOpenSettings?: () => void;
+  onWindowControl: (action: 'minimize' | 'maximize' | 'close') => void;
+}
+
+export function ProjectDashboard({
+  projects,
+  deletedProjects,
+  hwPolicy,
+  runtimeConfig,
+  loading,
+  onOpenProject,
+  onCreateProject,
+  onDuplicateProject,
+  onDeleteProject,
+  onRestoreProject,
+  onOpenMcpGuide,
+  onOpenSettings,
+  onWindowControl,
+}: ProjectDashboardProps) {
+  const { locale, setLocale, tt } = useT();
+  const [showCreate, setShowCreate] = useState(false);
+  const [showTrash, setShowTrash] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [aspectLabel, setAspectLabel] = useState('16:9');
+  const [fps, setFps] = useState(30);
+  const [creating, setCreating] = useState(false);
+  const [pendingDeleteProject, setPendingDeleteProject] = useState<ProjectSummary | null>(null);
+  const [deletingPermanent, setDeletingPermanent] = useState(false);
+
+  useEffect(() => {
+    if (!pendingDeleteProject) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deletingPermanent) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPendingDeleteProject(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [pendingDeleteProject, deletingPermanent]);
+
+  const defaultProjectName = tt('未命名视频作品', 'Untitled Video');
+
+  const handleCreate = async () => {
+    const preset = ASPECT_PRESETS.find((p) => p.label === aspectLabel) ?? ASPECT_PRESETS[0]!;
+    setCreating(true);
+    try {
+      await onCreateProject({
+        name: newName.trim() || defaultProjectName,
+        width: preset.width,
+        height: preset.height,
+        fps,
+      });
+      setNewName('');
+      setShowCreate(false);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const formatAspectPresetLabel = (label: string, width: number, height: number): string => {
+    switch (label) {
+      case '16:9':
+        return tt(`16:9 横屏 (${width}×${height})`, `16:9 Landscape (${width}×${height})`);
+      case '9:16':
+        return tt(`9:16 竖屏 (${width}×${height})`, `9:16 Portrait (${width}×${height})`);
+      case '1:1':
+        return tt(`1:1 方形 (${width}×${height})`, `1:1 Square (${width}×${height})`);
+      case '4:3':
+        return tt(`4:3 经典 (${width}×${height})`, `4:3 Classic (${width}×${height})`);
+      case '3:4':
+        return tt(`3:4 竖版 (${width}×${height})`, `3:4 Vertical (${width}×${height})`);
+      default:
+        return `${label} (${width}×${height})`;
+    }
+  };
+
+  const hasHwAcceleration = hwPolicy
+    ? hwPolicy.hwEncodeH264 !== 'libx264' || hwPolicy.hwDecode.some((m) => m !== 'none')
+    : false;
+
+  const displayed = showTrash ? deletedProjects : projects;
+
+  return (
+    <div className={`zrjd-dashboard zrjd-platform-${runtimeConfig?.platform ?? 'win32'}`}>
+      <header className="zrjd-dash-header">
+        <div className="zrjd-dash-brand">
+          <div className="zrjd-logo-mark">
+            <Film size={18} />
+          </div>
+          <div>
+            <div className="zrjd-brand-title">{tt('左人剪刀 2.0', 'ZuorenJiandao 2.0')}</div>
+            <div className="zrjd-brand-sub">
+              {tt(
+                '全效果所见即所得 · 硬件加速流畅剪辑 · 支持智能助手协作',
+                'WYSIWYG Effects · Smooth Hardware Acceleration · Smart Assistant Ready',
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="zrjd-dash-meta">
+          {hwPolicy && (
+            <span
+              className="zrjd-pill zrjd-pill-hw"
+              title={
+                hasHwAcceleration
+                  ? tt(
+                      '视频播放与成片导出将自动调用显卡加速，剪辑更流畅',
+                      'Hardware acceleration is active for smoother playback and faster export',
+                    )
+                  : tt(
+                      '当前使用处理器兼容模式运行，稳定性优先',
+                      'Running in compatibility mode for maximum stability',
+                    )
+              }
+            >
+              {hasHwAcceleration
+                ? tt('硬件加速已就绪', 'Hardware Acceleration Ready')
+                : tt('处理器兼容模式', 'Compatibility Mode')}
+            </span>
+          )}
+          {runtimeConfig?.mcpEndpoint && (
+            <span
+              className="zrjd-pill zrjd-pill-mcp"
+              title={tt(
+                '外部智能助手可通过本地安全通道协助剪辑',
+                'External assistants can collaborate via the local workspace bridge',
+              )}
+            >
+              {tt('智能助手连接已就绪', 'Assistant Bridge Ready')}
+            </span>
+          )}
+          {onOpenMcpGuide && (
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm"
+              onClick={onOpenMcpGuide}
+              title={tt('配置外部 AI 助手连接 (MCP / CLI)', 'Configure External AI Assistants')}
+            >
+              <Bot size={13} />
+              {tt('智能助手', 'Assistant')}
+            </button>
+          )}
+          {onOpenSettings && (
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm"
+              onClick={onOpenSettings}
+              title={tt('软件偏好与缓存设置', 'Settings & Cache Preferences')}
+            >
+              <Settings size={13} />
+              {tt('设置', 'Settings')}
+            </button>
+          )}
+          <button
+            type="button"
+            className="zrjd-btn zrjd-btn-sm"
+            onClick={() => setLocale(locale === 'zh' ? 'en' : 'zh')}
+            title={tt('切换界面语言 (中文 / English)', 'Switch Interface Language (中文 / English)')}
+          >
+            <Globe size={13} />
+            {locale === 'zh' ? 'English' : '中文'}
+          </button>
+          {runtimeConfig?.platform === 'win32' && (
+            <div className="zrjd-win-controls">
+              <button
+                className="zrjd-win-btn"
+                onClick={() => onWindowControl('minimize')}
+                title={tt('最小化', 'Minimize')}
+              >
+                ─
+              </button>
+              <button
+                className="zrjd-win-btn"
+                onClick={() => onWindowControl('maximize')}
+                title={tt('最大化', 'Maximize')}
+              >
+                □
+              </button>
+              <button
+                className="zrjd-win-btn zrjd-win-close"
+                onClick={() => onWindowControl('close')}
+                title={tt('关闭', 'Close')}
+              >
+                ✕
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+      <main className="zrjd-dash-body">
+        <div className="zrjd-dash-toolbar">
+          <div className="zrjd-dash-tabs">
+            <button
+              className={`zrjd-tab-btn ${!showTrash ? 'active' : ''}`}
+              onClick={() => setShowTrash(false)}
+            >
+              {tt('全部作品 ({count})', 'All Projects ({count})', { count: projects.length })}
+            </button>
+            <button
+              className={`zrjd-tab-btn ${showTrash ? 'active' : ''}`}
+              onClick={() => setShowTrash(true)}
+            >
+              {tt('回收站 ({count})', 'Trash ({count})', { count: deletedProjects.length })}
+            </button>
+          </div>
+          <button
+            className="zrjd-btn zrjd-btn-primary zrjd-btn-capsule"
+            onClick={() => setShowCreate(true)}
+          >
+            <Plus size={16} />
+            {tt('新建作品', 'New Project')}
+          </button>
+        </div>
+
+        {loading ? (
+          <div className="zrjd-dash-empty">
+            {tt('正在加载本地作品列表...', 'Loading local projects...')}
+          </div>
+        ) : displayed.length === 0 ? (
+          <div className="zrjd-dash-empty">
+            <Sparkles size={28} />
+            <div>
+              {showTrash
+                ? tt('回收站暂无作品', 'Trash is empty')
+                : tt(
+                    '还没有作品，点击右上角“新建作品”开始创作',
+                    'No projects yet. Click "New Project" above to start creating.',
+                  )}
+            </div>
+          </div>
+        ) : (
+          <div className="zrjd-project-grid">
+            {displayed.map((p) => (
+              <div key={p.id} className="zrjd-project-card">
+                <div className="zrjd-project-card-top" onClick={() => !showTrash && onOpenProject(p.id)}>
+                  <div className="zrjd-project-thumb">
+                    <Film size={24} />
+                    <span className="zrjd-project-res">
+                      {tt('第 {rev} 次保存', 'Saved {rev}×', { rev: p.revision })}
+                    </span>
+                  </div>
+                  <div className="zrjd-project-info">
+                    <div className="zrjd-project-name" title={p.name}>
+                      {p.name}
+                    </div>
+                    <div className="zrjd-project-meta">
+                      <span>
+                        {tt('{count} 条时间线', '{count} timelines', { count: p.timelineCount })}
+                      </span>
+                      <span>
+                        {tt('{count} 个素材', '{count} assets', { count: p.mediaCount })}
+                      </span>
+                    </div>
+                    <div className="zrjd-project-time">
+                      {tt('更新于 {time}', 'Updated {time}', {
+                        time: new Date(p.updatedAt).toLocaleString(locale === 'en' ? 'en-US' : 'zh-CN'),
+                      })}
+                    </div>
+                  </div>
+                </div>
+                <div className="zrjd-project-actions">
+                  {!showTrash ? (
+                    <>
+                      <button
+                        className="zrjd-btn zrjd-btn-sm zrjd-btn-primary"
+                        onClick={() => onOpenProject(p.id)}
+                      >
+                        <FolderOpen size={13} />
+                        {tt('打开', 'Open')}
+                      </button>
+                      <button
+                        className="zrjd-btn zrjd-btn-sm"
+                        onClick={() => void onDuplicateProject(p.id)}
+                        title={tt('复制作品', 'Duplicate Project')}
+                      >
+                        <Copy size={13} />
+                      </button>
+                      <button
+                        className="zrjd-btn zrjd-btn-sm zrjd-btn-danger"
+                        onClick={() => void onDeleteProject(p.id, false)}
+                        title={tt('移入回收站', 'Move to Trash')}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        className="zrjd-btn zrjd-btn-sm zrjd-btn-primary"
+                        onClick={() => void onRestoreProject(p.id)}
+                      >
+                        <RotateCcw size={13} />
+                        {tt('恢复', 'Restore')}
+                      </button>
+                      <button
+                        type="button"
+                        className="zrjd-btn zrjd-btn-sm zrjd-btn-danger"
+                        onClick={() => setPendingDeleteProject(p)}
+                      >
+                        <Trash2 size={13} />
+                        {tt('彻底删除', 'Delete Permanently')}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </main>
+
+      {showCreate && (
+        <div className="zrjd-modal-backdrop" onClick={() => setShowCreate(false)}>
+          <div className="zrjd-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="zrjd-modal-header">
+              <h3>{tt('新建视频作品', 'New Video Project')}</h3>
+              <button
+                className="zrjd-icon-btn"
+                onClick={() => setShowCreate(false)}
+                title={tt('关闭', 'Close')}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="zrjd-modal-body">
+              <label className="zrjd-field">
+                <span>{tt('作品名称', 'Project Name')}</span>
+                <input
+                  type="text"
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder={defaultProjectName}
+                  autoFocus
+                />
+              </label>
+
+              <div className="zrjd-field">
+                <span>{tt('画幅比例', 'Aspect Ratio')}</span>
+                <div className="zrjd-chip-group">
+                  {ASPECT_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      className={`zrjd-chip ${aspectLabel === preset.label ? 'active' : ''}`}
+                      onClick={() => setAspectLabel(preset.label)}
+                    >
+                      {formatAspectPresetLabel(preset.label, preset.width, preset.height)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="zrjd-field">
+                <span>{tt('画面流畅度（每秒帧数）', 'Frame Rate (FPS)')}</span>
+                <div className="zrjd-chip-group">
+                  {[24, 25, 30, 60].map((val) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`zrjd-chip ${fps === val ? 'active' : ''}`}
+                      onClick={() => setFps(val)}
+                    >
+                      {val} {tt('帧/秒', 'fps')}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+            <div className="zrjd-modal-footer">
+              <button className="zrjd-btn" onClick={() => setShowCreate(false)}>
+                {tt('取消', 'Cancel')}
+              </button>
+              <button
+                className="zrjd-btn zrjd-btn-primary"
+                onClick={() => void handleCreate()}
+                disabled={creating}
+              >
+                {creating ? tt('创建中...', 'Creating...') : tt('创建并打开', 'Create & Open')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingDeleteProject && (
+        <div
+          className="zrjd-modal-backdrop"
+          onClick={() => {
+            if (!deletingPermanent) setPendingDeleteProject(null);
+          }}
+        >
+          <div
+            className="zrjd-modal zrjd-delete-confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="zrjd-delete-confirm-title"
+            aria-describedby="zrjd-delete-confirm-desc"
+            data-delete-confirm-modal="true"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="zrjd-modal-header">
+              <div className="zrjd-delete-confirm-title-row">
+                <AlertTriangle size={18} className="zrjd-delete-confirm-icon" aria-hidden="true" />
+                <h3 id="zrjd-delete-confirm-title">
+                  {tt('确认彻底删除作品', 'Confirm Permanent Deletion')}
+                </h3>
+              </div>
+              <button
+                type="button"
+                className="zrjd-icon-btn zrjd-btn-sm"
+                disabled={deletingPermanent}
+                onClick={() => setPendingDeleteProject(null)}
+                title={tt('关闭', 'Close')}
+                aria-label={tt('关闭', 'Close')}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="zrjd-modal-body">
+              <div className="zrjd-delete-confirm-project-box">
+                <span className="zrjd-delete-confirm-project-label">
+                  {tt('即将永久删除的作品', 'Project to be deleted permanently')}
+                </span>
+                <strong className="zrjd-delete-confirm-project-name">
+                  {pendingDeleteProject.name}
+                </strong>
+              </div>
+              <p id="zrjd-delete-confirm-desc" className="zrjd-delete-confirm-warning">
+                {tt(
+                  '此操作不可撤销：作品工程文件与仅由该作品引用的本地素材将被永久清理，无法从回收站恢复。',
+                  'This action cannot be undone. The project file and any unshared local assets will be permanently erased and cannot be recovered from Trash.',
+                )}
+              </p>
+            </div>
+
+            <div className="zrjd-modal-footer">
+              <button
+                type="button"
+                className="zrjd-btn"
+                autoFocus
+                disabled={deletingPermanent}
+                onClick={() => setPendingDeleteProject(null)}
+              >
+                {tt('取消', 'Cancel')}
+              </button>
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-danger-solid"
+                data-confirm-permanent-delete="true"
+                disabled={deletingPermanent}
+                onClick={async () => {
+                  setDeletingPermanent(true);
+                  try {
+                    await onDeleteProject(pendingDeleteProject.id, true);
+                    setPendingDeleteProject(null);
+                  } finally {
+                    setDeletingPermanent(false);
+                  }
+                }}
+              >
+                <Trash2 size={14} />
+                {deletingPermanent
+                  ? tt('正在彻底删除...', 'Deleting Permanently...')
+                  : tt('确认彻底删除', 'Confirm Permanent Delete')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

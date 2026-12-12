@@ -1,0 +1,1896 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import {
+  ASPECT_PRESETS,
+  CAPTION_MOTION_OPTIONS,
+  CAPTION_STYLES,
+  CAMERA_PRESETS,
+  EXPLAINER_TEMPLATE_CATALOG,
+  EXPLAINER_THEMES,
+  FX_CATALOG,
+  FX_ORDER,
+  KEYFRAME_PROPS,
+  LAYER_SHADOW_PRESETS,
+  LUT_CATALOG,
+  LUT_ORDER,
+  PAPER_BACKGROUND_PRESETS,
+  TEXT_STYLE_PRESETS,
+  TRANSITION_LABELS,
+  TRANSITION_ORDER,
+  AUDIO_TRANSITION_ORDER,
+  UNIVERSAL_TEXTURE_FX_IDS,
+  VECTOR_SHAPE_DEFAULTS,
+  ZOOM_SHAPE_ORDER,
+  parseBuiltinTransitionId,
+} from '../core/catalogs';
+import {
+  createClipMaskPreset,
+  isValidClipMaskType,
+  isValidEasing,
+  normalizeClipMask,
+  scaleItemKeyframes,
+  splitItemKeyframes,
+  splitPictureAnimationProps,
+} from '../core/keyframes';
+import {
+  DEFAULT_CAPTIONS_DATA,
+  DEFAULT_WATERMARK,
+  createDefaultTimelineDoc,
+  normalizeTimelineDoc,
+  timelineDurationFrames,
+  trackKindOf,
+} from '../core/schema';
+import { parseSrt } from '../core/srt';
+import type {
+  CaptionLayout,
+  CaptionMotionPreset,
+  CaptionStyleOverride,
+  CaptionTemplate,
+  ClipEffect,
+  ClipFilters,
+  ClipMask,
+  ClipTransform,
+  ItemKeyframes,
+  Keyframe,
+  KeyframeEasing,
+  KeyframeProp,
+  Marker,
+  MarkerColor,
+  MediaAsset,
+  ProjectDoc,
+  SerializableFxDef,
+  TimelineDoc,
+  TimelineItem,
+  TimelineItemKind,
+  TrackConfig,
+  TrackKind,
+  TranscriptWord,
+  TransitionDirection,
+  TransitionItem,
+  TransitionType,
+  VectorShapeKind,
+  Watermark,
+  ZoomEffect,
+  ZoomShape,
+} from '../core/types';
+import { getPlatformAdapter } from '../platform/index';
+
+export function isRecord(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+export function sanitizeTranscriptWords(raw: unknown): TranscriptWord[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: TranscriptWord[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry) || typeof entry.text !== 'string') continue;
+    const start = Number(entry.start);
+    const end = Number(entry.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+    const clampedStart = Math.max(0, start);
+    const clampedEnd = Math.max(clampedStart, end);
+    out.push({
+      ...(typeof entry.id === 'string' && entry.id.trim() ? { id: entry.id.trim() } : {}),
+      text: entry.text,
+      start: clampedStart,
+      end: clampedEnd,
+      ...(entry.speaker !== undefined
+        ? { speaker: typeof entry.speaker === 'string' ? entry.speaker : null }
+        : {}),
+      ...(typeof entry.deleted === 'boolean' ? { deleted: entry.deleted } : {}),
+    });
+  }
+  return out;
+}
+
+export function applyItemBackgroundAndTranscriptFields(
+  item: TimelineItem,
+  rawEntry: Record<string, unknown>,
+): void {
+  if (typeof rawEntry.backgroundFill === 'boolean') {
+    item.backgroundFill = rawEntry.backgroundFill;
+  }
+  if (rawEntry.backgroundFillMode === 'blur' || rawEntry.backgroundFillMode === 'solid') {
+    item.backgroundFillMode = rawEntry.backgroundFillMode;
+  }
+  if (typeof rawEntry.backgroundFillColor === 'string' && rawEntry.backgroundFillColor.trim()) {
+    item.backgroundFillColor = rawEntry.backgroundFillColor.trim();
+  }
+  if (
+    typeof rawEntry.backgroundFillStrength === 'number' &&
+    Number.isFinite(rawEntry.backgroundFillStrength)
+  ) {
+    item.backgroundFillStrength = Math.max(0, Math.min(100, rawEntry.backgroundFillStrength));
+  }
+  if (rawEntry.transcript === null) {
+    delete item.transcript;
+  } else if (rawEntry.transcript !== undefined) {
+    const words = sanitizeTranscriptWords(rawEntry.transcript);
+    if (words) {
+      item.transcript = words;
+      if (rawEntry.transcriptStale === undefined) {
+        item.transcriptStale = false;
+      }
+    }
+  }
+  if (typeof rawEntry.transcriptStale === 'boolean') {
+    item.transcriptStale = rawEntry.transcriptStale;
+  }
+  if (typeof rawEntry.transcriptGenerationId === 'string') {
+    item.transcriptGenerationId = rawEntry.transcriptGenerationId;
+  }
+}
+
+export function roundSeconds(frames: number, fps: number): number {
+  const safeFps = fps > 0 ? fps : 30;
+  return Math.round((frames / safeFps) * 1000) / 1000;
+}
+
+export function fullWidthEquivalentLength(text: string): number {
+  let len = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3000 && code <= 0x303f) ||
+      (code >= 0xff00 && code <= 0xffef) ||
+      (code >= 0x3400 && code <= 0x4dbf)
+    ) {
+      len += 1;
+    } else {
+      len += 0.5;
+    }
+  }
+  return Math.ceil(len);
+}
+
+export function resolveAppAssetRoot(): string {
+  const candidates = [
+    process.env.ZRJD_APP_ROOT?.trim(),
+    process.cwd(),
+    path.resolve(import.meta.dirname ?? process.cwd(), '../..'),
+  ].filter((v): v is string => Boolean(v));
+  for (const dir of candidates) {
+    if (existsSync(path.join(dir, 'assets'))) return dir;
+  }
+  return process.cwd();
+}
+
+export function resolveTrackId(
+  timeline: TimelineDoc,
+  trackRef: string | undefined,
+  preferredKind?: TrackKind,
+): string {
+  if (trackRef === undefined) {
+    const defaultTid = preferredKind ? timeline.interaction?.defaultImportTracks?.[preferredKind] : undefined;
+    if (
+      defaultTid &&
+      timeline.tracks[defaultTid] &&
+      timeline.trackOrder.includes(defaultTid) &&
+      trackKindOf(timeline, defaultTid) === preferredKind
+    ) {
+      return defaultTid;
+    }
+    if (preferredKind === 'audio') {
+      const a = timeline.trackOrder.find((id) => trackKindOf(timeline, id) === 'audio');
+      if (!a) {
+        throw new Error(`Track not found: 找不到可用的音频轨道（可用轨道: ${timeline.trackOrder.join(', ')}）。`);
+      }
+      return a;
+    }
+    if (preferredKind === 'caption') {
+      const c = timeline.trackOrder.find((id) => trackKindOf(timeline, id) === 'caption');
+      if (!c) {
+        throw new Error(`Track not found: 找不到可用的字幕轨道（可用轨道: ${timeline.trackOrder.join(', ')}）。`);
+      }
+      return c;
+    }
+    const mainId = timeline.interaction?.mainTrackId;
+    const v1 =
+      (mainId &&
+      timeline.tracks[mainId] &&
+      timeline.trackOrder.includes(mainId) &&
+      trackKindOf(timeline, mainId) === 'video'
+        ? mainId
+        : undefined) ??
+      (timeline.trackOrder.includes('V1') && timeline.tracks['V1'] ? 'V1' : undefined) ??
+      timeline.trackOrder.find((id) => trackKindOf(timeline, id) === 'video');
+    if (!v1) {
+      throw new Error(`Track not found: 找不到可用的视频轨道（可用轨道: ${timeline.trackOrder.join(', ')}）。`);
+    }
+    return v1;
+  }
+  const raw = trackRef.trim();
+  if (!raw) {
+    throw new Error(`Track not found: 轨道标识不能为空（可用轨道: ${timeline.trackOrder.join(', ')}）。`);
+  }
+  if (timeline.tracks[raw] && timeline.trackOrder.includes(raw)) return raw;
+  const upper = raw.toUpperCase();
+  if (timeline.tracks[upper] && timeline.trackOrder.includes(upper)) return upper;
+
+  // Alias V1/V2 bottom-up or An/Cn top-down ONLY when tracks of that kind do not use canonical Vn/An/Cn IDs
+  const match = /^([VAC])(\d+)$/i.exec(upper);
+  if (match) {
+    const prefix = match[1]!;
+    const idx = Number(match[2]!);
+    const kind: TrackKind = prefix === 'A' ? 'audio' : prefix === 'C' ? 'caption' : 'video';
+    const matching = timeline.trackOrder.filter((id) => trackKindOf(timeline, id) === kind);
+    const usesCanonicalIds = matching.some((id) => new RegExp(`^${prefix}\\d+$`, 'i').test(id));
+    if (!usesCanonicalIds) {
+      if (kind === 'video') {
+        const bottomUp = [...matching].reverse();
+        if (idx >= 1 && idx <= bottomUp.length) return bottomUp[idx - 1]!;
+      } else {
+        if (idx >= 1 && idx <= matching.length) return matching[idx - 1]!;
+      }
+    }
+  }
+
+  for (const [id, cfg] of Object.entries(timeline.tracks)) {
+    if (timeline.trackOrder.includes(id) && cfg.name && cfg.name.toLowerCase() === raw.toLowerCase()) {
+      return id;
+    }
+  }
+  throw new Error(`Track not found: 找不到轨道 "${trackRef}"（可用轨道: ${timeline.trackOrder.join(', ')}）。`);
+}
+
+export function resolveItemByIdOrPrefix(
+  timeline: TimelineDoc,
+  rawId: string | undefined,
+): TimelineItem {
+  const ref = rawId?.trim();
+  if (!ref || ref === 'selected') {
+    if (timeline.selectedId && timeline.items[timeline.selectedId]) {
+      return timeline.items[timeline.selectedId]!;
+    }
+    throw new Error('未指定 itemId 且当前没有选中任何片段。');
+  }
+  if (timeline.items[ref]) return timeline.items[ref]!;
+  const matches = Object.values(timeline.items).filter((it) => it.id.startsWith(ref));
+  if (matches.length === 1) return matches[0]!;
+  if (matches.length > 1) {
+    throw new Error(`片段 ID 前缀 "${ref}" 匹配到多个片段 (${matches.map((m) => m.id).join(', ')})。`);
+  }
+  throw new Error(`找不到片段 "${ref}"。`);
+}
+
+export function resolveAssetByIdOrPrefix(
+  doc: ProjectDoc,
+  rawRef: string,
+): MediaAsset {
+  const ref = rawRef.trim();
+  if (doc.media[ref]) return doc.media[ref]!;
+  const all = Object.values(doc.media);
+  const byPrefix = all.filter((a) => a.id.startsWith(ref));
+  if (byPrefix.length === 1) return byPrefix[0]!;
+  const byName = all.filter((a) => a.name.toLowerCase() === ref.toLowerCase());
+  if (byName.length === 1) return byName[0]!;
+  const byFuzzy = all.filter((a) => a.name.toLowerCase().includes(ref.toLowerCase()));
+  if (byFuzzy.length === 1) return byFuzzy[0]!;
+  throw new Error(`找不到媒体库素材 "${rawRef}"。`);
+}
+
+export function resolveTimelineByIdOrPrefix(
+  doc: ProjectDoc,
+  rawRef?: string,
+): TimelineDoc {
+  if (!rawRef?.trim()) {
+    const active = doc.timelines[doc.activeTimelineId];
+    if (!active) throw new Error(`当前激活时间轴 "${doc.activeTimelineId}" 不存在。`);
+    return active;
+  }
+  const ref = rawRef.trim();
+  if (doc.timelines[ref]) return doc.timelines[ref]!;
+  const all = Object.values(doc.timelines);
+  const byPrefix = all.filter((t) => t.id.startsWith(ref));
+  if (byPrefix.length === 1) return byPrefix[0]!;
+  const byName = all.filter((t) => t.name.toLowerCase() === ref.toLowerCase());
+  if (byName.length === 1) return byName[0]!;
+  throw new Error(`找不到时间轴 "${rawRef}"。`);
+}
+
+export function trackAppendFrame(timeline: TimelineDoc, trackId: string): number {
+  let maxEnd = 0;
+  for (const item of Object.values(timeline.items)) {
+    if (item.track === trackId) {
+      maxEnd = Math.max(maxEnd, item.startFrame + item.durationInFrames);
+    }
+  }
+  return maxEnd;
+}
+
+export function applyRippleShift(
+  timeline: TimelineDoc,
+  trackId: string,
+  fromFrame: number,
+  deltaFrames: number,
+  excludeItemId?: string,
+): void {
+  if (deltaFrames === 0) return;
+  for (const item of Object.values(timeline.items)) {
+    if (item.track !== trackId || item.id === excludeItemId) continue;
+    if (item.startFrame >= fromFrame) {
+      item.startFrame = Math.max(0, item.startFrame + deltaFrames);
+    }
+  }
+}
+
+export function computeTrackGapsAndOverlaps(
+  items: readonly TimelineItem[],
+  fps: number,
+): {
+  clipCount: number;
+  gaps: Array<{ startFrame: number; endFrame: number; startSeconds: number; endSeconds: number; durationSeconds: number }>;
+  overlaps: Array<{ startFrame: number; endFrame: number; startSeconds: number; endSeconds: number; durationSeconds: number }>;
+} {
+  const sorted = [...items].sort((a, b) => a.startFrame - b.startFrame || a.id.localeCompare(b.id));
+  const gaps: Array<{ startFrame: number; endFrame: number; startSeconds: number; endSeconds: number; durationSeconds: number }> = [];
+  const overlaps: Array<{ startFrame: number; endFrame: number; startSeconds: number; endSeconds: number; durationSeconds: number }> = [];
+  let cursor = 0;
+  for (let i = 0; i < sorted.length; i += 1) {
+    const it = sorted[i]!;
+    if (i > 0 && it.startFrame > cursor) {
+      gaps.push({
+        startFrame: cursor,
+        endFrame: it.startFrame,
+        startSeconds: roundSeconds(cursor, fps),
+        endSeconds: roundSeconds(it.startFrame, fps),
+        durationSeconds: roundSeconds(it.startFrame - cursor, fps),
+      });
+    } else if (i > 0 && it.startFrame < cursor) {
+      const ovEnd = Math.min(cursor, it.startFrame + it.durationInFrames);
+      if (ovEnd > it.startFrame) {
+        overlaps.push({
+          startFrame: it.startFrame,
+          endFrame: ovEnd,
+          startSeconds: roundSeconds(it.startFrame, fps),
+          endSeconds: roundSeconds(ovEnd, fps),
+          durationSeconds: roundSeconds(ovEnd - it.startFrame, fps),
+        });
+      }
+    }
+    cursor = Math.max(cursor, it.startFrame + it.durationInFrames);
+  }
+  return { clipCount: sorted.length, gaps, overlaps };
+}
+
+export function collectCaptionWords(timeline: TimelineDoc, captionTrackId?: string): TranscriptWord[] {
+  const capTrack = captionTrackId
+    ? resolveTrackId(timeline, captionTrackId, 'caption')
+    : timeline.trackOrder.find((id) => trackKindOf(timeline, id) === 'caption');
+  const trackCaps = capTrack ? timeline.tracks[capTrack]?.captions : undefined;
+  const caps = trackCaps ?? timeline.captions;
+  if (!caps) return [];
+
+  const words: TranscriptWord[] = [];
+  if (Array.isArray(caps.words)) {
+    words.push(...caps.words.filter((w) => !w.deleted));
+  }
+  if (Array.isArray(caps.sourceEntries)) {
+    for (const entry of caps.sourceEntries) {
+      if (entry.visible === false) continue;
+      if (Array.isArray(entry.words)) {
+        words.push(...entry.words.filter((w) => !w.deleted));
+      } else if (entry.itemId && timeline.items[entry.itemId]?.transcript) {
+        words.push(...(timeline.items[entry.itemId]!.transcript ?? []).filter((w) => !w.deleted));
+      }
+    }
+  }
+  if (!words.length && caps.sourceItemId && timeline.items[caps.sourceItemId]?.transcript) {
+    words.push(...(timeline.items[caps.sourceItemId]!.transcript ?? []).filter((w) => !w.deleted));
+  }
+  if (!words.length && caps.sourceMode === 'timeline') {
+    for (const item of Object.values(timeline.items)) {
+      if (item.transcript?.length) {
+        const offsetMs = (item.startFrame / Math.max(1, timeline.fps)) * 1000;
+        for (const w of item.transcript) {
+          if (!w.deleted) {
+            words.push({ ...w, start: w.start + offsetMs, end: w.end + offsetMs });
+          }
+        }
+      }
+    }
+  }
+  return words.sort((a, b) => a.start - b.start || a.end - b.end);
+}
+
+export function buildInspectDigest(
+  doc: ProjectDoc,
+  timeline: TimelineDoc,
+  opts: {
+    maxCaptionWidth?: number;
+    captionTrackId?: string;
+    includeTimelineList?: boolean;
+  },
+): Record<string, unknown> {
+  const maxWidth = opts.maxCaptionWidth ?? 22;
+  const fps = timeline.fps;
+  const totalFrames = timelineDurationFrames(timeline);
+  const trackDigests = timeline.trackOrder.map((id) => {
+    const cfg = timeline.tracks[id] ?? {};
+    const kind = trackKindOf(timeline, id);
+    const items = Object.values(timeline.items).filter((it) => it.track === id);
+    const starts = items.map((i) => i.startFrame);
+    const ends = items.map((i) => i.startFrame + i.durationInFrames);
+    return {
+      id,
+      alias: id,
+      trackType: kind,
+      name: cfg.name ?? id,
+      itemCount: items.length,
+      startFrame: starts.length ? Math.min(...starts) : null,
+      endFrame: ends.length ? Math.max(...ends) : null,
+      hidden: cfg.hidden === true,
+      locked: cfg.locked === true,
+      muted: cfg.muted === true,
+    };
+  });
+
+  const v1Id = timeline.trackOrder.includes('V1')
+    ? 'V1'
+    : timeline.trackOrder.find((id) => trackKindOf(timeline, id) === 'video');
+  const v1Items = v1Id ? Object.values(timeline.items).filter((it) => it.track === v1Id) : [];
+  const v1Health = computeTrackGapsAndOverlaps(v1Items, fps);
+
+  const audioTracks = timeline.trackOrder
+    .filter((id) => trackKindOf(timeline, id) === 'audio')
+    .map((id) => {
+      const cfg = timeline.tracks[id];
+      const items = Object.values(timeline.items).filter((it) => it.track === id);
+      return {
+        id,
+        name: cfg?.name ?? id,
+        muted: cfg?.muted === true,
+        soloed: cfg?.soloed === true,
+        itemCount: items.length,
+        audioRouting: cfg?.audioRouting ?? null,
+      };
+    });
+
+  const capTrackId = opts.captionTrackId
+    ? resolveTrackId(timeline, opts.captionTrackId, 'caption')
+    : timeline.trackOrder.find((id) => trackKindOf(timeline, id) === 'caption') ?? 'C1';
+  const caps = timeline.tracks[capTrackId]?.captions ?? timeline.captions ?? null;
+  const words = collectCaptionWords(timeline, capTrackId);
+  let overWidthCount = 0;
+  let punctuationIssueCount = 0;
+  let lineBreakCount = 0;
+  const issues: Array<{ index: number; text: string; reasons: string[] }> = [];
+  words.forEach((w, idx) => {
+    const reasons: string[] = [];
+    if (fullWidthEquivalentLength(w.text) > maxWidth) {
+      overWidthCount += 1;
+      reasons.push(`超宽(>${maxWidth})`);
+    }
+    if (w.text.includes('\n')) {
+      lineBreakCount += 1;
+      reasons.push('含换行符');
+    }
+    if (/^[，。！？、；：,.!?]|[。，]{2,}/.test(w.text)) {
+      punctuationIssueCount += 1;
+      reasons.push('标点异常');
+    }
+    if (reasons.length && issues.length < 30) {
+      issues.push({ index: idx, text: w.text, reasons });
+    }
+  });
+
+  let offlineAssetCount = 0;
+  for (const asset of Object.values(doc.media)) {
+    if (asset.src && !asset.src.startsWith('http') && !existsSync(asset.src)) {
+      offlineAssetCount += 1;
+    }
+  }
+
+  const timelinesSummary =
+    opts.includeTimelineList === false
+      ? undefined
+      : Object.values(doc.timelines)
+          .sort((a, b) => a.order - b.order)
+          .map((t) => ({
+            id: t.id,
+            name: t.name,
+            fps: t.fps,
+            width: t.width,
+            height: t.height,
+            totalFrames: timelineDurationFrames(t),
+            durationSeconds: roundSeconds(timelineDurationFrames(t), t.fps),
+            itemCount: Object.keys(t.items).length,
+          }));
+
+  return {
+    view: 'inspect',
+    projectId: doc.id,
+    projectName: doc.name,
+    revision: doc.revision,
+    activeTimelineId: doc.activeTimelineId,
+    ...(timelinesSummary ? { timelines: timelinesSummary, totalTimelineCount: timelinesSummary.length } : {}),
+    mediaPool: {
+      assetCount: Object.keys(doc.media).length,
+      offlineAssetCount,
+    },
+    timeline: {
+      id: timeline.id,
+      name: timeline.name,
+      fps,
+      width: timeline.width,
+      height: timeline.height,
+      totalFrames,
+      durationSeconds: roundSeconds(totalFrames, fps),
+      totalItemCount: Object.keys(timeline.items).length,
+      tracks: trackDigests,
+      audioTracks,
+      v1Health,
+    },
+    captions: {
+      enabled: Boolean(caps?.enabled && !timeline.captionsHidden),
+      trackId: capTrackId,
+      trackAlias: capTrackId,
+      template: caps?.template ?? null,
+      fontSize: caps?.styleOverride?.fontSize ?? null,
+      fontSizePx: caps?.styleOverride?.fontSize && caps.styleOverride.fontSize > 2 ? caps.styleOverride.fontSize : null,
+      strokeWidth: caps?.styleOverride?.strokeWidth ?? null,
+      fontFamily: caps?.styleOverride?.fontFamily ?? null,
+      layout: caps?.layout ?? null,
+      cueCount: words.length,
+      maxWidthThreshold: maxWidth,
+      overWidthCount,
+      punctuationIssueCount,
+      lineBreakCount,
+      issues,
+    },
+  };
+}
+
+// ── Library & Font Discovery ──────────────────────────────────────────────────
+
+export function listBundledAudioFiles(): Array<{ id: string; name: string; path: string; category: string }> {
+  const root = resolveAppAssetRoot();
+  const audioDir = path.join(root, 'assets', 'audio');
+  if (!existsSync(audioDir)) return [];
+  const entries = readdirSync(audioDir, { withFileTypes: true })
+    .filter((e) => e.isFile() && /\.(mp3|wav|m4a|ogg|flac)$/i.test(e.name))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return entries.map((e) => {
+    const base = path.basename(e.name, path.extname(e.name));
+    return {
+      id: `library:sound:${base}`,
+      name: base,
+      path: path.join(audioDir, e.name),
+      category: 'sound-effects',
+    };
+  });
+}
+
+let cachedFontList: Array<{ family: string; source: 'bundled' | 'google' | 'system'; path?: string }> | null = null;
+
+export function searchAvailableFonts(query: string): Array<{ family: string; source: 'bundled' | 'google' | 'system'; path?: string }> {
+  if (!cachedFontList) {
+    const list: Array<{ family: string; source: 'bundled' | 'google' | 'system'; path?: string }> = [];
+    const seen = new Set<string>();
+    const addFont = (family: string, source: 'bundled' | 'google' | 'system', fontPath?: string) => {
+      const key = family.trim().toLowerCase();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      list.push({ family: family.trim(), source, ...(fontPath ? { path: fontPath } : {}) });
+    };
+
+    // Known bundled Chinese + UI fonts
+    for (const bundled of [
+      'Noto Sans SC',
+      'Noto Serif SC',
+      'Inter',
+      'Geist',
+      'IoskeleyMono',
+      'Douyin Sans',
+      'DouyinMeihaoti',
+      'HuxiaoboNanshenti',
+      'HuxiaoboSaobaoti',
+      'HuxiaoboZhenshuaiti',
+    ]) {
+      addFont(bundled, 'bundled');
+    }
+
+    const root = resolveAppAssetRoot();
+    const googleInfo = path.join(root, 'assets', 'fonts', 'google-font-info.json');
+    if (existsSync(googleInfo)) {
+      try {
+        const parsed = JSON.parse(readFileSync(googleInfo, 'utf8')) as Record<string, { fontFamily?: string }>;
+        for (const [k, v] of Object.entries(parsed)) {
+          addFont(v?.fontFamily ?? k, 'google');
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    const dirs = getPlatformAdapter().getFontSearchDirs();
+    for (const dir of dirs) {
+      if (!existsSync(dir)) continue;
+      try {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (!entry.isFile()) continue;
+          if (!/\.(ttf|otf|ttc|woff2?)$/i.test(entry.name)) continue;
+          const fam = path.basename(entry.name, path.extname(entry.name)).replace(/[-_](Regular|Bold|Medium|SemiBold|Light|Italic)$/i, '');
+          addFont(fam, 'system', path.join(dir, entry.name));
+        }
+      } catch {
+        // ignore unreadable dir
+      }
+    }
+    cachedFontList = list;
+  }
+
+  const q = query.trim().toLowerCase();
+  if (!q) return cachedFontList.slice(0, 50);
+  return cachedFontList.filter((f) => f.family.toLowerCase().includes(q)).slice(0, 50);
+}
+
+export function queryBuiltinLibrary(args: {
+  category?: string;
+  group?: string;
+  query?: string;
+  id?: string;
+  limit?: number;
+  offset?: number;
+}): Record<string, unknown> {
+  type LibItem = {
+    id: string;
+    category: string;
+    group: string;
+    name: string;
+    description: string;
+    meta?: Record<string, unknown>;
+  };
+
+  const items: LibItem[] = [];
+
+  for (const id of FX_ORDER) {
+    const fx = FX_CATALOG[id];
+    if (!fx) continue;
+    items.push({
+      id: fx.id,
+      category: 'fx',
+      group: UNIVERSAL_TEXTURE_FX_IDS.has(fx.id) ? 'archival-universal' : 'shader-fx',
+      name: fx.name,
+      description: fx.desc,
+      meta: { props: fx.props, universal: UNIVERSAL_TEXTURE_FX_IDS.has(fx.id), multiPass: Boolean(fx.multiPass) },
+    });
+  }
+
+  for (const id of LUT_ORDER) {
+    const lut = LUT_CATALOG[id];
+    if (!lut) continue;
+    items.push({
+      id: lut.id,
+      category: 'luts',
+      group: id.includes('look-') ? 'film-looks' : '3d-luts',
+      name: lut.name,
+      description: lut.desc,
+      meta: { props: lut.props },
+    });
+  }
+
+  for (const tr of TRANSITION_ORDER) {
+    items.push({
+      id: `builtin:tr-${tr}`,
+      category: 'transitions',
+      group: 'glsl-transitions',
+      name: TRANSITION_LABELS[tr] ?? tr,
+      description: `Built-in GPU GLSL transition "${tr}".`,
+      meta: { transitionType: tr },
+    });
+  }
+  for (const atr of AUDIO_TRANSITION_ORDER) {
+    items.push({
+      id: `builtin:tr-${atr}`,
+      category: 'transitions',
+      group: 'audio-transitions',
+      name: TRANSITION_LABELS[atr] ?? atr,
+      description: 'Audio cross-fade transition.',
+      meta: { transitionType: atr },
+    });
+  }
+
+  for (const shape of ZOOM_SHAPE_ORDER) {
+    items.push({
+      id: `builtin:zoom:${shape}`,
+      category: 'zoom',
+      group: 'zoom-shapes',
+      name: shape,
+      description: `Zoom curve preset "${shape}".`,
+      meta: { shape },
+    });
+  }
+
+  for (const tpl of EXPLAINER_TEMPLATE_CATALOG) {
+    items.push({
+      id: tpl.id,
+      category: 'motion-graphics',
+      group: 'explainer-kits',
+      name: tpl.name,
+      description: tpl.description,
+      meta: {
+        tags: tpl.tags,
+        durationInFrames: tpl.durationInFrames,
+        defaultProps: tpl.defaultProps,
+      },
+    });
+  }
+
+  for (const snd of listBundledAudioFiles()) {
+    items.push({
+      id: snd.id,
+      category: 'sound-effects',
+      group: 'bundled-audio',
+      name: snd.name,
+      description: `Bundled audio file ${path.basename(snd.path)}`,
+      meta: { path: snd.path },
+    });
+  }
+
+  items.push({
+    id: 'builtin:audio-ducking',
+    category: 'audio-fx',
+    group: 'mixing',
+    name: 'Transcript-Aware Sidechain Ducking',
+    description: 'Configure duckByTrack/duckDb/duckAttackMs/duckReleaseMs on audio clips or tracks.',
+  });
+
+  for (const paper of PAPER_BACKGROUND_PRESETS) {
+    items.push({
+      id: `builtin:paper:${paper.id}`,
+      category: 'papers',
+      group: 'archival-paper',
+      name: paper.label,
+      description: `Paper background preset "${paper.id}".`,
+      meta: { ...paper },
+    });
+  }
+
+  for (const preset of TEXT_STYLE_PRESETS) {
+    items.push({
+      id: `builtin:text:${preset.id}`,
+      category: 'text-presets',
+      group: 'text-styles',
+      name: preset.label,
+      description: `Text style preset "${preset.id}".`,
+      meta: { patch: preset.patch },
+    });
+  }
+
+  for (const cap of CAPTION_STYLES) {
+    items.push({
+      id: `builtin:caption:${cap.id}`,
+      category: 'captions',
+      group: 'caption-templates',
+      name: `${cap.labelZh} (${cap.label})`,
+      description: cap.hint,
+      meta: { style: cap },
+    });
+  }
+
+  if (args.id) {
+    const found = items.find((i) => i.id === args.id || i.id.endsWith(`:${args.id}`) || i.id.endsWith(`-${args.id}`));
+    if (!found) throw new Error(`媒体库中找不到 ID "${args.id}"。`);
+    return { ok: true, item: found };
+  }
+
+  const cat = args.category?.trim().toLowerCase();
+  const grp = args.group?.trim().toLowerCase();
+  const q = args.query?.trim().toLowerCase();
+  const filtered = items.filter((it) => {
+    if (cat && it.category !== cat) return false;
+    if (grp && it.group.toLowerCase() !== grp) return false;
+    if (q) {
+      return (
+        it.id.toLowerCase().includes(q) ||
+        it.name.toLowerCase().includes(q) ||
+        it.description.toLowerCase().includes(q) ||
+        it.group.toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  const offset = Math.max(0, Math.round(args.offset ?? 0));
+  const limit = Math.max(1, Math.min(100, Math.round(args.limit ?? 30)));
+  return {
+    ok: true,
+    total: filtered.length,
+    offset,
+    limit,
+    items: filtered.slice(offset, offset + limit),
+  };
+}
+
+// ── Keyframe / Transform / Mask / Effect Helpers ─────────────────────────────
+
+const VALID_KEYFRAME_SET = new Set<string>(KEYFRAME_PROPS);
+
+export function sanitizeKeyframesInput(
+  raw: unknown,
+  existing?: ItemKeyframes,
+  clearKeyframes?: boolean | string,
+): ItemKeyframes | undefined {
+  let base: ItemKeyframes = existing ? structuredClone(existing) : {};
+  if (clearKeyframes === true) {
+    base = {};
+  } else if (typeof clearKeyframes === 'string' && clearKeyframes.trim()) {
+    delete base[clearKeyframes.trim() as KeyframeProp];
+  }
+  if (!isRecord(raw)) {
+    return Object.keys(base).length ? base : undefined;
+  }
+
+  for (const [prop, arr] of Object.entries(raw)) {
+    if (!VALID_KEYFRAME_SET.has(prop)) {
+      throw new Error(`不支持的关键帧属性 "${prop}"。可用属性: ${KEYFRAME_PROPS.join(', ')}`);
+    }
+    if (!Array.isArray(arr)) {
+      throw new Error(`关键帧属性 "${prop}" 的值必须是数组。`);
+    }
+    const parsed: Keyframe[] = arr.map((entry, i) => {
+      if (!isRecord(entry) || typeof entry.frame !== 'number' || typeof entry.value !== 'number') {
+        throw new Error(`关键帧 "${prop}[${i}]" 必须包含数字 frame 和 value。`);
+      }
+      let easing: KeyframeEasing | undefined;
+      if (entry.easing !== undefined) {
+        const normalizedEasing = normalizeEasingInput(entry.easing);
+        if (!isValidEasing(normalizedEasing)) {
+          throw new Error(`关键帧 "${prop}[${i}]" 缓动 "${String(entry.easing)}" 无效。`);
+        }
+        easing = normalizedEasing;
+      }
+      return {
+        frame: Math.max(0, Math.round(entry.frame)),
+        value: entry.value,
+        ...(easing !== undefined ? { easing } : {}),
+      };
+    });
+    parsed.sort((a, b) => a.frame - b.frame);
+    if (parsed.length) {
+      base[prop as KeyframeProp] = parsed;
+    } else {
+      delete base[prop as KeyframeProp];
+    }
+  }
+  return Object.keys(base).length ? base : undefined;
+}
+
+function normalizeEasingInput(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw;
+  const alias: Record<string, string> = {
+    'ease-in': 'easeIn',
+    'ease-out': 'easeOut',
+    'ease-in-out': 'easeInOut',
+    'cubic-out': 'cubicOut',
+    'cubic-in': 'cubicIn',
+    'expo-out': 'expoOut',
+    'quart-in-out': 'quartInOut',
+    'spring-out': 'springOut',
+  };
+  return alias[raw.trim()] ?? raw.trim();
+}
+
+export function sanitizeTransformInput(raw: unknown, existing?: ClipTransform): ClipTransform | undefined {
+  if (!isRecord(raw)) return existing;
+  const out: ClipTransform = { ...(existing ?? {}) };
+  const numFields = [
+    'scale', 'scaleX', 'scaleY', 'x', 'y', 'rotation',
+    'perspective', 'rotateX', 'rotateY', 'skewX', 'skewY',
+    'opacity', 'borderRadius', 'parallax',
+  ] as const;
+  for (const k of numFields) {
+    if (typeof raw[k] === 'number' && Number.isFinite(raw[k] as number)) {
+      (out as Record<string, unknown>)[k] = raw[k];
+    }
+  }
+  if (typeof raw.blendMode === 'string') {
+    out.blendMode = raw.blendMode as ClipTransform['blendMode'];
+  }
+  if (typeof raw.parentId === 'string') {
+    out.parentId = raw.parentId;
+  } else if (raw.parentId === null) {
+    delete out.parentId;
+  }
+  const cropRaw = raw.crop !== undefined ? raw.crop : raw.flexCrop;
+  if (cropRaw === null) {
+    delete out.crop;
+  } else if (isRecord(cropRaw)) {
+    out.crop = {
+      ...(typeof cropRaw.left === 'number' ? { left: Math.max(0, cropRaw.left) } : {}),
+      ...(typeof cropRaw.top === 'number' ? { top: Math.max(0, cropRaw.top) } : {}),
+      ...(typeof cropRaw.right === 'number' ? { right: Math.max(0, cropRaw.right) } : {}),
+      ...(typeof cropRaw.bottom === 'number' ? { bottom: Math.max(0, cropRaw.bottom) } : {}),
+    };
+  }
+  return out;
+}
+
+export function sanitizeFiltersInput(raw: unknown, existing?: ClipFilters): ClipFilters | undefined {
+  if (!isRecord(raw)) return existing;
+  const out: ClipFilters = { ...(existing ?? {}) };
+  for (const k of ['brightness', 'contrast', 'saturate', 'blur'] as const) {
+    if (typeof raw[k] === 'number' && Number.isFinite(raw[k] as number)) {
+      out[k] = raw[k] as number;
+    }
+  }
+  return out;
+}
+
+export function sanitizeMaskInput(raw: unknown): ClipMask | undefined {
+  if (raw === null) return undefined;
+  if (!isRecord(raw)) return undefined;
+  const normCoord = (v: unknown, maxNorm = 1): number | undefined => {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+    return v > maxNorm ? v / 100 : v;
+  };
+  const presetName =
+    typeof raw.maskPreset === 'string'
+      ? raw.maskPreset
+      : typeof raw.preset === 'string'
+        ? raw.preset
+        : undefined;
+  if (presetName) {
+    const preset = createClipMaskPreset(presetName as Parameters<typeof createClipMaskPreset>[0]);
+    const nx = normCoord(raw.x);
+    const ny = normCoord(raw.y);
+    const nw = normCoord(raw.width);
+    const nh = normCoord(raw.height);
+    const nf = normCoord(raw.feather, 0.5);
+    const ncr = normCoord(raw.cornerRadius, 0.5);
+    const merged: ClipMask = {
+      ...preset,
+      ...(nx !== undefined ? { x: nx } : {}),
+      ...(ny !== undefined ? { y: ny } : {}),
+      ...(nw !== undefined ? { width: nw } : {}),
+      ...(nh !== undefined ? { height: nh } : {}),
+      ...(nf !== undefined ? { feather: nf } : {}),
+      ...(ncr !== undefined ? { cornerRadius: ncr } : {}),
+      ...(typeof raw.invert === 'boolean' ? { invert: raw.invert } : {}),
+    };
+    return normalizeClipMask(merged) ?? merged;
+  }
+  const maskType = isValidClipMaskType(raw.type) ? raw.type : 'rectangle';
+  const rawPts = Array.isArray(raw.points) ? raw.points : undefined;
+  const ptsArePercent = Boolean(
+    rawPts?.some((pt) => Array.isArray(pt) && (Number(pt[0]) > 1 || Number(pt[1]) > 1)),
+  );
+  const points = rawPts
+    ? (rawPts
+        .filter((pt): pt is [unknown, unknown] => Array.isArray(pt) && pt.length >= 2)
+        .map(([px, py]) => [
+          ptsArePercent ? Number(px) / 100 : Number(px),
+          ptsArePercent ? Number(py) / 100 : Number(py),
+        ]) as Array<[number, number]>)
+    : undefined;
+  const candidate: ClipMask = {
+    type: maskType,
+    x: normCoord(raw.x) ?? 0.15,
+    y: normCoord(raw.y) ?? 0.15,
+    width: normCoord(raw.width) ?? 0.7,
+    height: normCoord(raw.height) ?? 0.7,
+    ...(normCoord(raw.feather, 0.5) !== undefined ? { feather: normCoord(raw.feather, 0.5) } : {}),
+    ...(normCoord(raw.cornerRadius, 0.5) !== undefined ? { cornerRadius: normCoord(raw.cornerRadius, 0.5) } : {}),
+    ...(points ? { points } : {}),
+    ...(typeof raw.invert === 'boolean' ? { invert: raw.invert } : {}),
+    ...(typeof raw.maskSrc === 'string' ? { maskSrc: raw.maskSrc } : {}),
+    ...(typeof raw.maskAssetId === 'string' ? { maskAssetId: raw.maskAssetId } : {}),
+    ...(raw.maskChannel === 'luminance' || raw.maskChannel === 'alpha' ? { maskChannel: raw.maskChannel } : {}),
+  };
+  return normalizeClipMask(candidate) ?? candidate;
+}
+
+export function expandItemProps(
+  kind: TimelineItemKind,
+  rawProps: Record<string, unknown>,
+  existingProps?: Record<string, unknown>,
+): Record<string, unknown> {
+  let merged: Record<string, unknown> = { ...(existingProps ?? {}), ...rawProps };
+
+  // Expand textStylePreset defaults cleanly when specified
+  if (kind === 'text' && typeof rawProps.textStylePreset === 'string') {
+    const preset = TEXT_STYLE_PRESETS.find((p) => p.id === rawProps.textStylePreset);
+    if (preset) {
+      merged = { ...(existingProps ?? {}), ...preset.patch, ...rawProps };
+    }
+  }
+  if (kind === 'text' && typeof rawProps.backgroundColor === 'string' && rawProps.backgroundOpacity === undefined && merged.backgroundOpacity === undefined) {
+    merged.backgroundOpacity = 100;
+  }
+
+  // Expand paperPreset defaults for solid layers
+  if (kind === 'solid' && typeof rawProps.paperPreset === 'string') {
+    const preset = PAPER_BACKGROUND_PRESETS.find((p) => p.id === rawProps.paperPreset);
+    if (preset) {
+      merged = {
+        ...(existingProps ?? {}),
+        paperCenterColor: preset.colors[0],
+        paperMidColor: preset.colors[1],
+        paperEdgeColor: preset.colors[2],
+        paperLineColor: preset.lineColor,
+        paperGrain: preset.defaultGrain,
+        paperVignette: preset.defaultVignette,
+        paperAccentLine: preset.defaultAccentLine,
+        ...rawProps,
+      };
+    }
+  }
+
+  // Expand layerShadowPreset
+  if (typeof rawProps.layerShadowPreset === 'string') {
+    const preset = LAYER_SHADOW_PRESETS[rawProps.layerShadowPreset as keyof typeof LAYER_SHADOW_PRESETS];
+    if (preset) {
+      merged = { ...(existingProps ?? {}), ...preset.patch, ...rawProps };
+    }
+  }
+
+  // Expand shape defaults
+  if (kind === 'shape' && typeof merged.shapeKind === 'string') {
+    const def = VECTOR_SHAPE_DEFAULTS[merged.shapeKind as VectorShapeKind];
+    if (def) {
+      merged = { ...def, ...merged };
+    }
+  }
+
+  return merged;
+}
+
+export function buildEffectInstance(
+  doc: ProjectDoc,
+  assetId: string,
+  propertyOverrides?: Record<string, unknown>,
+): ClipEffect {
+  const builtin = FX_CATALOG[assetId] ?? LUT_CATALOG[assetId];
+  const custom = doc.customShaders?.[assetId];
+  if (!builtin && !custom) {
+    throw new Error(`未知特效或 LUT ID "${assetId}"。可通过 browse_library(category="fx"|"luts") 查询。`);
+  }
+  const overrides: Record<string, number | number[]> = {};
+  if (propertyOverrides) {
+    for (const [k, v] of Object.entries(propertyOverrides)) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        overrides[k] = v;
+      } else if (Array.isArray(v) && v.every((n) => typeof n === 'number')) {
+        overrides[k] = v as number[];
+      }
+    }
+  }
+  return {
+    id: `fx-${randomUUID().slice(0, 8)}`,
+    assetId,
+    ...(Object.keys(overrides).length ? { overrides } : {}),
+  };
+}
+
+export function buildTransitionRecord(
+  doc: ProjectDoc,
+  timeline: TimelineDoc,
+  raw: Record<string, unknown>,
+): TransitionItem {
+  const incomingItemId = resolveItemByIdOrPrefix(
+    timeline,
+    typeof raw.incomingItemId === 'string' ? raw.incomingItemId : undefined,
+  );
+  const trackItems = Object.values(timeline.items)
+    .filter((it) => it.track === incomingItemId.track && it.id !== incomingItemId.id)
+    .sort((a, b) => a.startFrame - b.startFrame);
+
+  const outgoingItem =
+    typeof raw.outgoingItemId === 'string'
+      ? resolveItemByIdOrPrefix(timeline, raw.outgoingItemId)
+      : [...trackItems]
+          .reverse()
+          .find((it) => it.startFrame + it.durationInFrames <= incomingItemId.startFrame + 2) ?? trackItems[0];
+
+  if (!outgoingItem) {
+    throw new Error(`找不到与 "${incomingItemId.id}" 相邻的前序转场片段。`);
+  }
+
+  const rawTypeOrAsset = String(raw.assetId ?? raw.transitionType ?? raw.type ?? 'builtin:tr-cross-dissolve');
+  let transitionType: TransitionType | null = null;
+  let customFrag: string | undefined;
+  let customUniforms: Record<string, number> | undefined;
+  let customLabel: string | undefined;
+
+  if (rawTypeOrAsset.startsWith('custom:')) {
+    const customDef = doc.customShaders?.[rawTypeOrAsset];
+    if (!customDef) throw new Error(`找不到自定义转场 "${rawTypeOrAsset}"。`);
+    transitionType = 'custom-shader';
+    customFrag = customDef.frag;
+    customLabel = customDef.name;
+    if (isRecord(raw.customUniforms)) {
+      customUniforms = {};
+      for (const [k, v] of Object.entries(raw.customUniforms)) {
+        if (typeof v === 'number') customUniforms[k] = v;
+      }
+    }
+  } else {
+    transitionType = parseBuiltinTransitionId(rawTypeOrAsset);
+    if (!transitionType && (TRANSITION_ORDER as readonly string[]).includes(rawTypeOrAsset)) {
+      transitionType = rawTypeOrAsset as TransitionType;
+    }
+    if (!transitionType && (AUDIO_TRANSITION_ORDER as readonly string[]).includes(rawTypeOrAsset)) {
+      transitionType = rawTypeOrAsset as TransitionType;
+    }
+  }
+
+  if (!transitionType) {
+    throw new Error(`不支持的转场类型 "${rawTypeOrAsset}"。`);
+  }
+
+  return {
+    id: `tr-${randomUUID().slice(0, 8)}`,
+    type: transitionType,
+    durationInFrames: Math.max(1, Math.round(Number(raw.durationInFrames ?? Math.round(timeline.fps * 0.5)))),
+    outgoingItemId: outgoingItem.id,
+    incomingItemId: incomingItemId.id,
+    trackId: incomingItemId.track,
+    enabled: raw.enabled !== false,
+    ...(typeof raw.direction === 'string' ? { direction: raw.direction as TransitionDirection } : {}),
+    ...(typeof raw.originX === 'number' ? { originX: raw.originX } : {}),
+    ...(typeof raw.originY === 'number' ? { originY: raw.originY } : {}),
+    ...(typeof raw.lineColor === 'string' ? { lineColor: raw.lineColor } : {}),
+    ...(typeof raw.lineWidthPx === 'number' ? { lineWidthPx: raw.lineWidthPx } : {}),
+    ...(customFrag ? { customFrag } : {}),
+    ...(customUniforms ? { customUniforms } : {}),
+    ...(customLabel ? { customLabel } : {}),
+  };
+}
+
+// ── Captions Authoring ────────────────────────────────────────────────────────
+
+export function applyCaptionsAction(
+  timeline: TimelineDoc,
+  args: Record<string, unknown>,
+): { timeline: TimelineDoc; result: Record<string, unknown> } {
+  const action = String(args.action ?? '').trim();
+  const payload = typeof args.json === 'string'
+    ? (JSON.parse(args.json) as Record<string, unknown>)
+    : isRecord(args.json)
+      ? args.json
+      : {};
+
+  const capTrackRef = (args.captionTrackId ?? args.captionsItemId) as string | undefined;
+  const capTrackId = resolveTrackId(timeline, capTrackRef, 'caption');
+  const shouldMirrorLegacyCaptions = capTrackId === 'C1' || !timeline.tracks['C1'];
+
+  const isReadOnlyCaptionAction =
+    action === 'source_list' ||
+    (action === 'template' && !args.templatePreset && !args.preset) ||
+    (action === 'track' && args.list === true);
+  if (!isReadOnlyCaptionAction && timeline.tracks[capTrackId]?.locked === true) {
+    throw new Error('该轨道已锁定，无法修改或放置片段');
+  }
+
+  const ensureTrack = (tl: TimelineDoc, tid: string) => {
+    if (!tl.tracks[tid] || !tl.trackOrder.includes(tid)) {
+      throw new Error(`Track not found: 找不到字幕轨道 "${tid}"。`);
+    }
+    if (!tl.tracks[tid]!.captions) {
+      tl.tracks[tid]!.captions =
+        tid === 'C1' && tl.captions ? structuredClone(tl.captions) : { ...DEFAULT_CAPTIONS_DATA };
+    }
+    return tl.tracks[tid]!.captions!;
+  };
+
+  if (action === 'hide_overlay') {
+    timeline.captionsHidden = true;
+    return { timeline, result: { ok: true, captionsHidden: true } };
+  }
+  if (action === 'show_overlay') {
+    timeline.captionsHidden = false;
+    return { timeline, result: { ok: true, captionsHidden: false } };
+  }
+  if (action === 'template' && !args.templatePreset && !args.preset) {
+    return {
+      timeline,
+      result: {
+        ok: true,
+        templates: CAPTION_STYLES.map((s) => ({ id: s.id, label: s.label, labelZh: s.labelZh, hint: s.hint })),
+      },
+    };
+  }
+
+  const caps = ensureTrack(timeline, capTrackId);
+
+  switch (action) {
+    case 'enable': {
+      caps.enabled = true;
+      const preset = (args.preset ?? args.templatePreset) as string | undefined;
+      if (preset && preset !== 'auto' && CAPTION_STYLES.some((s) => s.id === preset)) {
+        caps.template = preset as CaptionTemplate;
+      }
+      if (!caps.sourceMode && !caps.sourceItemId && !caps.words?.length) {
+        caps.sourceMode = 'timeline';
+      }
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, captionTrackId: capTrackId, captions: caps } };
+    }
+    case 'disable': {
+      caps.enabled = false;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, captionTrackId: capTrackId, enabled: false } };
+    }
+    case 'template': {
+      const preset = String(args.templatePreset ?? args.preset ?? '').trim();
+      if (!CAPTION_STYLES.some((s) => s.id === preset)) {
+        throw new Error(`未知字幕模板 "${preset}"。`);
+      }
+      caps.template = preset as CaptionTemplate;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, template: caps.template } };
+    }
+    case 'animation': {
+      const motion = String(args.motionPreset ?? payload.motionPreset ?? 'none') as CaptionMotionPreset;
+      if (!CAPTION_MOTION_OPTIONS.some((m) => m.id === motion)) {
+        throw new Error(`未知字幕动效 "${motion}"。`);
+      }
+      caps.motionPreset = motion;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, motionPreset: motion } };
+    }
+    case 'style': {
+      const override: CaptionStyleOverride = { ...(caps.styleOverride ?? {}) };
+      const mapFields: Array<[string, keyof CaptionStyleOverride]> = [
+        ['font', 'fontFamily'],
+        ['fontFamily', 'fontFamily'],
+        ['fontAssetId', 'fontAssetId'],
+        ['color', 'color'],
+        ['weight', 'fontWeight'],
+        ['fontWeight', 'fontWeight'],
+        ['fontStyle', 'fontStyle'],
+        ['textAlign', 'textAlign'],
+        ['align', 'textAlign'],
+        ['underline', 'underline'],
+        ['strike', 'strike'],
+        ['letterSpacing', 'letterSpacing'],
+        ['lineHeight', 'lineHeight'],
+        ['strokeColor', 'strokeColor'],
+        ['strokeWidth', 'strokeWidth'],
+        ['strokeOpacity', 'strokeOpacity'],
+        ['highlightColor', 'highlightColor'],
+        ['highlightBackground', 'highlightBackground'],
+        ['background', 'background'],
+        ['backgroundColor', 'background'],
+        ['backgroundOpacity', 'backgroundOpacity'],
+        ['borderRadius', 'boxBorderRadius'],
+        ['boxBorderRadius', 'boxBorderRadius'],
+        ['textTransform', 'textTransform'],
+        ['displayMode', 'displayMode'],
+        ['wordsPerPage', 'wordsPerPage'],
+        ['wholeLine', 'wholeLine'],
+      ];
+      for (const [srcK, dstK] of mapFields) {
+        if (payload[srcK] !== undefined) {
+          (override as Record<string, unknown>)[dstK] = payload[srcK];
+        }
+      }
+      const rawSize = payload.sizePx ?? payload.fontSize ?? payload.fontSizeRatio;
+      if (typeof rawSize === 'number' && Number.isFinite(rawSize)) {
+        override.fontSize = rawSize > 2 ? rawSize / Math.max(1, timeline.height) : rawSize;
+      }
+      if (payload.pacing === 'word' || payload.pacing === 'phrase') {
+        caps.pacing = payload.pacing;
+      }
+      caps.styleOverride = override;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, styleOverride: override, pacing: caps.pacing } };
+    }
+    case 'layout': {
+      const layout: CaptionLayout = { ...(caps.layout ?? {}) };
+      if (typeof payload.preset === 'string') layout.anchor = payload.preset as CaptionLayout['anchor'];
+      if (typeof payload.anchor === 'string') layout.anchor = payload.anchor as CaptionLayout['anchor'];
+      for (const k of ['offsetXRatio', 'offsetYRatio', 'widthRatio', 'scale', 'rotation', 'opacity'] as const) {
+        if (typeof payload[k] === 'number') layout[k] = payload[k] as number;
+      }
+      if (isRecord(payload.transforms)) {
+        for (const k of ['scale', 'rotation', 'opacity'] as const) {
+          if (typeof payload.transforms[k] === 'number') layout[k] = payload.transforms[k] as number;
+        }
+      }
+      caps.layout = layout;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, layout } };
+    }
+    case 'cue_add': {
+      caps.enabled = true;
+      const list = Array.isArray(payload.cues) ? payload.cues : [payload];
+      const words = [...(caps.words ?? [])];
+      const added: TranscriptWord[] = [];
+      for (const entry of list) {
+        if (!isRecord(entry) || typeof entry.text !== 'string') continue;
+        const start = Math.max(0, Math.round(Number(entry.startMs ?? 0)));
+        const end = Math.max(start + 100, Math.round(Number(entry.endMs ?? start + 2000)));
+        const cue: TranscriptWord = {
+          id: `cue-${randomUUID().slice(0, 8)}`,
+          text: entry.text,
+          start,
+          end,
+        };
+        words.push(cue);
+        added.push(cue);
+      }
+      words.sort((a, b) => a.start - b.start || a.end - b.end);
+      caps.words = words;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, captionTrackId: capTrackId, addedCount: added.length, totalCues: words.length, added } };
+    }
+    case 'cue_update': {
+      const updates = Array.isArray(payload.cues) ? payload.cues : [payload];
+      const words = [...(caps.words ?? [])];
+      let updatedCount = 0;
+      for (const upd of updates) {
+        if (!isRecord(upd)) continue;
+        let idx = typeof upd.cueId === 'string' ? words.findIndex((w) => w.id === upd.cueId) : -1;
+        if (idx < 0 && typeof upd.index === 'number') {
+          idx = upd.index;
+        }
+        if (idx < 0 || idx >= words.length) continue;
+        const cur = words[idx]!;
+        words[idx] = {
+          ...cur,
+          ...(typeof upd.text === 'string' ? { text: upd.text } : {}),
+          ...(typeof upd.startMs === 'number' ? { start: Math.max(0, Math.round(upd.startMs)) } : {}),
+          ...(typeof upd.endMs === 'number' ? { end: Math.max(0, Math.round(upd.endMs)) } : {}),
+        };
+        updatedCount += 1;
+      }
+      words.sort((a, b) => a.start - b.start || a.end - b.end);
+      caps.words = words;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, captionTrackId: capTrackId, updatedCount, totalCues: words.length } };
+    }
+    case 'cue_timing': {
+      const updates = Array.isArray(payload.cues) ? payload.cues : [{ ...args, ...payload }];
+      const words = [...(caps.words ?? [])];
+      const minDurMs = Math.max(40, Math.round((2 / Math.max(1, timeline.fps)) * 1000));
+      let updatedCount = 0;
+      for (const upd of updates) {
+        if (!isRecord(upd)) continue;
+        const cueId = typeof upd.cueId === 'string' ? upd.cueId : undefined;
+        const index = typeof upd.index === 'number' ? upd.index : -1;
+        const idx = cueId ? words.findIndex((w) => w.id === cueId) : index;
+        if (idx < 0 || idx >= words.length) continue;
+        const cur = words[idx]!;
+        const rawStart = upd.startMs ?? upd.start;
+        const rawEnd = upd.endMs ?? upd.end;
+        const nextStart = typeof rawStart === 'number' && Number.isFinite(rawStart) ? Math.max(0, Math.round(rawStart)) : cur.start;
+        const nextEnd =
+          typeof rawEnd === 'number' && Number.isFinite(rawEnd)
+            ? Math.max(nextStart + minDurMs, Math.round(rawEnd))
+            : Math.max(nextStart + minDurMs, cur.end);
+        words[idx] = { ...cur, start: nextStart, end: nextEnd };
+        updatedCount += 1;
+      }
+      words.sort((a, b) => a.start - b.start || a.end - b.end);
+      caps.words = words;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, captionTrackId: capTrackId, updatedCount, totalCues: words.length, cues: words } };
+    }
+    case 'cue_split': {
+      const words = [...(caps.words ?? [])];
+      const cueId = typeof (payload.cueId ?? args.cueId) === 'string' ? String(payload.cueId ?? args.cueId) : undefined;
+      const index = typeof (payload.index ?? args.index) === 'number' ? Number(payload.index ?? args.index) : -1;
+      const idx = cueId ? words.findIndex((w) => w.id === cueId) : index;
+      if (idx < 0 || idx >= words.length) {
+        throw new Error('找不到要切分的字幕块。');
+      }
+      const cur = words[idx]!;
+      const minHalfMs = Math.max(20, Math.round((1 / Math.max(1, timeline.fps)) * 1000));
+      if (cur.end - cur.start < minHalfMs * 2) {
+        throw new Error('字幕块时长太短，无法切分。');
+      }
+      const rawSplitMs = payload.splitMs ?? args.splitMs;
+      const splitMs =
+        typeof rawSplitMs === 'number' && Number.isFinite(rawSplitMs)
+          ? Math.max(cur.start + minHalfMs, Math.min(cur.end - minHalfMs, Math.round(rawSplitMs)))
+          : Math.round((cur.start + cur.end) / 2);
+
+      let leftText = cur.text;
+      let rightText = cur.text;
+      if (cur.text.length >= 2) {
+        const rawCharIdx = payload.splitCharIndex ?? args.splitCharIndex;
+        const ratio = (splitMs - cur.start) / Math.max(1, cur.end - cur.start);
+        const charIdx =
+          typeof rawCharIdx === 'number' && Number.isFinite(rawCharIdx)
+            ? Math.max(1, Math.min(cur.text.length - 1, Math.round(rawCharIdx)))
+            : Math.max(1, Math.min(cur.text.length - 1, Math.round(cur.text.length * ratio)));
+        leftText = cur.text.slice(0, charIdx).trim() || cur.text;
+        rightText = cur.text.slice(charIdx).trim() || cur.text;
+      }
+
+      const leftCue: TranscriptWord = { ...cur, text: leftText, end: splitMs };
+      const rightCue: TranscriptWord = {
+        ...cur,
+        id: `cue-${randomUUID().slice(0, 8)}`,
+        text: rightText,
+        start: splitMs,
+        end: cur.end,
+      };
+      words.splice(idx, 1, leftCue, rightCue);
+      caps.words = words;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return {
+        timeline,
+        result: { ok: true, captionTrackId: capTrackId, leftCue, rightCue, totalCues: words.length },
+      };
+    }
+    case 'cue_merge': {
+      const words = [...(caps.words ?? [])];
+      const rawIds = Array.isArray(payload.cueIds)
+        ? payload.cueIds.map(String)
+        : Array.isArray(args.cueIds)
+          ? args.cueIds.map(String)
+          : null;
+      let indices: number[] = [];
+      if (rawIds && rawIds.length > 0) {
+        const idSet = new Set(rawIds);
+        indices = words
+          .map((w, i) => (w.id && idSet.has(w.id) ? i : -1))
+          .filter((i) => i >= 0);
+      } else {
+        const cueId = typeof (payload.cueId ?? args.cueId) === 'string' ? String(payload.cueId ?? args.cueId) : undefined;
+        const baseIdx = cueId
+          ? words.findIndex((w) => w.id === cueId)
+          : typeof (payload.index ?? args.index) === 'number'
+            ? Number(payload.index ?? args.index)
+            : -1;
+        if (baseIdx >= 0 && baseIdx + 1 < words.length) {
+          indices = [baseIdx, baseIdx + 1];
+        }
+      }
+      indices = [...new Set(indices)].sort((a, b) => a - b);
+      if (indices.length < 2) {
+        throw new Error('至少需要两条字幕块才能合并。');
+      }
+      const selected = indices.map((i) => words[i]!);
+      let mergedText = '';
+      for (const part of selected) {
+        const t = part.text.trim();
+        if (!t) continue;
+        if (!mergedText) {
+          mergedText = t;
+        } else if (/[\u4e00-\u9fff]$/.test(mergedText) && /^[\u4e00-\u9fff]/.test(t)) {
+          mergedText += t;
+        } else {
+          mergedText += ` ${t}`;
+        }
+      }
+      const mergedCue: TranscriptWord = {
+        ...selected[0]!,
+        id: selected[0]!.id ?? `cue-${randomUUID().slice(0, 8)}`,
+        text: mergedText,
+        start: Math.min(...selected.map((c) => c.start)),
+        end: Math.max(...selected.map((c) => c.end)),
+      };
+      const dropSet = new Set(indices);
+      const nextWords: TranscriptWord[] = [];
+      for (let i = 0; i < words.length; i += 1) {
+        if (i === indices[0]) {
+          nextWords.push(mergedCue);
+        } else if (!dropSet.has(i)) {
+          nextWords.push(words[i]!);
+        }
+      }
+      nextWords.sort((a, b) => a.start - b.start || a.end - b.end);
+      caps.words = nextWords;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return {
+        timeline,
+        result: { ok: true, captionTrackId: capTrackId, mergedCue, totalCues: nextWords.length },
+      };
+    }
+    case 'cue_remove': {
+      let words = [...(caps.words ?? [])];
+      if (payload.clearAll === true) {
+        words = [];
+      } else if (Array.isArray(payload.cueIds)) {
+        const drop = new Set(payload.cueIds.map(String));
+        words = words.filter((w) => !w.id || !drop.has(w.id));
+      } else if (typeof payload.cueId === 'string') {
+        const beforeLen = words.length;
+        words = words.filter((w) => w.id !== payload.cueId);
+        if (
+          words.length === beforeLen &&
+          typeof payload.index === 'number' &&
+          payload.index >= 0 &&
+          payload.index < words.length
+        ) {
+          words.splice(payload.index, 1);
+        }
+      } else if (typeof payload.index === 'number' && payload.index >= 0 && payload.index < words.length) {
+        words.splice(payload.index, 1);
+      }
+      caps.words = words;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, captionTrackId: capTrackId, remainingCues: words.length } };
+    }
+    case 'import_srt': {
+      const srtText = String(payload.srt ?? payload.content ?? args.srtContent ?? args.srt ?? args.content ?? '');
+      const cues = parseSrt(srtText).map((c) => ({ ...c, id: `cue-${randomUUID().slice(0, 8)}` }));
+      const mode = String(payload.mode ?? (payload.createTrack ? 'create_track' : 'replace'));
+      let targetTrack = capTrackId;
+      if (mode === 'create_track') {
+        let num = timeline.trackOrder.filter((id) => trackKindOf(timeline, id) === 'caption').length + 1;
+        while (timeline.tracks[`C${num}`]) num += 1;
+        targetTrack = `C${num}`;
+        timeline.trackOrder.unshift(targetTrack);
+        timeline.itemOrderByTrack[targetTrack] = [];
+        timeline.tracks[targetTrack] = {
+          kind: 'caption',
+          name: String(payload.name ?? targetTrack),
+          captions: { ...DEFAULT_CAPTIONS_DATA, enabled: true, words: cues },
+        };
+      } else {
+        const targetCaps = ensureTrack(timeline, targetTrack);
+        targetCaps.enabled = true;
+        targetCaps.words = mode === 'append_lane' ? [...(targetCaps.words ?? []), ...cues] : cues;
+        if (targetTrack === 'C1' || !timeline.tracks['C1']) {
+          timeline.captions = structuredClone(targetCaps);
+        }
+      }
+      return { timeline, result: { ok: true, captionTrackId: targetTrack, importedCues: cues.length } };
+    }
+    case 'paste_transcript': {
+      const script = String(payload.script ?? payload.text ?? '').trim();
+      const lines = script
+        .split(/\r?\n+/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const totalMs = Math.max(1000, roundSeconds(timelineDurationFrames(timeline), timeline.fps) * 1000);
+      const stepMs = lines.length ? totalMs / lines.length : 1000;
+      const cues: TranscriptWord[] = lines.map((text, idx) => ({
+        id: `cue-${randomUUID().slice(0, 8)}`,
+        text,
+        start: Math.round(idx * stepMs),
+        end: Math.round((idx + 0.92) * stepMs),
+      }));
+      caps.enabled = true;
+      caps.words = cues;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, captionTrackId: capTrackId, cueCount: cues.length } };
+    }
+    case 'source_set':
+    case 'source_add':
+    case 'source_remove':
+    case 'source_list': {
+      if (action === 'source_list') {
+        return { timeline, result: { ok: true, sourceMode: caps.sourceMode, sources: caps.sources ?? [], sourceEntries: caps.sourceEntries ?? [] } };
+      }
+      if (payload.mode === 'timeline') {
+        caps.sourceMode = 'timeline';
+        caps.sources = undefined;
+      } else if (Array.isArray(payload.sources)) {
+        const ids = payload.sources
+          .map((s) => (typeof s === 'string' ? s : isRecord(s) ? String(s.itemId ?? s.trackId ?? '') : ''))
+          .filter(Boolean);
+        if (action === 'source_add') {
+          caps.sources = [...new Set([...(caps.sources ?? []), ...ids])];
+        } else if (action === 'source_remove') {
+          const drop = new Set(ids);
+          caps.sources = (caps.sources ?? []).filter((id) => !drop.has(id));
+        } else {
+          caps.sources = ids;
+        }
+        caps.sourceMode = 'item';
+      }
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, captions: caps } };
+    }
+    case 'display_text': {
+      const overrides = { ...(caps.wordOverrides ?? {}) };
+      if (payload.clearOverrides) {
+        caps.wordOverrides = {};
+      } else if (Array.isArray(payload.overrides)) {
+        for (const entry of payload.overrides) {
+          if (!isRecord(entry)) continue;
+          const idx = typeof entry.wordIndex === 'number' ? entry.wordIndex : 0;
+          if (entry.clear) {
+            delete overrides[idx];
+          } else {
+            overrides[idx] = {
+              ...(typeof entry.wordRef === 'string' ? { wordRef: entry.wordRef } : {}),
+              ...(typeof entry.text === 'string' ? { text: entry.text } : {}),
+              ...(typeof entry.hidden === 'boolean' ? { hidden: entry.hidden } : {}),
+              ...(typeof entry.forcePageBreak === 'boolean' ? { forceBreak: entry.forcePageBreak } : {}),
+            };
+          }
+        }
+        caps.wordOverrides = overrides;
+      }
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, wordOverrides: caps.wordOverrides } };
+    }
+    case 'bilingual':
+    case 'language_mode': {
+      const mode = String(payload.mode ?? 'original');
+      caps.bilingual = mode === 'bilingual';
+      if (typeof payload.languageCode === 'string') caps.translationLang = payload.languageCode;
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, bilingual: caps.bilingual, translationLang: caps.translationLang } };
+    }
+    case 'track': {
+      if (args.list === true) {
+        return {
+          timeline,
+          result: {
+            ok: true,
+            tracks: timeline.trackOrder.map((id, order) => ({ id, order, kind: trackKindOf(timeline, id) })),
+          },
+        };
+      }
+      const tid = resolveTrackId(timeline, typeof args.trackId === 'string' ? args.trackId : undefined);
+      const firstItem = Object.values(timeline.items).find((it) => it.track === tid);
+      if (firstItem) {
+        caps.sourceItemId = firstItem.id;
+        caps.sourceMode = 'item';
+      }
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, sourceItemId: caps.sourceItemId ?? null } };
+    }
+    default: {
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return { timeline, result: { ok: true, action, captions: caps } };
+    }
+  }
+}
+
+// ── Custom Shader Builder & Validator ─────────────────────────────────────────
+
+export function buildAndValidateCustomShader(args: {
+  type: 'effect' | 'transition';
+  prompt?: string;
+  name?: string;
+  frag?: string;
+  properties?: Array<{ key: string; label?: string; default?: number; min?: number; max?: number; step?: number }>;
+}): SerializableFxDef {
+  const prompt = (args.prompt ?? '').trim() || 'Custom shader';
+  const slug = prompt
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 24) || 'shader';
+  const id = args.type === 'transition'
+    ? `custom:tr-${slug}-${randomUUID().slice(0, 4)}`
+    : `custom:fx-${slug}-${randomUUID().slice(0, 4)}`;
+
+  const props = (args.properties ?? []).map((p) => ({
+    key: p.key.replace(/[^a-zA-Z0-9_]/g, '_'),
+    label: p.label ?? p.key,
+    kind: 'number' as const,
+    default: typeof p.default === 'number' ? p.default : 0.5,
+    min: typeof p.min === 'number' ? p.min : 0,
+    max: typeof p.max === 'number' ? p.max : 1,
+    step: typeof p.step === 'number' ? p.step : 0.01,
+    uniform: `u_${p.key.replace(/[^a-zA-Z0-9_]/g, '_')}`,
+  }));
+
+  let frag = args.frag?.trim();
+  if (!frag) {
+    const uniformLines = props.map((p) => `uniform float ${p.uniform};`).join('\n');
+    if (args.type === 'transition') {
+      frag = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 fragColor;
+uniform sampler2D u_outgoing;
+uniform sampler2D u_incoming;
+uniform float u_progress;
+${uniformLines}
+void main() {
+  vec4 a = texture(u_outgoing, v_uv);
+  vec4 b = texture(u_incoming, v_uv);
+  float t = smoothstep(0.0, 1.0, u_progress);
+  fragColor = mix(a, b, t);
+}`;
+    } else {
+      const lower = prompt.toLowerCase();
+      if (lower.includes('rgb') || lower.includes('chromatic') || lower.includes('aberration')) {
+        frag = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 fragColor;
+uniform sampler2D u_input;
+${uniformLines}
+void main() {
+  vec2 off = vec2(0.006, 0.0);
+  float r = texture(u_input, clamp(v_uv + off, 0.0, 1.0)).r;
+  float g = texture(u_input, v_uv).g;
+  float b = texture(u_input, clamp(v_uv - off, 0.0, 1.0)).b;
+  float a = texture(u_input, v_uv).a;
+  fragColor = vec4(r, g, b, a);
+}`;
+      } else {
+        frag = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 fragColor;
+uniform sampler2D u_input;
+${uniformLines}
+void main() {
+  vec4 c = texture(u_input, v_uv);
+  fragColor = c;
+}`;
+      }
+    }
+  }
+
+  if (!frag.includes('void main')) {
+    throw new Error('自定义 GLSL 着色器必须包含 void main() 入口。');
+  }
+  if (args.type === 'effect' && !frag.includes('u_input')) {
+    throw new Error('效果着色器必须采样 uniform sampler2D u_input。');
+  }
+  if (args.type === 'transition' && (!frag.includes('u_outgoing') || !frag.includes('u_incoming'))) {
+    throw new Error('转场着色器必须采样 uniform sampler2D u_outgoing 与 u_incoming。');
+  }
+
+  return {
+    id,
+    name: args.name?.trim() || prompt.slice(0, 40),
+    desc: prompt,
+    frag,
+    props,
+  };
+}
+
+export function sha1Hex(data: Buffer): string {
+  return createHash('sha1').update(data).digest('hex');
+}
+
+export function normalizeWatermarkPatch(
+  existing: Watermark | undefined,
+  patch: Record<string, unknown>,
+): Watermark {
+  const cur = existing ?? { ...DEFAULT_WATERMARK };
+  return {
+    enabled: typeof patch.enabled === 'boolean' ? patch.enabled : cur.enabled,
+    text: typeof patch.text === 'string' ? patch.text : cur.text,
+    position:
+      patch.position === 'tl' || patch.position === 'tr' || patch.position === 'bl' || patch.position === 'br'
+        ? patch.position
+        : cur.position,
+    opacity: typeof patch.opacity === 'number' ? Math.max(0, Math.min(1, patch.opacity)) : cur.opacity,
+    ...(typeof patch.fontSize === 'number'
+      ? { fontSize: Math.max(8, Math.min(200, patch.fontSize)) }
+      : cur.fontSize !== undefined
+        ? { fontSize: cur.fontSize }
+        : {}),
+    ...(typeof patch.color === 'string' ? { color: patch.color } : cur.color !== undefined ? { color: cur.color } : {}),
+  };
+}
+
+export function createMarkerFromArgs(
+  raw: Record<string, unknown>,
+  timeline: TimelineDoc,
+): Marker {
+  const color = String(raw.color ?? 'yellow') as MarkerColor;
+  const scope = raw.scope === 'item' ? 'item' : 'project';
+  let itemId: string | undefined;
+  if (scope === 'item') {
+    itemId = resolveItemByIdOrPrefix(timeline, typeof raw.itemId === 'string' ? raw.itemId : undefined).id;
+  }
+  const fromFrame = Math.max(0, Math.round(Number(raw.fromFrame ?? 0)));
+  const durationFrames = Math.max(0, Math.round(Number(raw.durationFrames ?? 0)));
+  const note = String(raw.note ?? '').trim() || '标记';
+  return {
+    id: `mk-${randomUUID().slice(0, 8)}`,
+    scope,
+    ...(itemId ? { itemId } : {}),
+    fromFrame,
+    durationFrames,
+    note,
+    color,
+  };
+}
+
+export function updateTrackConfig(
+  timeline: TimelineDoc,
+  trackId: string,
+  patch: Record<string, unknown>,
+): TrackConfig {
+  const cur: TrackConfig = { ...(timeline.tracks[trackId] ?? { kind: trackKindOf(timeline, trackId), name: trackId }) };
+  if (typeof patch.name === 'string') cur.name = patch.name;
+  if (typeof patch.hidden === 'boolean') cur.hidden = patch.hidden;
+  if (typeof patch.muted === 'boolean') cur.muted = patch.muted;
+  if (typeof patch.soloed === 'boolean') cur.soloed = patch.soloed;
+  if (typeof patch.locked === 'boolean') cur.locked = patch.locked;
+  if (patch.visualRole === 'text' || patch.visualRole === 'effect') {
+    cur.visualRole = patch.visualRole;
+  } else if (patch.visualRole === null) {
+    delete cur.visualRole;
+  }
+  if (typeof patch.heightPx === 'number' && Number.isFinite(patch.heightPx) && patch.heightPx > 0) {
+    cur.heightPx = Math.max(20, Math.min(400, Math.round(patch.heightPx)));
+  }
+  if (typeof patch.isMain === 'boolean') {
+    cur.isMain = patch.isMain;
+    if (patch.isMain) {
+      for (const [otherId, cfg] of Object.entries(timeline.tracks)) {
+        if (otherId !== trackId && cfg?.isMain) {
+          cfg.isMain = false;
+        }
+      }
+      timeline.interaction = { ...(timeline.interaction ?? {}), mainTrackId: trackId };
+    }
+  }
+  if (patch.role === 'anchor' || patch.role === 'follower') cur.role = patch.role;
+  if (isRecord(patch.audioRouting)) {
+    const ar = { ...(cur.audioRouting ?? {}) };
+    if (typeof patch.audioRouting.gainDb === 'number') ar.gainDb = patch.audioRouting.gainDb;
+    if (typeof patch.audioRouting.duckDepthDb === 'number') ar.duckDepthDb = patch.audioRouting.duckDepthDb;
+    if (typeof patch.audioRouting.duckDb === 'number') ar.duckDepthDb = patch.audioRouting.duckDb;
+    if (typeof patch.audioRouting.duckAttackMs === 'number') ar.duckAttackMs = patch.audioRouting.duckAttackMs;
+    if (typeof patch.audioRouting.duckReleaseMs === 'number') ar.duckReleaseMs = patch.audioRouting.duckReleaseMs;
+    if (typeof patch.audioRouting.duckByTrack === 'string') {
+      ar.duckByTrack = resolveTrackId(timeline, patch.audioRouting.duckByTrack);
+    } else if (patch.audioRouting.duckByTrack === null) {
+      delete ar.duckByTrack;
+    }
+    cur.audioRouting = ar;
+  }
+  timeline.tracks[trackId] = cur;
+  return cur;
+}
+
+export function detectTimelineCycle(
+  doc: ProjectDoc,
+  parentTimelineId: string,
+  childTimelineId: string,
+): boolean {
+  if (parentTimelineId === childTimelineId) return true;
+  const visited = new Set<string>();
+  const stack = [childTimelineId];
+  while (stack.length > 0) {
+    const curId = stack.pop()!;
+    if (curId === parentTimelineId) return true;
+    if (visited.has(curId)) continue;
+    visited.add(curId);
+    const tl = doc.timelines[curId];
+    if (!tl) continue;
+    for (const item of Object.values(tl.items)) {
+      if (item.kind === 'sequence' && item.timelineId) {
+        stack.push(item.timelineId);
+      }
+    }
+  }
+  return false;
+}
+
+export {
+  ASPECT_PRESETS,
+  CAMERA_PRESETS,
+  EXPLAINER_TEMPLATE_CATALOG,
+  EXPLAINER_THEMES,
+  scaleItemKeyframes,
+  splitItemKeyframes,
+  splitPictureAnimationProps,
+  createDefaultTimelineDoc,
+  normalizeTimelineDoc,
+  timelineDurationFrames,
+  trackKindOf,
+};
+export type { ZoomEffect, ZoomShape };
