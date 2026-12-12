@@ -28,6 +28,7 @@ import type {
 } from '../../server/HeadlessExportRunner';
 import { useT } from '../i18n/locale';
 import type { VerifyExportResult } from '../types';
+import { formatExportFallbackReason } from '../utils/fallbackCopy';
 import { formatBytes } from '../utils/format';
 import { ExportHistoryModal } from './ExportHistoryModal';
 
@@ -1416,11 +1417,6 @@ export function ExportModal({
                         : tt('画面合成: 显卡加速就绪', 'Renderer: Graphics Ready')}
                     </span>
                   )}
-                  {jobState.fallbackReason?.startsWith('cpu-assist') && (
-                    <span title={jobState.fallbackReason}>
-                      {tt('部分画面由处理器补算（其余仍为显卡）', 'Some layers CPU-assisted (rest on GPU)')}
-                    </span>
-                  )}
                   {jobState.videoCodecUsed && (
                     <span>
                       {jobState.hwEncodeUsed
@@ -1436,6 +1432,95 @@ export function ExportModal({
                     </span>
                   ) : null}
                 </div>
+                {jobState.renderBackend === 'cpu-fallback' && (
+                  <div
+                    role="alert"
+                    style={{
+                      marginTop: 8,
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      border: '1px solid rgba(245, 158, 11, 0.55)',
+                      background: 'rgba(245, 158, 11, 0.14)',
+                      color: 'var(--text-primary)',
+                      fontSize: 12,
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 8,
+                    }}
+                  >
+                    <AlertTriangle size={15} style={{ flexShrink: 0, marginTop: 2, color: '#f59e0b' }} />
+                    <div>
+                      <div style={{ fontWeight: 600 }}>
+                        {tt('已降级为处理器兼容模式（导出速度会变慢）', 'Degraded to processor compatibility mode (export will be slower)')}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                        {tt('降级原因：', 'Reason: ')}
+                        {tt(
+                          formatExportFallbackReason(jobState.fallbackReason, 'zh'),
+                          formatExportFallbackReason(jobState.fallbackReason, 'en'),
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+                {jobState.renderBackend !== 'cpu-fallback' && jobState.fallbackReason?.startsWith('cpu-assist') && (
+                  <div
+                    role="status"
+                    style={{
+                      marginTop: 8,
+                      padding: '7px 10px',
+                      borderRadius: 6,
+                      border: '1px solid rgba(245, 158, 11, 0.42)',
+                      background: 'rgba(245, 158, 11, 0.1)',
+                      color: 'var(--text-primary)',
+                      fontSize: 12,
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      gap: 8,
+                    }}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2, color: '#f59e0b' }} />
+                    <div>
+                      <div style={{ fontWeight: 600 }}>
+                        {tt('部分画面由处理器补算，其余全程保持显卡加速', 'Some layers assisted by processor; the rest stayed on graphics hardware')}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                        {tt(
+                          formatExportFallbackReason(jobState.fallbackReason, 'zh'),
+                          formatExportFallbackReason(jobState.fallbackReason, 'en'),
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+                {jobState.videoCodecUsed &&
+                  jobState.hwEncodeUsed === false &&
+                  (jobState.videoCodecUsed.includes('264') ||
+                    jobState.videoCodecUsed.includes('265') ||
+                    jobState.videoCodecUsed.includes('hevc')) && (
+                    <div
+                      style={{
+                        marginTop: 6,
+                        padding: '6px 10px',
+                        borderRadius: 6,
+                        border: '1px solid rgba(245, 158, 11, 0.35)',
+                        background: 'rgba(245, 158, 11, 0.08)',
+                        fontSize: 11.5,
+                        color: 'var(--text-secondary)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 6,
+                      }}
+                    >
+                      <AlertTriangle size={13} style={{ flexShrink: 0, color: '#f59e0b' }} />
+                      <span>
+                        {tt(
+                          '视频压缩已回退到处理器编码，导出耗时会略微增加',
+                          'Video compression fell back to software encoder; export may take longer',
+                        )}
+                      </span>
+                    </div>
+                  )}
                 {jobState.outputPath && (
                   <div className="zrjd-exp-path" title={jobState.outputPath}>
                     {jobState.outputPath}

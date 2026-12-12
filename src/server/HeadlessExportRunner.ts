@@ -64,6 +64,7 @@ export interface HeadlessExportJobBase {
   readonly forceCpuRender?: boolean;
   readonly simulateGpuFailure?: boolean;
   readonly simulateGpuLayerFailureKinds?: readonly string[];
+  readonly simulateGpuFrameFailureRange?: { readonly startFrame: number; readonly endFrame: number };
   readonly createdAt: string;
 }
 
@@ -135,6 +136,8 @@ export interface HeadlessExportResult {
   readonly kind: 'export' | 'frames';
   readonly renderBackend: 'webgl2' | 'cpu-fallback';
   readonly fallbackReason?: string;
+  readonly warmupCompiledPrograms?: number;
+  readonly warmupWarnings?: readonly string[];
   readonly error?: string;
   readonly startedAt: string;
   readonly finishedAt: string;
@@ -267,6 +270,7 @@ export interface SubmitExportParams {
   readonly forceCpu?: boolean;
   readonly simulateGpuFailure?: boolean;
   readonly simulateGpuLayerFailureKinds?: readonly string[];
+  readonly simulateGpuFrameFailureRange?: { readonly startFrame: number; readonly endFrame: number };
   readonly resolution?: ExportResolution;
   readonly fps?: number;
   readonly videoBitrate?: number;
@@ -303,6 +307,7 @@ export interface RenderFramesParams {
   readonly forceCpu?: boolean;
   readonly simulateGpuFailure?: boolean;
   readonly simulateGpuLayerFailureKinds?: readonly string[];
+  readonly simulateGpuFrameFailureRange?: { readonly startFrame: number; readonly endFrame: number };
   readonly dataDir?: string;
   readonly timeoutMs?: number;
 }
@@ -1343,6 +1348,9 @@ export class HeadlessExportRunner {
       forceCpuRender,
       simulateGpuFailure,
       ...(simulateGpuLayerFailureKinds ? { simulateGpuLayerFailureKinds } : {}),
+      ...(params.simulateGpuFrameFailureRange
+        ? { simulateGpuFrameFailureRange: params.simulateGpuFrameFailureRange }
+        : {}),
       createdAt,
       outputPath,
       format,
@@ -1638,6 +1646,9 @@ export class HeadlessExportRunner {
               params.simulateGpuLayerFailureKinds ?? process.env.ZRJD_SIMULATE_GPU_LAYER_FAILURE,
             ),
           }
+        : {}),
+      ...(params.simulateGpuFrameFailureRange
+        ? { simulateGpuFrameFailureRange: params.simulateGpuFrameFailureRange }
         : {}),
       createdAt: new Date().toISOString(),
       frames,

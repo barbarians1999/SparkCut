@@ -16,7 +16,13 @@ import type {
   UnifiedCompositor,
   VideoDecodePool,
 } from '../core/contracts';
-import type { AspectFit, SerializableFxDef } from '../core/types';
+import type {
+  AspectFit,
+  ClipEffect,
+  SerializableFxDef,
+  TransitionDirection,
+  TransitionType,
+} from '../core/types';
 import { ensureCube, loadBundledCubeLuts, type CubeLut } from './CubeLut';
 import { resolveImageMaskSurface, parseCssColorRgba } from './maskSvg';
 import {
@@ -157,6 +163,25 @@ const PBO_RING_SIZE = 3;
 const MAX_POOLED_NV12_TEXTURES = 16;
 const ASYNC_READBACK_TIMEOUT_MS = 10_000;
 const MAX_UPLOADED_SURFACE_CACHE = 24;
+export interface CompositorWarmupSpec {
+  fxItems?: readonly ClipEffect[];
+  transitions?: readonly {
+    type: TransitionType;
+    direction?: TransitionDirection;
+    customFrag?: string;
+    customUniforms?: Record<string, number>;
+  }[];
+  customShaders?: Record<string, SerializableFxDef>;
+  hasMosaic?: boolean;
+  hasMask?: boolean;
+}
+
+export interface CompositorWarmupResult {
+  compiledPrograms: number;
+  preloadedLuts: number;
+  warnings: string[];
+}
+
 export interface CpuLayerAssist {
   renderLayerContent(
     layer: PlannedLayer,
@@ -1439,13 +1464,19 @@ export class WebGL2Compositor implements UnifiedCompositor {
             ? [plan.captions]
             : [];
       const prefetchedCapSurfs: Array<RgbaSurface | null> = new Array(captionEntries.length).fill(null);
+      let overlayPrefetchError: unknown = null;
       for (let i = 0; i < captionEntries.length; i += 1) {
         const capOverlay = captionEntries[i]!;
         if (capOverlay.enabled && capOverlay.activePages.length > 0) {
           prefetchTasks.push(
-            Promise.resolve(textures.getLayerSurface(capOverlay, width, height)).then((surf) => {
-              prefetchedCapSurfs[i] = surf;
-            }),
+            Promise.resolve(textures.getLayerSurface(capOverlay, width, height)).then(
+              (surf) => {
+                prefetchedCapSurfs[i] = surf;
+              },
+              (err) => {
+                if (overlayPrefetchError === null) overlayPrefetchError = err;
+              },
+            ),
           );
         }
       }
@@ -1454,14 +1485,22 @@ export class WebGL2Compositor implements UnifiedCompositor {
       if (plan.watermark?.enabled && plan.watermark.text) {
         const wmOverlay = plan.watermark;
         prefetchTasks.push(
-          Promise.resolve(textures.getLayerSurface(wmOverlay, width, height)).then((surf) => {
-            prefetchedWmSurf = surf;
-          }),
+          Promise.resolve(textures.getLayerSurface(wmOverlay, width, height)).then(
+            (surf) => {
+              prefetchedWmSurf = surf;
+            },
+            (err) => {
+              if (overlayPrefetchError === null) overlayPrefetchError = err;
+            },
+          ),
         );
       }
 
       if (prefetchTasks.length > 0) {
         await Promise.all(prefetchTasks);
+      }
+      if (overlayPrefetchError !== null) {
+        throw overlayPrefetchError;
       }
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.masterTarget.fb);
@@ -2184,5 +2223,137 @@ export class WebGL2Compositor implements UnifiedCompositor {
     this.gl = null;
     this.canvas = null;
     this.readbackScratch = null;
+  }
+
+  async warmup(spec: CompositorWarmupSpec = {}): Promise<CompositorWarmupResult> {
+    this.assertReady();
+    const preparedKeys = new Set<string>();
+    const warnings: string[] = [];
+    let preloadedLuts = 0;
+
+    const compile = (label: string, frag: string, projective = false) => {
+      try {
+        this.getProgram(frag, projective);
+        preparedKeys.add(`${projective ? 'proj' : 'quad'}:${frag}`);
+      } catch (err) {
+        warnings.push(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    };
+
+    const coreFrags = [
+      ['fit_place', FIT_PLACE_FRAG, false],
+      ['nv12_fit_place', NV12_FIT_PLACE_FRAG, false],
+      ['passthrough', PASSTHROUGH_FRAG, false],
+      ['source_opacity', SOURCE_OPACITY_FRAG, false],
+      ['source_opacity_proj', SOURCE_OPACITY_FRAG, true],
+      ['filters_styling', LAYER_FILTERS_STYLING_FRAG, false],
+      ['blend_composite', BLEND_COMPOSITE_FRAG, false],
+      ['rgba_to_nv12', RGBA_TO_NV12_FRAG, false],
+      ['separable_blur', SEPARABLE_BLUR_FRAG, false],
+      ['y_flip', Y_FLIP_FRAG, false],
+      ['outline_shadow', LAYER_OUTLINE_SHADOW_FRAG, false],
+    ] as const;
+    for (const [label, frag, projective] of coreFrags) {
+      compile(label, frag, projective);
+    }
+    if (spec.hasMask) compile('mask', LAYER_MASK_FRAG, false);
+    if (spec.hasMosaic) compile('mosaic', MOSAIC_REGION_FRAG, false);
+
+    const seenFx = new Set<string>();
+    for (const fx of spec.fxItems ?? []) {
+      const fxKey = `${fx.assetId}|${JSON.stringify(fx.overrides ?? null)}`;
+      if (seenFx.has(fxKey)) continue;
+      seenFx.add(fxKey);
+      try {
+        const def = resolveFxDef(fx.assetId, spec.customShaders);
+        if (def?.cube) {
+          const lut = await ensureCube(def.cube);
+          if (lut) {
+            this.getLutTexture(lut);
+            preloadedLuts += 1;
+          }
+        }
+        const passes = buildFxPasses([fx], 0, spec.customShaders);
+        for (let pi = 0; pi < passes.length; pi += 1) {
+          const pass = passes[pi]!;
+          if (pass.lut3d) {
+            this.getLutTexture(pass.lut3d);
+            preloadedLuts += 1;
+          }
+          compile(`fx:${fx.assetId}#${pi}`, pass.frag, false);
+        }
+      } catch (err) {
+        warnings.push(`fx:${fx.assetId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    const dummyLayer: PlannedLayer = {
+      itemId: 'warmup-dummy',
+      trackId: 'V1',
+      kind: 'solid',
+      zIndex: 0,
+      localFrame: 0,
+      quantizedLocalFrame: 0,
+      transform: {
+        x: 0,
+        y: 0,
+        scaleX: 1,
+        scaleY: 1,
+        rotation: 0,
+        opacity: 1,
+        borderRadius: 0,
+        perspective: 0,
+        rotateX: 0,
+        rotateY: 0,
+        skewX: 0,
+        skewY: 0,
+        blendMode: 'normal',
+        parallax: 1,
+      },
+      filters: {
+        brightness: 1,
+        contrast: 1,
+        saturate: 1,
+        blur: 0,
+      },
+      effects: [],
+    };
+
+    const seenTr = new Set<string>();
+    for (const trSpec of spec.transitions ?? []) {
+      const trKey = `${trSpec.type}|${trSpec.direction ?? ''}|${trSpec.customFrag ?? ''}`;
+      if (seenTr.has(trKey)) continue;
+      seenTr.add(trKey);
+      try {
+        const tr: PlannedTransition = {
+          transitionId: 'warmup-tr',
+          type: trSpec.type,
+          progress: 0.5,
+          outgoingLayer: dummyLayer,
+          incomingLayer: dummyLayer,
+          direction: trSpec.direction,
+          customFrag: trSpec.customFrag,
+          customUniforms: trSpec.customUniforms,
+        };
+        const resolved = resolveTransitionShader(tr, {
+          time: 0,
+          aspect: this.masterWidth / Math.max(1, this.masterHeight),
+          direction: trSpec.direction ?? 'left',
+          width: this.masterWidth,
+          height: this.masterHeight,
+        });
+        compile(`transition:${trSpec.type}`, resolved.frag, false);
+      } catch (err) {
+        warnings.push(
+          `transition:${trSpec.type}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    return {
+      compiledPrograms: preparedKeys.size,
+      preloadedLuts,
+      warnings,
+    };
   }
 }

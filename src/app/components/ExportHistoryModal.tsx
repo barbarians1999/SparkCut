@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { CheckCircle2, Clock, FolderOpen, History, RefreshCw, X, XCircle } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Clock, FolderOpen, History, RefreshCw, X, XCircle } from 'lucide-react';
 import type { ExportJobRecord } from '../../server/HeadlessExportRunner';
 import { useT } from '../i18n/locale';
+import { formatExportFallbackReason } from '../utils/fallbackCopy';
 import { formatBytes, formatShortTime } from '../utils/format';
 
 export interface ExportHistoryModalProps {
@@ -199,12 +200,53 @@ export function ExportHistoryModal({ open, projectId, onClose }: ExportHistoryMo
                           <strong style={{ fontSize: 12.5 }}>{formatCodecLabel(rec)}</strong>
                           <span className="zrjd-badge">{formatStatusLabel(rec.status)}</span>
                           {renderMode && <span className="zrjd-badge">{renderMode}</span>}
-                          {rec.fallbackReason?.startsWith('cpu-assist') && (
-                            <span className="zrjd-badge" title={rec.fallbackReason}>
-                              {tt('部分画面由处理器补算', 'Some layers CPU-assisted')}
+                          {rec.renderBackend === 'cpu-fallback' && (
+                            <span
+                              className="zrjd-badge"
+                              style={{
+                                borderColor: 'rgba(245, 158, 11, 0.55)',
+                                background: 'rgba(245, 158, 11, 0.14)',
+                                color: '#f59e0b',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                              }}
+                            >
+                              <AlertTriangle size={11} />
+                              {tt('已降级为处理器兼容模式', 'Degraded to compatibility mode')}
+                            </span>
+                          )}
+                          {rec.renderBackend !== 'cpu-fallback' && rec.fallbackReason?.startsWith('cpu-assist') && (
+                            <span
+                              className="zrjd-badge"
+                              style={{
+                                borderColor: 'rgba(245, 158, 11, 0.45)',
+                                background: 'rgba(245, 158, 11, 0.1)',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                              }}
+                            >
+                              <AlertTriangle size={11} color="#f59e0b" />
+                              {tt('部分画面由处理器补算', 'Partial processor assist')}
                             </span>
                           )}
                         </div>
+                        {(rec.renderBackend === 'cpu-fallback' || rec.fallbackReason) && (
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: '#d97706',
+                              marginTop: 4,
+                            }}
+                          >
+                            {tt('原因：', 'Reason: ')}
+                            {tt(
+                              formatExportFallbackReason(rec.fallbackReason, 'zh'),
+                              formatExportFallbackReason(rec.fallbackReason, 'en'),
+                            )}
+                          </div>
+                        )}
                         <div
                           style={{
                             fontSize: 11,

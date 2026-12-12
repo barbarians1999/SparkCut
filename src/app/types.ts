@@ -488,6 +488,8 @@ export interface ZrjdExportBridge {
   finishStream: (opts?: {
     renderBackend?: 'webgl2' | 'cpu-fallback';
     fallbackReason?: string;
+    warmupCompiledPrograms?: number;
+    warmupWarnings?: readonly string[];
   }) => Promise<
     | { ok: true; result: HeadlessExportResult }
     | { ok: false; retryFallback: boolean; error: string }

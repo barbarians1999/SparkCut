@@ -630,6 +630,7 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
     sess: ActiveEncodeSession,
     renderBackend: 'webgl2' | 'cpu-fallback',
     fallbackReason?: string,
+    warmupInfo?: { warmupCompiledPrograms?: number; warmupWarnings?: readonly string[] },
   ): Promise<{ ok: true; result: HeadlessExportResult } | { ok: false; retryFallback: boolean; error: string }> => {
     const vJob = job as HeadlessExportJobVideo;
     try {
@@ -668,6 +669,12 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
       kind: 'export',
       renderBackend,
       ...(fallbackReason ? { fallbackReason } : {}),
+      ...(warmupInfo?.warmupCompiledPrograms !== undefined
+        ? { warmupCompiledPrograms: warmupInfo.warmupCompiledPrograms }
+        : {}),
+      ...(warmupInfo?.warmupWarnings && warmupInfo.warmupWarnings.length > 0
+        ? { warmupWarnings: warmupInfo.warmupWarnings }
+        : {}),
       startedAt,
       finishedAt,
       durationMs: Date.now() - startedMs,
@@ -698,6 +705,7 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
     sess: ActiveEncodeSession,
     renderBackend: 'webgl2' | 'cpu-fallback',
     fallbackReason?: string,
+    warmupInfo?: { warmupCompiledPrograms?: number; warmupWarnings?: readonly string[] },
   ): Promise<HeadlessExportResult> => {
     const fJob = job as HeadlessExportJobFrames;
     await sess.streamFinishedPromise;
@@ -712,6 +720,12 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
       kind: 'frames',
       renderBackend,
       ...(fallbackReason ? { fallbackReason } : {}),
+      ...(warmupInfo?.warmupCompiledPrograms !== undefined
+        ? { warmupCompiledPrograms: warmupInfo.warmupCompiledPrograms }
+        : {}),
+      ...(warmupInfo?.warmupWarnings && warmupInfo.warmupWarnings.length > 0
+        ? { warmupWarnings: warmupInfo.warmupWarnings }
+        : {}),
       startedAt,
       finishedAt: new Date().toISOString(),
       durationMs: Date.now() - startedMs,
@@ -1045,7 +1059,12 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
       'zrjd:headless-finish-stream',
       async (
         _ev,
-        payload?: { renderBackend?: 'webgl2' | 'cpu-fallback'; fallbackReason?: string },
+        payload?: {
+          renderBackend?: 'webgl2' | 'cpu-fallback';
+          fallbackReason?: string;
+          warmupCompiledPrograms?: number;
+          warmupWarnings?: readonly string[];
+        },
       ) => {
         endActiveStream();
         const sess = activeSession;
@@ -1054,15 +1073,19 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
         }
         const backend = payload?.renderBackend ?? 'webgl2';
         const reason = payload?.fallbackReason;
+        const warmupInfo = {
+          warmupCompiledPrograms: payload?.warmupCompiledPrograms,
+          warmupWarnings: payload?.warmupWarnings,
+        };
         if (job.kind === 'export') {
-          const fin = await finalizeVideoSession(sess, backend, reason);
+          const fin = await finalizeVideoSession(sess, backend, reason, warmupInfo);
           if (fin.ok) {
             completedViaBrowser = true;
             resolveWorkerDone(fin.result);
           }
           return fin;
         }
-        const framesRes = await finalizeFramesSession(sess, backend, reason);
+        const framesRes = await finalizeFramesSession(sess, backend, reason, warmupInfo);
         completedViaBrowser = true;
         resolveWorkerDone(framesRes);
         return { ok: true, result: framesRes };

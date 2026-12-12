@@ -268,6 +268,8 @@ contextBridge.exposeInMainWorld('zrjdExport', {
   finishStream: async (opts?: {
     renderBackend?: 'webgl2' | 'cpu-fallback';
     fallbackReason?: string;
+    warmupCompiledPrograms?: number;
+    warmupWarnings?: readonly string[];
   }) => {
     await ipcRenderer.invoke('zrjd:headless-end-stream').catch(() => {});
     return ipcRenderer.invoke('zrjd:headless-finish-stream', opts);
