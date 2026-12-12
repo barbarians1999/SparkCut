@@ -416,6 +416,40 @@ function underlineLineProgress(
   return 1 - Math.pow(1 - raw, 3);
 }
 
+export interface TextAnimationState {
+  entrance: number;
+  exit: number;
+  hasContinuousEffects: boolean;
+}
+
+export function computeTextAnimationState(
+  layer: PlannedLayer,
+  fps: number,
+  styleInput?: ReturnType<typeof resolveTextStyle>,
+): TextAnimationState {
+  const props = layer.props ?? {};
+  const style = styleInput ?? resolveTextStyle(props);
+  const localFrame = layer.quantizedLocalFrame;
+  const rawDuration = Number(props.durationInFrames ?? props.sourceDurationInFrames ?? 150);
+  const effectiveDuration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 150;
+  const progress = titleAnimationProgress(
+    localFrame,
+    effectiveDuration,
+    style.entrance === 'none' ? 0 : style.entranceFrames,
+    style.exit === 'none' ? 0 : style.exitFrames,
+  );
+  const hasContinuousEffects =
+    style.strikeAnimated ||
+    style.highlightAnimated ||
+    style.underlineMode !== 'none';
+  void fps;
+  return {
+    entrance: progress.entrance,
+    exit: progress.exit,
+    hasContinuousEffects,
+  };
+}
+
 export function renderTextLayerToContext(
   ctx: Canvas2DContextLike,
   layer: PlannedLayer,
@@ -431,15 +465,7 @@ export function renderTextLayerToContext(
   const fitScale = Math.min(width / dw, height / dh);
 
   const localFrame = layer.quantizedLocalFrame;
-  const rawDuration = Number(props.durationInFrames ?? props.sourceDurationInFrames ?? 150);
-  const effectiveDuration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 150;
-
-  const progress = titleAnimationProgress(
-    localFrame,
-    effectiveDuration,
-    style.entrance === 'none' ? 0 : style.entranceFrames,
-    style.exit === 'none' ? 0 : style.exitFrames,
-  );
+  const progress = computeTextAnimationState(layer, fps, style);
 
   const rawEntranceTracking = style.entrance === 'tracking' ? (1 - progress.entrance) * 24 : 0;
   const rawExitTracking = style.exit === 'tracking' ? (1 - progress.exit) * 24 : 0;

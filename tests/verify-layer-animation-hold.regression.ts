@@ -1,0 +1,271 @@
+// Regression test verifying that animated text, vector shapes, and explainers
+// render byte-identical output once their entrance/draw animation settles (before exit),
+// and that DefaultLayerTextureProvider hits cache across hold frames while still animating
+// entrance and exit frames.
+import { EXPLAINER_TEMPLATE_CATALOG, VECTOR_SHAPE_DEFAULTS } from '../src/core/catalogs';
+import type { PlannedLayer, ResolvedFilters, ResolvedTransform } from '../src/core/contracts';
+import type { TextEntrance } from '../src/core/types';
+import { createSurfaceCanvas } from '../src/layers/canvasBackend';
+import {
+  getExplainerHoldRange,
+  getExplainerSettleFrame,
+  renderExplainerToContext,
+} from '../src/layers/explainers/index';
+import { DefaultLayerTextureProvider } from '../src/layers/LayerTextureProvider';
+import {
+  renderTextLayerToContext,
+  renderVectorShapeToContext,
+  resolveVectorShape,
+} from '../src/layers/textAndShapes';
+import { assert } from './test-helpers';
+
+const W = 320;
+const H = 180;
+const FPS = 30;
+
+function bytesEqual(a: Uint8Array | Uint8ClampedArray, b: Uint8Array | Uint8ClampedArray): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+const DEFAULT_TRANSFORM: ResolvedTransform = {
+  x: 0,
+  y: 0,
+  scaleX: 1,
+  scaleY: 1,
+  rotation: 0,
+  opacity: 1,
+  borderRadius: 0,
+  perspective: 0,
+  rotateX: 0,
+  rotateY: 0,
+  skewX: 0,
+  skewY: 0,
+  blendMode: 'normal',
+  parallax: 1,
+};
+
+const DEFAULT_FILTERS: ResolvedFilters = {
+  brightness: 1,
+  contrast: 1,
+  saturate: 1,
+  blur: 0,
+};
+
+function makeTextLayer(entrance: TextEntrance, frame: number): PlannedLayer {
+  return {
+    itemId: `txt-${entrance}`,
+    trackId: 'V2',
+    kind: 'text',
+    zIndex: 2,
+    localFrame: frame,
+    quantizedLocalFrame: frame,
+    width: 1920,
+    height: 1080,
+    transform: DEFAULT_TRANSFORM,
+    filters: DEFAULT_FILTERS,
+    effects: [],
+    props: {
+      text: '定格缓存测试文字\n第二行测试',
+      fontSize: 64,
+      color: '#f4ecda',
+      entrance,
+      exit: 'fade',
+      entranceFrames: 18,
+      exitFrames: 18,
+      durationInFrames: 150,
+    },
+  };
+}
+
+function makeShapeLayer(frame: number): PlannedLayer {
+  return {
+    itemId: 'shape-path-1',
+    trackId: 'V2',
+    kind: 'shape',
+    zIndex: 2,
+    localFrame: frame,
+    quantizedLocalFrame: frame,
+    width: 1920,
+    height: 1080,
+    transform: DEFAULT_TRANSFORM,
+    filters: DEFAULT_FILTERS,
+    effects: [],
+    props: {
+      shapeKind: 'path',
+      ...VECTOR_SHAPE_DEFAULTS.path,
+      drawStartSec: 0,
+      drawDurationSec: 0.4,
+    },
+  };
+}
+
+async function main(): Promise<void> {
+  const entrances: TextEntrance[] = [
+    'none',
+    'fade',
+    'baseline-up',
+    'stagger-up',
+    'word-stagger',
+    'highlighter',
+    'slide-up',
+    'slide-down',
+    'slide-left',
+    'slide-right',
+    'scale',
+    'typewriter',
+    'wipe',
+    'blur',
+    'spring',
+    'tracking',
+  ];
+
+  // 1. Direct raw Canvas render byte-equality check on hold frames for all 16 TextEntrances
+  console.log('=== [1/4] Verifying byte-identical hold output across all 16 TextEntrances ===');
+  for (const ent of entrances) {
+    const c1 = createSurfaceCanvas(W, H);
+    const c2 = createSurfaceCanvas(W, H);
+    renderTextLayerToContext(c1.ctx, makeTextLayer(ent, 50), W, H, FPS);
+    renderTextLayerToContext(c2.ctx, makeTextLayer(ent, 95), W, H, FPS);
+    assert(
+      bytesEqual(c1.toRgbaSurface().data, c2.toRgbaSurface().data),
+      `Text entrance "${ent}" differed between hold frames 50 and 95`,
+    );
+  }
+  console.log(`PASS: All ${entrances.length} TextEntrances produce identical bytes in hold range.`);
+
+  // 2. Direct raw Canvas render byte-equality check for animated vector shape
+  console.log('=== [2/4] Verifying byte-identical settle output for animated path shape ===');
+  {
+    const c1 = createSurfaceCanvas(W, H);
+    const c2 = createSurfaceCanvas(W, H);
+    const l1 = makeShapeLayer(30);
+    const l2 = makeShapeLayer(90);
+    const shape1 = resolveVectorShape(l1.props)!;
+    const shape2 = resolveVectorShape(l2.props)!;
+    renderVectorShapeToContext(c1.ctx, shape1, W, H, l1.quantizedLocalFrame, FPS);
+    renderVectorShapeToContext(c2.ctx, shape2, W, H, l2.quantizedLocalFrame, FPS);
+    assert(
+      bytesEqual(c1.toRgbaSurface().data, c2.toRgbaSurface().data),
+      'Animated path shape differed after settle frame (30 vs 90)',
+    );
+  }
+
+  // 3. Direct raw Canvas render byte-equality check for all 10 explainers
+  console.log('=== [3/4] Verifying byte-identical hold output across all settled explainers ===');
+  let settledExplainers = 0;
+  for (const kit of EXPLAINER_TEMPLATE_CATALOG) {
+    const baseLayer: PlannedLayer = {
+      itemId: `exp-${kit.id}`,
+      trackId: 'V2',
+      kind: 'motion-graphic',
+      templateId: kit.id,
+      zIndex: 2,
+      localFrame: 0,
+      quantizedLocalFrame: 0,
+      width: 1920,
+      height: 1080,
+      transform: DEFAULT_TRANSFORM,
+      filters: DEFAULT_FILTERS,
+      effects: [],
+      props: {
+        ...kit.defaultProps,
+        themePreset: 'crimson-archive',
+        visualStyle: 'classic',
+        durationInFrames: 300,
+      },
+    };
+    const settle = getExplainerSettleFrame(baseLayer, FPS);
+    const hold = getExplainerHoldRange(baseLayer, FPS);
+    if (settle === null || hold === null) continue;
+    assert(hold.settleFrame <= hold.exitStartFrame, `${kit.id} settle > exitStart`);
+    const fA = Math.min(hold.exitStartFrame, hold.settleFrame + 5);
+    const fB = Math.min(hold.exitStartFrame, hold.settleFrame + 35);
+    assert(fB > fA, `${kit.id} hold window too narrow`);
+    const c1 = createSurfaceCanvas(W, H);
+    const c2 = createSurfaceCanvas(W, H);
+    await renderExplainerToContext(
+      c1.ctx,
+      { ...baseLayer, localFrame: fA, quantizedLocalFrame: fA },
+      W,
+      H,
+      FPS,
+    );
+    await renderExplainerToContext(
+      c2.ctx,
+      { ...baseLayer, localFrame: fB, quantizedLocalFrame: fB },
+      W,
+      H,
+      FPS,
+    );
+    assert(
+      bytesEqual(c1.toRgbaSurface().data, c2.toRgbaSurface().data),
+      `Explainer "${kit.id}" differed between hold frames ${fA} and ${fB}`,
+    );
+    settledExplainers += 1;
+  }
+  assert(settledExplainers === EXPLAINER_TEMPLATE_CATALOG.length, `Expected all 10 explainers to settle, got ${settledExplainers}`);
+  console.log(`PASS: All ${settledExplainers} explainer templates produce identical bytes in hold range.`);
+
+  // 4. DefaultLayerTextureProvider cache hit in hold range & miss in active animation/exit
+  console.log('=== [4/4] Verifying DefaultLayerTextureProvider cache hits in hold & misses in animation ===');
+  const provider = new DefaultLayerTextureProvider({ fps: FPS });
+
+  const tHold1 = await provider.getLayerSurface(makeTextLayer('slide-up', 50), W, H);
+  const tHold2 = await provider.getLayerSurface(makeTextLayer('slide-up', 95), W, H);
+  assert(tHold1 === tHold2, 'Animated text hold frames should return same cached surface');
+
+  const tAnim1 = await provider.getLayerSurface(makeTextLayer('slide-up', 4), W, H);
+  const tAnim2 = await provider.getLayerSurface(makeTextLayer('slide-up', 10), W, H);
+  assert(tAnim1 !== tAnim2, 'Animated text entrance frames must not collide in cache');
+
+  const tExit1 = await provider.getLayerSurface(makeTextLayer('slide-up', 140), W, H);
+  const tExit2 = await provider.getLayerSurface(makeTextLayer('slide-up', 145), W, H);
+  assert(tExit1 !== tExit2, 'Animated text exit frames must not collide in cache');
+
+  const sHold1 = await provider.getLayerSurface(makeShapeLayer(30), W, H);
+  const sHold2 = await provider.getLayerSurface(makeShapeLayer(90), W, H);
+  assert(sHold1 === sHold2, 'Animated shape hold frames should return same cached surface');
+
+  const sAnim1 = await provider.getLayerSurface(makeShapeLayer(2), W, H);
+  const sAnim2 = await provider.getLayerSurface(makeShapeLayer(8), W, H);
+  assert(sAnim1 !== sAnim2, 'Animated shape draw frames must not collide in cache');
+
+  const barKit = EXPLAINER_TEMPLATE_CATALOG.find((k) => k.id === 'zuoren-explainer-bar-chart')!;
+  const makeBar = (f: number): PlannedLayer => ({
+    itemId: 'exp-bar-cache-test',
+    trackId: 'V2',
+    kind: 'motion-graphic',
+    templateId: barKit.id,
+    zIndex: 2,
+    localFrame: f,
+    quantizedLocalFrame: f,
+    width: 1920,
+    height: 1080,
+    transform: DEFAULT_TRANSFORM,
+    filters: DEFAULT_FILTERS,
+    effects: [],
+    props: { ...barKit.defaultProps, durationInFrames: 300 },
+  });
+  const eHold1 = await provider.getLayerSurface(makeBar(120), W, H);
+  const eHold2 = await provider.getLayerSurface(makeBar(200), W, H);
+  assert(eHold1 === eHold2, 'Explainer hold frames should return same cached surface');
+
+  const eAnim1 = await provider.getLayerSurface(makeBar(12), W, H);
+  const eAnim2 = await provider.getLayerSurface(makeBar(20), W, H);
+  assert(eAnim1 !== eAnim2, 'Explainer intro frames must not collide in cache');
+
+  const eExit1 = await provider.getLayerSurface(makeBar(293), W, H);
+  const eExit2 = await provider.getLayerSurface(makeBar(296), W, H);
+  assert(eExit1 !== eExit2, 'Explainer exit frames must not collide in cache');
+
+  console.log('PASS: verify-layer-animation-hold.regression succeeded.');
+}
+
+main().catch((err) => {
+  console.error('verify-layer-animation-hold.regression FAILED:', err);
+  process.exit(1);
+});

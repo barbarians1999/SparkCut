@@ -50,6 +50,7 @@ async function main(): Promise<void> {
     { name: 'verify-export-nv12-pbo-edgecases', bin: process.execPath, args: [tsxCli, 'tests/verify-export-nv12-pbo-edgecases.regression.ts'], timeoutMs: 240_000 },
     { name: 'verify-export-benchmark-short', bin: process.execPath, args: [tsxCli, 'tests/verify-export-benchmark.ts', '--mode', 'short'], timeoutMs: 900_000 },
     { name: 'verify-gpu-partial-cpu-assist', bin: process.execPath, args: [tsxCli, 'tests/verify-gpu-partial-cpu-assist.regression.ts'], timeoutMs: 300_000 },
+    { name: 'verify-layer-animation-hold', bin: process.execPath, args: [tsxCli, 'tests/verify-layer-animation-hold.regression.ts'], timeoutMs: 120_000 },
   ];
 
   const results: StepResult[] = [];

@@ -16,10 +16,15 @@ import {
   describeCaptionOverlayCacheState,
   renderCaptionsOverlayToContext,
 } from './captions';
-import { renderExplainerToContext, resolveExplainerTemplateId } from './explainers/index';
+import {
+  getExplainerHoldRange,
+  renderExplainerToContext,
+  resolveExplainerTemplateId,
+} from './explainers/index';
 import { FontRegistry, sharedFontRegistry } from './FontRegistry';
 import { renderPaperBackgroundToContext } from './paperBackgrounds';
 import {
+  computeTextAnimationState,
   renderSvgLayerToContext,
   renderTextLayerToContext,
   renderVectorShapeToContext,
@@ -97,20 +102,45 @@ function isStaticTextLayer(layer: PlannedLayer): boolean {
   );
 }
 
-function effectiveFrameKeyForLayer(layer: PlannedLayer): number {
+function resolveLayerFps(layer: PlannedLayer, defaultFps: number): number {
+  return typeof layer.props?.fps === 'number' && layer.props.fps > 0
+    ? layer.props.fps
+    : defaultFps;
+}
+
+function effectiveFrameKeyForLayer(layer: PlannedLayer, defaultFps: number): number {
+  const layerFps = resolveLayerFps(layer, defaultFps);
   if (layer.kind === 'solid') {
     const shape = resolveVectorShape(layer.props);
     if (!shape) return 0; // paper backgrounds are static
-    return shape.drawDurationSec > 0 ? layer.quantizedLocalFrame : 0;
+    if (shape.drawDurationSec <= 0) return 0;
+    const settle = Math.ceil((shape.drawStartSec + Math.max(0.05, shape.drawDurationSec)) * layerFps);
+    return layer.quantizedLocalFrame >= settle ? -1 : layer.quantizedLocalFrame;
   }
   if (layer.kind === 'shape') {
     const shape = resolveVectorShape(layer.props);
     if (!shape || shape.drawDurationSec <= 0) return 0;
-    return layer.quantizedLocalFrame;
+    const settle = Math.ceil((shape.drawStartSec + Math.max(0.05, shape.drawDurationSec)) * layerFps);
+    return layer.quantizedLocalFrame >= settle ? -1 : layer.quantizedLocalFrame;
   }
   if (layer.kind === 'svg') return 0;
   if (layer.kind === 'text') {
-    return isStaticTextLayer(layer) ? 0 : layer.quantizedLocalFrame;
+    if (isStaticTextLayer(layer)) return 0;
+    const anim = computeTextAnimationState(layer, layerFps);
+    return anim.entrance >= 1 && anim.exit >= 1 && !anim.hasContinuousEffects
+      ? -1
+      : layer.quantizedLocalFrame;
+  }
+  if (layer.kind === 'motion-graphic') {
+    const hold = getExplainerHoldRange(layer, layerFps);
+    if (
+      hold &&
+      layer.quantizedLocalFrame >= hold.settleFrame &&
+      layer.quantizedLocalFrame <= hold.exitStartFrame
+    ) {
+      return -1;
+    }
+    return layer.quantizedLocalFrame;
   }
   return layer.quantizedLocalFrame;
 }
@@ -196,7 +226,7 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
       const hash = stableHashString(canonicalStringify(state));
       return `cap:${width}x${height}:${hash}`;
     }
-    const frameKey = effectiveFrameKeyForLayer(layer);
+    const frameKey = effectiveFrameKeyForLayer(layer, this.fps);
     const propHash = stableHashString(
       canonicalStringify({
         kind: layer.kind,
