@@ -86,6 +86,10 @@ export interface PreviewTransformOverlayProps {
   playheadFrame: number;
   isPlaying: boolean;
   selectedItemId: string | null;
+  hasActiveSubTarget?: boolean;
+  onClearSubTarget?: () => void;
+  selectedCueId?: string | null;
+  onSelectCue?: (cueId: string | null) => void;
   disabled?: boolean;
   cropMode?: boolean;
   viewportScale?: number;
@@ -176,6 +180,10 @@ export function PreviewTransformOverlay({
   playheadFrame,
   isPlaying,
   selectedItemId,
+  hasActiveSubTarget = false,
+  onClearSubTarget,
+  selectedCueId = null,
+  onSelectCue,
   disabled = false,
   cropMode = false,
   viewportScale = 1,
@@ -233,6 +241,16 @@ export function PreviewTransformOverlay({
     }
     return computeItemGeometry(project, timeline, item, playheadFrame, false);
   }, [isPlaying, playheadFrame, project, selectedItemId, timeline]);
+
+  const selectedCaptionGeom = useMemo(() => {
+    if (isPlaying || !selectedCueId) return null;
+    const hit = findActiveCaptionAtFrame(project, timeline, playheadFrame);
+    if (!hit) return null;
+    const cue = hit.captions.words?.[hit.cueIndex];
+    const cueId = cue?.id ?? `cue-idx-${hit.cueIndex}`;
+    if (cueId !== selectedCueId) return null;
+    return hit.rect;
+  }, [isPlaying, playheadFrame, project, selectedCueId, timeline]);
 
   const rotateHandle = useMemo(() => {
     if (!selectedGeom || cropMode) return null;
@@ -708,6 +726,7 @@ export function PreviewTransformOverlay({
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0 || gestureRef.current) return;
+    onClearSubTarget?.();
     const root = rootRef.current;
     if (!root) return;
     const rect = root.getBoundingClientRect();
@@ -753,9 +772,37 @@ export function PreviewTransformOverlay({
     if (!targetGeom) {
       const rawHits = hitTestCompositionItems(project, timeline, playheadFrame, compPt);
       const hits = onRequestAlphaHitTest ? onRequestAlphaHitTest(compPt, rawHits) : rawHits;
+      const hasForegroundOverlayHit = hits.some(
+        (h) =>
+          h.item.kind === 'text' ||
+          h.item.kind === 'shape' ||
+          h.item.kind === 'motion-graphic' ||
+          h.item.kind === 'svg',
+      );
+      if (!hasForegroundOverlayHit) {
+        const captionHit = findActiveCaptionAtFrame(project, timeline, playheadFrame, compPt);
+        if (captionHit && pointInRect(compPt, captionHit.rect)) {
+          const cueId =
+            captionHit.captions.words?.[captionHit.cueIndex]?.id ??
+            `cue-idx-${captionHit.cueIndex}`;
+          onSelectCue?.(cueId);
+          cycleRef.current = null;
+          const now = Date.now();
+          const prev = lastClickRef.current;
+          const capKey = `cap:${captionHit.trackId}:${captionHit.cueIndex}`;
+          if (prev && prev.targetKey === capKey && now - prev.at <= DOUBLE_CLICK_MS) {
+            lastClickRef.current = null;
+            onOpenInlineTextEdit?.({ kind: 'caption', hit: captionHit });
+          } else {
+            lastClickRef.current = { targetKey: capKey, at: now };
+          }
+          return;
+        }
+      }
       if (hits.length === 0) {
         cycleRef.current = null;
         if (selectedItemId !== null) onSelectItem(null);
+        if (selectedCueId !== null) onSelectCue?.(null);
 
         // Check double-click on caption even when no item hit
         const captionHit = findActiveCaptionAtFrame(project, timeline, playheadFrame, compPt);
@@ -992,19 +1039,39 @@ export function PreviewTransformOverlay({
               points={selectedGeom.corners.map((p) => `${p.x},${p.y}`).join(' ')}
               fill="none"
               stroke="var(--cc-accent, #3b9eff)"
-              strokeWidth={1.5}
+              strokeOpacity={hasActiveSubTarget ? 0.35 : 1}
+              strokeDasharray={hasActiveSubTarget ? '4 4' : undefined}
+              strokeWidth={hasActiveSubTarget ? 1 : 1.5}
               vectorEffect="non-scaling-stroke"
             />
-            <line
-              x1={rotateHandle.stem.x}
-              y1={rotateHandle.stem.y}
-              x2={rotateHandle.handle.x}
-              y2={rotateHandle.handle.y}
-              stroke="var(--cc-accent, #3b9eff)"
-              strokeWidth={1.5}
-              vectorEffect="non-scaling-stroke"
-            />
+            {!hasActiveSubTarget && (
+              <line
+                x1={rotateHandle.stem.x}
+                y1={rotateHandle.stem.y}
+                x2={rotateHandle.handle.x}
+                y2={rotateHandle.handle.y}
+                stroke="var(--cc-accent, #3b9eff)"
+                strokeWidth={1.5}
+                vectorEffect="non-scaling-stroke"
+              />
+            )}
           </>
+        )}
+
+        {selectedCaptionGeom && !cropMode && (
+          <rect
+            data-preview-caption-selection={selectedCueId ?? undefined}
+            x={selectedCaptionGeom.x}
+            y={selectedCaptionGeom.y}
+            width={selectedCaptionGeom.width}
+            height={selectedCaptionGeom.height}
+            rx={4}
+            fill="rgba(191, 90, 242, 0.08)"
+            stroke="var(--cc-track-caption, #bf5af2)"
+            strokeWidth={1.75}
+            strokeDasharray="5 3"
+            vectorEffect="non-scaling-stroke"
+          />
         )}
 
         {selectedGeom && cropMode && cropBoxGeom && (
@@ -1031,7 +1098,7 @@ export function PreviewTransformOverlay({
       </svg>
 
       {/* 8 Scale Grips & Top Rotation Handle (Transform Mode) */}
-      {selectedGeom && rotateHandle && !cropMode && !disabled && (
+      {selectedGeom && rotateHandle && !cropMode && !disabled && !hasActiveSubTarget && (
         <>
           {HANDLE_KEYS.map((key) => {
             const pt = selectedGeom.handles[key];

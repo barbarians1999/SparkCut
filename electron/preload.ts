@@ -205,28 +205,17 @@ contextBridge.exposeInMainWorld('zrjdApi', {
   trackObject: (opts: Record<string, unknown>) =>
     ipcRenderer.invoke('zrjd:track-object', opts),
 
-  // M4 Stale Session Recovery, Built-in AI Assistant, Stock Media & Export Progress/Preflight
+  // M4 Stale Session Recovery & Export Progress/Preflight
   listStaleEditSessions: (projectId?: string) =>
     ipcRenderer.invoke('zrjd:list-stale-sessions', projectId),
   forceReleaseStaleSessions: (projectId?: string) =>
     ipcRenderer.invoke('zrjd:force-release-stale-sessions', projectId),
-  assistantConfigGet: () => ipcRenderer.invoke('zrjd:assistant-config-get'),
-  assistantConfigSet: (patch: Record<string, unknown>) =>
-    ipcRenderer.invoke('zrjd:assistant-config-set', patch),
-  assistantListSkills: () => ipcRenderer.invoke('zrjd:assistant-list-skills'),
-  assistantChat: (
-    messagesOrReq: unknown,
-    projectId?: string,
-    opts?: Record<string, unknown>,
-  ) => ipcRenderer.invoke('zrjd:assistant-chat', messagesOrReq, projectId, opts),
-  stockSearch: (queryOrOpts: unknown, provider?: string, kind?: string) =>
-    ipcRenderer.invoke('zrjd:stock-search', queryOrOpts, provider, kind),
-  stockImport: (urlOrReq: unknown, projectId?: string, opts?: Record<string, unknown>) =>
-    ipcRenderer.invoke('zrjd:stock-import', urlOrReq, projectId, opts),
   getActiveExportJobs: (projectId?: string) =>
     ipcRenderer.invoke('zrjd:get-active-export-jobs', projectId),
   estimateExportPreflight: (params: Record<string, unknown>) =>
     ipcRenderer.invoke('zrjd:estimate-export-preflight', params),
+  saveCanvasSnapshot: (payload: { projectId: string; dataUrl: string; frame?: number }) =>
+    ipcRenderer.invoke('zrjd:save-canvas-snapshot', payload),
   onExportProgress: (callback: (event: Record<string, unknown>) => void) => {
     const listener = (_ev: Electron.IpcRendererEvent, payload: Record<string, unknown>) => {
       callback(payload);

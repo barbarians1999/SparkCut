@@ -112,7 +112,7 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
         discoveryPath: cfg.dataDir
           ? `${cfg.dataDir.replace(/[\\/]$/, '')}/discovery.json`
           : 'discovery.json',
-        cliCommand: 'zrjd',
+        cliCommand: 'scut',
         clients: CLIENT_META.map((c) => ({
           client: c.id,
           status: 'not-configured',
@@ -123,7 +123,7 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
       setInfo({
         endpoint: 'http://127.0.0.1:<port>/mcp',
         discoveryPath: 'discovery.json',
-        cliCommand: 'zrjd',
+        cliCommand: 'scut',
       });
     } finally {
       setLoading(false);
@@ -285,7 +285,30 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
     return <span className="zrjd-badge">{tt('未连接', 'Not Configured')}</span>;
   };
 
-  const cliSample = `zrjd status\nzrjd inspect --project <id>`;
+  const cliSample = `scut status\nscut inspect --project <id>`;
+  const [cliInstalling, setCliInstalling] = useState(false);
+  const [cliResult, setCliResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const handleInstallCliPath = async () => {
+    if (cliInstalling) return;
+    const api = window.zrjdApi as unknown as Record<string, any>;
+    if (typeof api?.installCliPath !== 'function') {
+      setCliResult({
+        ok: false,
+        message: tt('当前环境暂不支持自动安装命令行工具。', 'CLI PATH installation is unavailable here.'),
+      });
+      return;
+    }
+    setCliInstalling(true);
+    try {
+      const res = (await api.installCliPath()) as { ok: boolean; message: string };
+      setCliResult(res);
+      if (res.ok) onToast?.(tt('已成功安装 scut 命令行工具', 'scut CLI installed to PATH'));
+    } catch (err) {
+      setCliResult({ ok: false, message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setCliInstalling(false);
+    }
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
@@ -454,21 +477,24 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600 }}>
             <Terminal size={14} color="var(--accent)" />
-            {tt('命令行工具 (zrjd)', 'Command-Line Tool (zrjd)')}
+            {tt('命令行工具 (scut)', 'Command-Line Tool (scut)')}
           </span>
           <button
             type="button"
-            className="zrjd-btn zrjd-btn-sm"
-            onClick={() => void copyText('cli', cliSample)}
+            className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
+            disabled={cliInstalling}
+            onClick={() => void handleInstallCliPath()}
           >
-            {copiedKey === 'cli' ? <Check size={12} /> : <Copy size={12} />}
-            {tt('复制示例', 'Copy')}
+            <Terminal size={13} />
+            {cliInstalling
+              ? tt('正在安装…', 'Installing…')
+              : tt('一键安装命令行工具', 'Install CLI Tool')}
           </button>
         </div>
         <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
           {tt(
-            '可直接在终端运行 zrjd 自动连接本机窗口，省去复制端口与令牌的步骤：',
-            'Run zrjd in any terminal to auto-connect via discovery.json:',
+            '可直接在终端运行 scut 自动连接本机窗口，省去复制端口与令牌的步骤：',
+            'Run scut in any terminal to auto-connect via discovery.json:',
           )}
         </div>
         <pre
@@ -486,6 +512,11 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
         >
           {cliSample}
         </pre>
+        {cliResult && (
+          <div style={{ fontSize: 11.5, color: cliResult.ok ? 'var(--text-secondary)' : 'var(--danger)' }}>
+            {cliResult.message}
+          </div>
+        )}
       </div>
 
       {/* AI Clients */}

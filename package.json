@@ -1,21 +1,19 @@
 {
   "name": "zuoren-jiandao-2",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.5",
   "description": "SparkCut (星火剪) — Cross-platform local-first video editor with unified GPU compositor and AI MCP/CLI automation.",
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "main": "dist-electron/main.mjs",
   "bin": {
-    "zrjd": "dist-cli/zrjd.mjs",
-    "zrjd2": "dist-cli/zrjd.mjs",
-    "sparkcut": "dist-cli/zrjd.mjs"
+    "scut": "dist-cli/scut.mjs"
   },
   "scripts": {
     "dev": "vite",
     "build:renderer": "vite build",
     "build:electron": "esbuild electron/main.ts --bundle --platform=node --format=esm --packages=external --sourcemap --outfile=dist-electron/main.mjs && esbuild electron/preload.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist-electron/preload.cjs && esbuild src/ai/workers/asrWorker.ts src/ai/workers/rhythmWorker.ts src/ai/workers/semanticWorker.ts src/ai/workers/visionWorker.ts --bundle --platform=node --format=esm --packages=external --sourcemap --outdir=dist-electron/workers --out-extension:.js=.mjs",
-    "build:cli": "esbuild src/cli/zrjd.ts --bundle --platform=node --format=esm --external:electron --banner:js=\"#!/usr/bin/env node\" --outfile=dist-cli/zrjd.mjs",
+    "build:cli": "esbuild src/cli/scut.ts --bundle --platform=node --format=esm --external:electron --banner:js=\"#!/usr/bin/env node\" --outfile=dist-cli/scut.mjs",
     "build": "npm run build:renderer && npm run build:electron && npm run build:cli",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.node.json --noEmit",
     "start": "npm run build:electron && electron dist-electron/main.mjs",

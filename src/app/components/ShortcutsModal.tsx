@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Keyboard, RotateCcw, Search, X } from 'lucide-react';
 import { useT } from '../i18n/locale';
+import { PillSelect } from './ui/PillSelect';
 import {
   SHORTCUT_ACTIONS,
   SHORTCUT_ACTION_BY_ID,
@@ -259,26 +260,22 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
             </div>
 
             {preset === 'custom' && (
-              <select
-                className="zrjd-select"
+              <PillSelect
                 style={{ width: 'auto', height: 40 }}
                 aria-label={tt('自定义基准方案', 'Custom Base Preset')}
                 value={customBase}
-                onChange={(e) => {
+                onChange={(val) => {
                   setRecordingId(null);
-                  resetAll(e.target.value as BuiltinShortcutPreset);
+                  resetAll(val as BuiltinShortcutPreset);
                   void window.zrjdApi?.updateAppSettings
                     ?.({ shortcutPreset: 'custom', customKeymap: getCustomKeymap() })
                     .catch(() => {});
                 }}
-              >
-                <option value="jianying">
-                  {tt('基于剪映方案重置', 'Reset to Jianying')}
-                </option>
-                <option value="premiere">
-                  {tt('基于 Premiere 方案重置', 'Reset to Premiere')}
-                </option>
-              </select>
+                options={[
+                  { value: 'jianying', label: tt('基于剪映方案重置', 'Reset to Jianying') },
+                  { value: 'premiere', label: tt('基于 Premiere 方案重置', 'Reset to Premiere') },
+                ]}
+              />
             )}
           </div>
 

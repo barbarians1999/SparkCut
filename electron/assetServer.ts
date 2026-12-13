@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isNv12Surface } from '../src/core/contracts';
 import type { ProjectDoc } from '../src/core/types';
+import type { AudioAssetCache } from '../src/media/AudioAssetCache';
 import { extractFilmstripSprite } from '../src/media/FilmstripService';
 import type { PreviewQualityMode, ProxyManager } from '../src/media/ProxyManager';
 import type { DualModeVideoDecodePool } from '../src/media/VideoDecodePool';
@@ -66,6 +67,8 @@ export interface LocalAssetServerOptions {
   readonly getQualityMode?: () => PreviewQualityMode;
   readonly fontStore?: AssetServerFontStore | null;
   readonly getFontStore?: () => AssetServerFontStore | null;
+  readonly audioAssetCache?: AudioAssetCache | null;
+  readonly getAudioAssetCache?: () => AudioAssetCache | null;
   readonly cacheDir?: string;
 }
 
@@ -281,6 +284,9 @@ export async function startLocalAssetServer(
 
   const resolveFontStore = (): AssetServerFontStore | null =>
     options.getFontStore?.() ?? options.fontStore ?? null;
+
+  const resolveAudioAssetCache = (): AudioAssetCache | null =>
+    options.getAudioAssetCache?.() ?? options.audioAssetCache ?? null;
 
   const resolveCacheDir = (): string => {
     if (options.cacheDir) return options.cacheDir;
@@ -513,6 +519,86 @@ export async function startLocalAssetServer(
             'Access-Control-Allow-Origin': '*',
           });
           res.end(JSON.stringify(waveform));
+        } catch (err) {
+          if (
+            abortGuard.signal.aborted ||
+            (err instanceof Error && err.name === 'AbortError') ||
+            res.destroyed ||
+            res.writableEnded
+          ) {
+            return;
+          }
+          throw err;
+        } finally {
+          abortGuard.cleanup();
+        }
+        return;
+      }
+
+      if (pathname === '/api/audio-pcm' && req.method === 'GET') {
+        if (!isAuthorized(req, url)) {
+          sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+          return;
+        }
+        const audioCache = resolveAudioAssetCache();
+        if (!audioCache) {
+          sendJson(res, 503, { ok: false, error: 'Audio cache unavailable' });
+          return;
+        }
+        const rawSrc = url.searchParams.get('src') ?? url.searchParams.get('path') ?? '';
+        const srcPath = normalizeLocalFileParam(rawSrc);
+        if (!srcPath) {
+          sendJson(res, 400, { ok: false, error: 'Missing src query parameter' });
+          return;
+        }
+        const srcStat = await stat(srcPath).catch(() => null);
+        if (!srcStat || !srcStat.isFile()) {
+          sendJson(res, 404, { ok: false, error: 'Source file not found' });
+          return;
+        }
+
+        const startSecParam = parseOptionalNumber(url.searchParams.get('startSec'));
+        const durSecParam = parseOptionalNumber(url.searchParams.get('durSec'));
+        const sampleRateParam = parseOptionalNumber(url.searchParams.get('sampleRate'));
+
+        const startSec = startSecParam ?? 0;
+        const durSec = durSecParam ?? 10;
+        const sampleRate = sampleRateParam ?? 48_000;
+
+        if (
+          Number.isNaN(startSec) ||
+          startSec < 0 ||
+          Number.isNaN(durSec) ||
+          durSec <= 0 ||
+          durSec > 120 ||
+          Number.isNaN(sampleRate) ||
+          sampleRate < 8000 ||
+          sampleRate > 192_000
+        ) {
+          sendJson(res, 400, { ok: false, error: 'Invalid audio-pcm query parameters' });
+          return;
+        }
+
+        const abortGuard = attachAbortOnDisconnect(req, res);
+        try {
+          const pcmRes = await audioCache.readPcmWindow(srcPath, startSec, durSec, {
+            sampleRate: Math.round(sampleRate),
+            signal: abortGuard.signal,
+          });
+          if (abortGuard.signal.aborted || res.destroyed || res.writableEnded) return;
+          const header = Buffer.allocUnsafe(16);
+          header.writeUInt32LE(pcmRes.sampleRate >>> 0, 0);
+          header.writeUInt32LE(pcmRes.channels >>> 0, 4);
+          header.writeUInt32LE(pcmRes.frameCount >>> 0, 8);
+          header.writeUInt32LE(0, 12); // flags=0: interleaved pcm_s16le
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': header.length + pcmRes.pcmS16Le.length,
+            'Cache-Control': 'no-store',
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.write(header);
+          res.end(pcmRes.pcmS16Le);
         } catch (err) {
           if (
             abortGuard.signal.aborted ||

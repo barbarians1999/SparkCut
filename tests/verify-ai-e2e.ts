@@ -38,10 +38,10 @@ async function main(): Promise<void> {
   await synthesizeTestMp4(clipPath, { durationSec: 5, width: 1280, height: 720, fps: 30, toneHz: 440 });
   await synthesizeSpeechAndBgmWav(speechPath, bgmPath, 5);
 
-  const cliEntry = path.join(REPO_ROOT, 'dist-cli', 'zrjd.mjs');
+  const cliEntry = path.join(REPO_ROOT, 'dist-cli', 'scut.mjs');
   assert(existsSync(cliEntry), `Built CLI missing at ${cliEntry}. Run npm run build first.`);
 
-  console.log('=== [1/4] Connecting to `zrjd mcp --stdio` via @modelcontextprotocol/sdk ===');
+  console.log('=== [1/4] Connecting to `scut mcp --stdio` via @modelcontextprotocol/sdk ===');
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [cliEntry, 'mcp', '--stdio', '--data-dir', dataDir],
@@ -331,7 +331,7 @@ async function main(): Promise<void> {
     );
     assert(existsSync(mcpFrames[0]!.path), `Missing MCP preview frame: ${mcpFrames[0]!.path}`);
 
-    console.log('=== [2/4] Exercising `zrjd` CLI: inspect, frames --grid, export ===');
+    console.log('=== [2/4] Exercising `scut` CLI: inspect, frames --grid, export ===');
     const inspectRes = await runProcess(process.execPath, [
       cliEntry,
       'inspect',
@@ -341,7 +341,7 @@ async function main(): Promise<void> {
       dataDir,
       '--json',
     ]);
-    assert(inspectRes.exitCode === 0, `zrjd inspect failed: ${inspectRes.stderr}`);
+    assert(inspectRes.exitCode === 0, `scut inspect failed: ${inspectRes.stderr}`);
     const inspectJson = JSON.parse(inspectRes.stdout) as {
       view?: string;
       projectId?: string;
@@ -354,7 +354,7 @@ async function main(): Promise<void> {
         (inspectJson.timeline?.totalItemCount ?? 0) >= 6 &&
         inspectJson.captions?.enabled === true &&
         inspectJson.captions?.cueCount === 2,
-      `Unexpected zrjd inspect output: ${inspectRes.stdout}`,
+      `Unexpected scut inspect output: ${inspectRes.stdout}`,
     );
 
     const framesDir = path.join(workDir, 'cli_frames');
@@ -372,14 +372,14 @@ async function main(): Promise<void> {
       framesDir,
       '--json',
     ]);
-    assert(framesRes.exitCode === 0, `zrjd frames failed: ${framesRes.stderr}`);
+    assert(framesRes.exitCode === 0, `scut frames failed: ${framesRes.stderr}`);
     const framesJson = JSON.parse(framesRes.stdout) as {
       ok?: boolean;
       files?: Array<{ path: string }>;
       gridPath?: string;
     };
-    assert(framesJson.ok === true && (framesJson.files?.length ?? 0) === 4, 'zrjd frames count mismatch');
-    assert(framesJson.gridPath && existsSync(framesJson.gridPath), 'zrjd frames --grid contact sheet missing');
+    assert(framesJson.ok === true && (framesJson.files?.length ?? 0) === 4, 'scut frames count mismatch');
+    assert(framesJson.gridPath && existsSync(framesJson.gridPath), 'scut frames --grid contact sheet missing');
 
     const blockedCliExport = await runProcess(
       process.execPath,
@@ -399,7 +399,7 @@ async function main(): Promise<void> {
     assert(
       blockedCliExport.exitCode !== 0 &&
         `${blockedCliExport.stdout}\n${blockedCliExport.stderr}`.includes('EXPORT_REQUIRES_USER_CONFIRM'),
-      `Expected zrjd export without --confirm-export to fail with EXPORT_REQUIRES_USER_CONFIRM, got exit=${blockedCliExport.exitCode} stdout=${blockedCliExport.stdout} stderr=${blockedCliExport.stderr}`,
+      `Expected scut export without --confirm-export to fail with EXPORT_REQUIRES_USER_CONFIRM, got exit=${blockedCliExport.exitCode} stdout=${blockedCliExport.stdout} stderr=${blockedCliExport.stderr}`,
     );
     assert(!existsSync(exportedMp4), 'Blocked CLI export must not create output MP4');
 
@@ -419,13 +419,13 @@ async function main(): Promise<void> {
       ],
       { timeoutMs: 180_000 },
     );
-    assert(exportRes.exitCode === 0, `zrjd export failed: ${exportRes.stderr}`);
+    assert(exportRes.exitCode === 0, `scut export failed: ${exportRes.stderr}`);
     const exportJson = JSON.parse(exportRes.stdout) as {
       ok?: boolean;
       renderBackend?: string;
       outputPath?: string;
     };
-    assert(exportJson.ok === true && existsSync(exportedMp4), `zrjd export missing MP4: ${exportRes.stdout}`);
+    assert(exportJson.ok === true && existsSync(exportedMp4), `scut export missing MP4: ${exportRes.stdout}`);
     assert(exportJson.renderBackend === 'webgl2', `Expected webgl2 export, got ${exportJson.renderBackend}`);
 
     console.log('=== [3/4] Running MCP `verify_export` & ffprobe check ===');
@@ -450,7 +450,7 @@ async function main(): Promise<void> {
       assert(stats.meanLuma > 5 && stats.stdDevLuma > 5, `Exported frame ${f} looks blank/black`);
     }
 
-    console.log('PASS: verify-ai-e2e completed MCP stdio + zrjd CLI + verify_export + ffprobe checks.');
+    console.log('PASS: verify-ai-e2e completed MCP stdio + scut CLI + verify_export + ffprobe checks.');
   } finally {
     await client.close().catch(() => {});
   }

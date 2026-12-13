@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
-  Bot,
   Check,
   Cpu,
   Download,
@@ -9,31 +8,28 @@ import {
   FolderPlus,
   HardDrive,
   Keyboard,
-  KeyRound,
   Languages,
-  Lock,
   Monitor,
   Moon,
   Palette,
   RefreshCw,
   Settings,
   ShieldCheck,
-  Sparkles,
   Sun,
-  Terminal,
   Trash2,
   Type,
   X,
 } from 'lucide-react';
 import type {
   CapabilityStatus,
-  CliInstallResult,
   DownloadUpdateResult,
   LocalAiCapability,
   ReleaseUpdateInfo,
   UpdateProgressEvent,
 } from '../types';
 import { useT } from '../i18n/locale';
+import { PillSelect } from './ui/PillSelect';
+import { SegmentedTabsContainer, SlideTabPanel } from './ui/SegmentedTabs';
 import { useShortcuts, type ShortcutPreset } from '../shortcuts';
 import {
   SKIN_FAMILIES,
@@ -49,59 +45,8 @@ export type SettingsTab =
   | 'shortcuts'
   | 'proxy'
   | 'fonts'
-  | 'export'
   | 'ai'
-  | 'assistant'
   | 'updates';
-
-type AssistantProviderOption = 'openai' | 'anthropic' | 'gemini' | 'deepseek' | 'custom';
-type StockProviderOption = 'pexels' | 'pixabay' | 'freesound';
-
-interface SanitizedAssistantConfigView {
-  configured: boolean;
-  provider: AssistantProviderOption;
-  baseUrl: string;
-  model: string;
-  maskedKey?: string;
-  storageMode: 'safeStorage' | 'fallback';
-  stockProviders: Record<StockProviderOption, { configured: boolean; maskedKey?: string }>;
-}
-
-const ASSISTANT_PROVIDER_PRESETS: Record<
-  AssistantProviderOption,
-  { labelZh: string; labelEn: string; baseUrl: string; model: string }
-> = {
-  openai: {
-    labelZh: 'OpenAI',
-    labelEn: 'OpenAI',
-    baseUrl: 'https://api.openai.com/v1',
-    model: 'gpt-4o-mini',
-  },
-  anthropic: {
-    labelZh: 'Anthropic (Claude)',
-    labelEn: 'Anthropic (Claude)',
-    baseUrl: 'https://api.anthropic.com/v1',
-    model: 'claude-3-5-sonnet-latest',
-  },
-  gemini: {
-    labelZh: 'Google Gemini',
-    labelEn: 'Google Gemini',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    model: 'gemini-2.5-flash',
-  },
-  deepseek: {
-    labelZh: 'DeepSeek',
-    labelEn: 'DeepSeek',
-    baseUrl: 'https://api.deepseek.com/v1',
-    model: 'deepseek-chat',
-  },
-  custom: {
-    labelZh: '自定义兼容接口',
-    labelEn: 'Custom Compatible',
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    model: 'qwen2.5:14b',
-  },
-};
 
 export interface AppSettingsState {
   skinFamily: SkinFamily;
@@ -111,8 +56,6 @@ export interface AppSettingsState {
   proxyResolution: '720p' | '540p';
   proxyMaxGb: number;
   proxyTtlDays: number;
-  stripPrivacyMetadata: boolean;
-  autoQaAfterExport: boolean;
   disabledAiCapabilities?: LocalAiCapability[];
   updateRepoOverride?: string;
 }
@@ -176,7 +119,6 @@ export function SettingsModal({
   initialTab = 'appearance',
   onClose,
   onOpenShortcuts,
-  onOpenMcpGuide,
   onToast,
 }: SettingsModalProps) {
   const { locale, setLocale, tt } = useT();
@@ -192,8 +134,6 @@ export function SettingsModal({
     proxyResolution: '720p',
     proxyMaxGb: 10,
     proxyTtlDays: 30,
-    stripPrivacyMetadata: true,
-    autoQaAfterExport: false,
   });
   const settingsRef = useRef<AppSettingsState>(settings);
   settingsRef.current = settings;
@@ -208,31 +148,7 @@ export function SettingsModal({
   >({});
   const [aiLoading, setAiLoading] = useState(false);
 
-  const [assistantCfg, setAssistantCfg] = useState<SanitizedAssistantConfigView>({
-    configured: false,
-    provider: 'openai',
-    baseUrl: ASSISTANT_PROVIDER_PRESETS.openai.baseUrl,
-    model: ASSISTANT_PROVIDER_PRESETS.openai.model,
-    storageMode: 'fallback',
-    stockProviders: {
-      pexels: { configured: false },
-      pixabay: { configured: false },
-      freesound: { configured: false },
-    },
-  });
-  const [assistantProvider, setAssistantProvider] = useState<AssistantProviderOption>('openai');
-  const [assistantBaseUrl, setAssistantBaseUrl] = useState(ASSISTANT_PROVIDER_PRESETS.openai.baseUrl);
-  const [assistantModel, setAssistantModel] = useState(ASSISTANT_PROVIDER_PRESETS.openai.model);
-  const [assistantApiKeyInput, setAssistantApiKeyInput] = useState('');
-  const [stockKeyInputs, setStockKeyInputs] = useState<Record<StockProviderOption, string>>({
-    pexels: '',
-    pixabay: '',
-    freesound: '',
-  });
-  const [assistantSaving, setAssistantSaving] = useState(false);
-  const [assistantNotice, setAssistantNotice] = useState<string | null>(null);
-
-  const [appVersion, setAppVersion] = useState('0.1.0');
+  const [appVersion, setAppVersion] = useState('0.1.5');
   const [repoOverrideInput, setRepoOverrideInput] = useState('');
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateDownloading, setUpdateDownloading] = useState(false);
@@ -241,8 +157,6 @@ export function SettingsModal({
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [downloadedUpdate, setDownloadedUpdate] = useState<DownloadUpdateResult | null>(null);
   const [updateNotice, setUpdateNotice] = useState<{ ok: boolean; text: string } | null>(null);
-  const [cliInstalling, setCliInstalling] = useState(false);
-  const [cliResult, setCliResult] = useState<CliInstallResult | null>(null);
 
   useEffect(() => {
     if (open) setTab(initialTab);
@@ -294,37 +208,6 @@ export function SettingsModal({
     }
   }, []);
 
-  const loadAssistantConfig = useCallback(async () => {
-    const api = window.zrjdApi as unknown as Record<string, any>;
-    if (typeof api?.assistantConfigGet !== 'function') return;
-    try {
-      const res = (await api.assistantConfigGet()) as Partial<SanitizedAssistantConfigView> | null;
-      if (!res || typeof res !== 'object') return;
-      const prov: AssistantProviderOption =
-        res.provider && res.provider in ASSISTANT_PROVIDER_PRESETS ? res.provider : 'openai';
-      const presetInfo = ASSISTANT_PROVIDER_PRESETS[prov];
-      const normalized: SanitizedAssistantConfigView = {
-        configured: Boolean(res.configured),
-        provider: prov,
-        baseUrl: typeof res.baseUrl === 'string' && res.baseUrl ? res.baseUrl : presetInfo.baseUrl,
-        model: typeof res.model === 'string' && res.model ? res.model : presetInfo.model,
-        ...(typeof res.maskedKey === 'string' ? { maskedKey: res.maskedKey } : {}),
-        storageMode: res.storageMode === 'safeStorage' ? 'safeStorage' : 'fallback',
-        stockProviders: {
-          pexels: res.stockProviders?.pexels ?? { configured: false },
-          pixabay: res.stockProviders?.pixabay ?? { configured: false },
-          freesound: res.stockProviders?.freesound ?? { configured: false },
-        },
-      };
-      setAssistantCfg(normalized);
-      setAssistantProvider(normalized.provider);
-      setAssistantBaseUrl(normalized.baseUrl);
-      setAssistantModel(normalized.model);
-    } catch {
-      // ignore
-    }
-  }, []);
-
   useEffect(() => {
     if (!open) return;
     const api = window.zrjdApi as unknown as Record<string, any>;
@@ -340,12 +223,6 @@ export function SettingsModal({
               ...(res.proxyResolution ? { proxyResolution: res.proxyResolution } : {}),
               ...(typeof res.proxyMaxGb === 'number' ? { proxyMaxGb: res.proxyMaxGb } : {}),
               ...(typeof res.proxyTtlDays === 'number' ? { proxyTtlDays: res.proxyTtlDays } : {}),
-              ...(typeof res.stripPrivacyMetadata === 'boolean'
-                ? { stripPrivacyMetadata: res.stripPrivacyMetadata }
-                : {}),
-              ...(typeof res.autoQaAfterExport === 'boolean'
-                ? { autoQaAfterExport: res.autoQaAfterExport }
-                : {}),
               ...(Array.isArray(res.disabledAiCapabilities)
                 ? { disabledAiCapabilities: res.disabledAiCapabilities }
                 : {}),
@@ -375,9 +252,7 @@ export function SettingsModal({
     void loadProxyStats();
     void loadFonts();
     void loadAiCapabilities();
-    void loadAssistantConfig();
-    setAssistantNotice(null);
-  }, [open, loadProxyStats, loadFonts, loadAiCapabilities, loadAssistantConfig]);
+  }, [open, loadProxyStats, loadFonts, loadAiCapabilities]);
 
   useEffect(() => {
     if (!open) return;
@@ -489,10 +364,8 @@ export function SettingsModal({
     { id: 'shortcuts', label: tt('快捷键', 'Shortcuts'), icon: Keyboard },
     { id: 'proxy', label: tt('流畅代理与缓存', 'Proxy & Cache'), icon: HardDrive },
     { id: 'fonts', label: tt('本地字体', 'Local Fonts'), icon: Type },
-    { id: 'export', label: tt('导出默认', 'Export Defaults'), icon: Download },
     { id: 'ai', label: tt('本地智能', 'Local AI'), icon: Cpu },
-    { id: 'assistant', label: tt('内置 AI 助手', 'AI Assistant'), icon: Sparkles },
-    { id: 'updates', label: tt('更新与命令行', 'Updates & CLI'), icon: ArrowUpCircle },
+    { id: 'updates', label: tt('软件更新', 'Updates'), icon: ArrowUpCircle },
   ];
 
   const aiCapabilityRows: Array<{
@@ -541,56 +414,6 @@ export function SettingsModal({
     }
     await persistAppSettings({ disabledAiCapabilities: [...current] });
     await loadAiCapabilities();
-  };
-
-  const handleSaveAssistantConfig = async (extraPatch?: {
-    clearApiKey?: boolean;
-    clearStockProvider?: StockProviderOption;
-  }) => {
-    const api = window.zrjdApi as unknown as Record<string, any>;
-    if (typeof api?.assistantConfigSet !== 'function') {
-      setAssistantNotice(
-        tt('当前环境暂未连接密钥加密保存服务。', 'Encrypted configuration service is not connected yet.'),
-      );
-      return;
-    }
-    setAssistantSaving(true);
-    setAssistantNotice(null);
-    try {
-      const stockKeysPatch: Partial<Record<StockProviderOption, string | null>> = {};
-      for (const sp of ['pexels', 'pixabay', 'freesound'] as const) {
-        if (extraPatch?.clearStockProvider === sp) {
-          stockKeysPatch[sp] = null;
-        } else if (stockKeyInputs[sp].trim()) {
-          stockKeysPatch[sp] = stockKeyInputs[sp].trim();
-        }
-      }
-      const patch: Record<string, unknown> = {
-        provider: assistantProvider,
-        baseUrl: assistantBaseUrl.trim(),
-        model: assistantModel.trim(),
-        ...(extraPatch?.clearApiKey
-          ? { clearApiKey: true, apiKey: null }
-          : assistantApiKeyInput.trim()
-            ? { apiKey: assistantApiKeyInput.trim() }
-            : {}),
-        ...(Object.keys(stockKeysPatch).length > 0 ? { stockKeys: stockKeysPatch } : {}),
-      };
-      const updated = (await api.assistantConfigSet(patch)) as SanitizedAssistantConfigView | null;
-      if (updated && typeof updated === 'object') {
-        setAssistantCfg(updated);
-      }
-      // Always clear plaintext secret inputs on save
-      setAssistantApiKeyInput('');
-      setStockKeyInputs({ pexels: '', pixabay: '', freesound: '' });
-      const msg = tt('助手与素材库密钥配置已安全加密保存。', 'Assistant and stock library settings saved securely.');
-      setAssistantNotice(msg);
-      onToast?.(msg);
-    } catch (err) {
-      setAssistantNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setAssistantSaving(false);
-    }
   };
 
   const handleCheckUpdate = async () => {
@@ -690,35 +513,6 @@ export function SettingsModal({
     }
   };
 
-  const handleInstallCliPath = async () => {
-    if (cliInstalling) return;
-    const api = window.zrjdApi as unknown as Record<string, any>;
-    if (typeof api?.installCliPath !== 'function') {
-      setCliResult({
-        ok: false,
-        binPath: '',
-        message: tt('当前环境暂不支持自动安装命令行工具。', 'CLI PATH installation is unavailable here.'),
-      });
-      return;
-    }
-    setCliInstalling(true);
-    try {
-      const res = (await api.installCliPath()) as CliInstallResult;
-      setCliResult(res);
-      if (res.ok) {
-        onToast?.(tt('已成功安装 zrjd 命令行工具', 'zrjd CLI installed to PATH'));
-      }
-    } catch (err) {
-      setCliResult({
-        ok: false,
-        binPath: '',
-        message: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      setCliInstalling(false);
-    }
-  };
-
   const proxyPct =
     stats && stats.proxyMaxBytes > 0
       ? Math.min(100, Math.round((stats.proxyBytes / stats.proxyMaxBytes) * 100))
@@ -753,7 +547,8 @@ export function SettingsModal({
             </button>
           </div>
 
-          <div
+          <SegmentedTabsContainer
+            activeKey={tab}
             style={{
               display: 'flex',
               gap: 6,
@@ -778,9 +573,10 @@ export function SettingsModal({
                 </button>
               );
             })}
-          </div>
+          </SegmentedTabsContainer>
 
           <div className="zrjd-modal-body" style={{ minHeight: 320 }}>
+            <SlideTabPanel tabKey={tab} tabOrder={navTabs.map((n) => n.id)}>
             {tab === 'appearance' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -958,66 +754,70 @@ export function SettingsModal({
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
                   <label className="zrjd-field">
                     <span>{tt('默认预览模式', 'Default Preview Mode')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       value={settings.previewQualityMode}
-                      onChange={(e) =>
+                      aria-label={tt('默认预览模式', 'Default Preview Mode')}
+                      onChange={(val) =>
                         void persistAppSettings({
-                          previewQualityMode: e.target.value === 'original' ? 'original' : 'smooth',
+                          previewQualityMode: val === 'original' ? 'original' : 'smooth',
                         })
                       }
-                    >
-                      <option value="smooth">{tt('流畅模式（自动使用轻量化代理）', 'Smooth (Smart Proxy)')}</option>
-                      <option value="original">{tt('原片画质（始终直解原文件）', 'Original Quality')}</option>
-                    </select>
+                      options={[
+                        { value: 'smooth', label: tt('流畅模式（自动使用轻量化代理）', 'Smooth (Smart Proxy)') },
+                        { value: 'original', label: tt('原片画质（始终直解原文件）', 'Original Quality') },
+                      ]}
+                    />
                   </label>
 
                   <label className="zrjd-field">
                     <span>{tt('流畅代理清晰度', 'Proxy Resolution')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       value={settings.proxyResolution}
-                      onChange={(e) =>
+                      aria-label={tt('流畅代理清晰度', 'Proxy Resolution')}
+                      onChange={(val) =>
                         void persistAppSettings({
-                          proxyResolution: e.target.value === '540p' ? '540p' : '720p',
+                          proxyResolution: val === '540p' ? '540p' : '720p',
                         })
                       }
-                    >
-                      <option value="720p">{tt('720p（清晰流畅推荐）', '720p (Recommended)')}</option>
-                      <option value="540p">{tt('540p（更省磁盘空间）', '540p (Save Space)')}</option>
-                    </select>
+                      options={[
+                        { value: '720p', label: tt('720p（清晰流畅推荐）', '720p (Recommended)') },
+                        { value: '540p', label: tt('540p（更省磁盘空间）', '540p (Save Space)') },
+                      ]}
+                    />
                   </label>
 
                   <label className="zrjd-field">
                     <span>{tt('代理缓存空间上限', 'Proxy Cache Limit')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       value={String(settings.proxyMaxGb)}
-                      onChange={(e) =>
-                        void persistAppSettings({ proxyMaxGb: Number(e.target.value) || 10 })
+                      aria-label={tt('代理缓存空间上限', 'Proxy Cache Limit')}
+                      onChange={(val) =>
+                        void persistAppSettings({ proxyMaxGb: Number(val) || 10 })
                       }
-                    >
-                      <option value="5">5 GB</option>
-                      <option value="10">{tt('10 GB（推荐）', '10 GB (Recommended)')}</option>
-                      <option value="20">20 GB</option>
-                      <option value="50">50 GB</option>
-                    </select>
+                      options={[
+                        { value: '5', label: '5 GB' },
+                        { value: '10', label: tt('10 GB（推荐）', '10 GB (Recommended)') },
+                        { value: '20', label: '20 GB' },
+                        { value: '50', label: '50 GB' },
+                      ]}
+                    />
                   </label>
 
                   <label className="zrjd-field">
                     <span>{tt('自动清理过期代理', 'Auto-Clean Stale Proxies')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       value={String(settings.proxyTtlDays)}
-                      onChange={(e) =>
-                        void persistAppSettings({ proxyTtlDays: Number(e.target.value) })
+                      aria-label={tt('自动清理过期代理', 'Auto-Clean Stale Proxies')}
+                      onChange={(val) =>
+                        void persistAppSettings({ proxyTtlDays: Number(val) })
                       }
-                    >
-                      <option value="7">{tt('7 天未用自动清理', 'After 7 days unused')}</option>
-                      <option value="14">{tt('14 天未用自动清理', 'After 14 days unused')}</option>
-                      <option value="30">{tt('30 天未用自动清理（推荐）', 'After 30 days (Recommended)')}</option>
-                      <option value="0">{tt('关闭按天自动清理', 'Never auto-delete')}</option>
-                    </select>
+                      options={[
+                        { value: '7', label: tt('7 天未用自动清理', 'After 7 days unused') },
+                        { value: '14', label: tt('14 天未用自动清理', 'After 14 days unused') },
+                        { value: '30', label: tt('30 天未用自动清理（推荐）', 'After 30 days (Recommended)') },
+                        { value: '0', label: tt('关闭按天自动清理', 'Never auto-delete') },
+                      ]}
+                    />
                   </label>
                 </div>
 
@@ -1163,103 +963,6 @@ export function SettingsModal({
               </div>
             )}
 
-            {tab === 'export' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <label
-                  className="zrjd-check-row"
-                  style={{
-                    padding: '10px 12px',
-                    borderRadius: 8,
-                    background: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-subtle)',
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={settings.stripPrivacyMetadata}
-                    onChange={(e) =>
-                      void persistAppSettings({ stripPrivacyMetadata: e.target.checked })
-                    }
-                  />
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <span style={{ fontWeight: 600 }}>
-                      {tt('导出默认清除隐私元数据', 'Strip Privacy Metadata on Export')}
-                    </span>
-                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {tt(
-                        '自动剔除拍摄设备型号、GPS 定位等隐私信息后再保存成片。',
-                        'Remove camera model, GPS location, and device metadata from exported files.',
-                      )}
-                    </span>
-                  </div>
-                </label>
-
-                <label
-                  className="zrjd-check-row"
-                  style={{
-                    padding: '10px 12px',
-                    borderRadius: 8,
-                    background: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-subtle)',
-                  }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={settings.autoQaAfterExport}
-                    onChange={(e) =>
-                      void persistAppSettings({ autoQaAfterExport: e.target.checked })
-                    }
-                  />
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <span style={{ fontWeight: 600 }}>
-                      {tt('导出完成后自动运行成片体检', 'Auto-Run Quality Check After Export')}
-                    </span>
-                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {tt(
-                        '自动检查成片是否存在意外黑屏、冻结帧或静音片段。',
-                        'Automatically inspect exported video for black frames, freezes, or silent gaps.',
-                      )}
-                    </span>
-                  </div>
-                </label>
-
-                {onOpenMcpGuide && (
-                  <div
-                    style={{
-                      padding: '10px 12px',
-                      borderRadius: 8,
-                      background: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-subtle)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                    }}
-                  >
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <strong style={{ fontSize: 12.5 }}>
-                        {tt('外部 AI 助手连接 (MCP / CLI)', 'External AI Assistant (MCP / CLI)')}
-                      </strong>
-                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        {tt('查看本机连接地址与一键写入 Claude / Codex / Cursor / Antigravity', 'Configure Claude, Codex, Cursor, or Antigravity')}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      className="zrjd-btn zrjd-btn-sm"
-                      onClick={() => {
-                        onClose();
-                        onOpenMcpGuide();
-                      }}
-                    >
-                      <Bot size={13} />
-                      {tt('打开指引', 'Open Guide')}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-
             {tab === 'ai' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
@@ -1368,231 +1071,6 @@ export function SettingsModal({
               </div>
             )}
 
-            {tab === 'assistant' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <strong style={{ fontSize: 13 }}>
-                      {tt('内置 AI 剪辑助手配置', 'Built-in AI Assistant Configuration')}
-                    </strong>
-                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      {tt(
-                        '密钥仅加密保存于本机，界面不回传明文；未配置时本地剪辑与导出照常运行。',
-                        'API keys are encrypted locally and never sent back in plaintext. Optional for core editing.',
-                      )}
-                    </span>
-                  </div>
-                  <span
-                    className="zrjd-badge"
-                    data-storage-mode={assistantCfg.storageMode}
-                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                  >
-                    <Lock size={11} />
-                    {assistantCfg.storageMode === 'safeStorage'
-                      ? tt('系统安全加密存储', 'System Encrypted Storage')
-                      : tt('本机基础加密存储', 'Local Encrypted Storage')}
-                  </span>
-                </div>
-
-                {/* Multi-provider config card */}
-                <div
-                  style={{
-                    padding: 12,
-                    borderRadius: 8,
-                    background: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-subtle)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 10,
-                  }}
-                >
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                    <label className="zrjd-field">
-                      <span>{tt('AI 服务商', 'AI Provider')}</span>
-                      <select
-                        className="zrjd-select"
-                        value={assistantProvider}
-                        onChange={(e) => {
-                          const next = e.target.value as AssistantProviderOption;
-                          setAssistantProvider(next);
-                          const presetInfo = ASSISTANT_PROVIDER_PRESETS[next];
-                          setAssistantBaseUrl(presetInfo.baseUrl);
-                          setAssistantModel(presetInfo.model);
-                        }}
-                      >
-                        {(Object.keys(ASSISTANT_PROVIDER_PRESETS) as AssistantProviderOption[]).map((id) => (
-                          <option key={id} value={id}>
-                            {locale === 'en'
-                              ? ASSISTANT_PROVIDER_PRESETS[id].labelEn
-                              : ASSISTANT_PROVIDER_PRESETS[id].labelZh}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-
-                    <label className="zrjd-field">
-                      <span>{tt('模型名称', 'Model Name')}</span>
-                      <input
-                        type="text"
-                        className="zrjd-input"
-                        value={assistantModel}
-                        placeholder={ASSISTANT_PROVIDER_PRESETS[assistantProvider].model}
-                        onChange={(e) => setAssistantModel(e.target.value)}
-                      />
-                    </label>
-                  </div>
-
-                  <label className="zrjd-field">
-                    <span>{tt('接口地址 (Endpoint)', 'API Endpoint')}</span>
-                    <input
-                      type="text"
-                      className="zrjd-input"
-                      value={assistantBaseUrl}
-                      placeholder={ASSISTANT_PROVIDER_PRESETS[assistantProvider].baseUrl}
-                      onChange={(e) => setAssistantBaseUrl(e.target.value)}
-                    />
-                  </label>
-
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                      <span style={{ fontSize: 12, fontWeight: 500 }}>
-                        {tt('服务商密钥 (API Key)', 'Provider API Key')}
-                      </span>
-                      <span
-                        className="zrjd-badge"
-                        style={{
-                          color: assistantCfg.configured ? 'var(--success)' : 'var(--text-muted)',
-                        }}
-                      >
-                        {assistantCfg.configured
-                          ? tt('已加密配置：{mask}', 'Configured: {mask}', {
-                              mask: assistantCfg.maskedKey ?? '***',
-                            })
-                          : tt('未配置', 'Not Configured')}
-                      </span>
-                    </div>
-                    <div style={{ display: 'flex', gap: 8 }}>
-                      <input
-                        type="password"
-                        className="zrjd-input"
-                        autoComplete="new-password"
-                        value={assistantApiKeyInput}
-                        placeholder={
-                          assistantCfg.configured
-                            ? tt('输入新密钥以覆盖（留空则保留原密钥）', 'Enter new key to replace (leave blank to keep)')
-                            : tt('粘贴服务商 API Key（保存后自动清空输入框）', 'Paste API key (input clears on save)')
-                        }
-                        onChange={(e) => setAssistantApiKeyInput(e.target.value)}
-                      />
-                      {assistantCfg.configured && (
-                        <button
-                          type="button"
-                          className="zrjd-btn zrjd-btn-sm"
-                          style={{ color: 'var(--danger)' }}
-                          disabled={assistantSaving}
-                          onClick={() => void handleSaveAssistantConfig({ clearApiKey: true })}
-                        >
-                          {tt('清除密钥', 'Clear')}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Stock Media Provider Keys */}
-                <div
-                  style={{
-                    padding: 12,
-                    borderRadius: 8,
-                    background: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-subtle)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 10,
-                  }}
-                >
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <strong style={{ fontSize: 12.5 }}>
-                      {tt('免版权素材库密钥（可选）', 'Royalty-Free Stock Media Keys (Optional)')}
-                    </strong>
-                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {tt(
-                        '配置后可在左上素材库切换到“免版权库”直接检索并导入免费视频、图片与音效。',
-                        'Enable searching Pexels, Pixabay, and Freesound directly inside the Media Library.',
-                      )}
-                    </span>
-                  </div>
-
-                  {(
-                    [
-                      { id: 'pexels', label: 'Pexels (视频 / 图片)' },
-                      { id: 'pixabay', label: 'Pixabay (视频 / 图片)' },
-                      { id: 'freesound', label: 'Freesound (音效 / 配乐)' },
-                    ] as const
-                  ).map((sp) => {
-                    const status = assistantCfg.stockProviders[sp.id];
-                    return (
-                      <div key={sp.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                          <span style={{ fontSize: 11.5, fontWeight: 500 }}>{sp.label}</span>
-                          <span
-                            className="zrjd-badge"
-                            style={{ color: status?.configured ? 'var(--success)' : 'var(--text-muted)' }}
-                          >
-                            {status?.configured
-                              ? tt('已配置：{mask}', 'Configured: {mask}', { mask: status.maskedKey ?? '***' })
-                              : tt('未配置', 'Not Configured')}
-                          </span>
-                        </div>
-                        <div style={{ display: 'flex', gap: 8 }}>
-                          <input
-                            type="password"
-                            className="zrjd-input zrjd-input-sm"
-                            autoComplete="new-password"
-                            value={stockKeyInputs[sp.id]}
-                            placeholder={
-                              status?.configured
-                                ? tt('输入新密钥以更换（留空保留）', 'Enter new key to replace')
-                                : tt('输入 {name} API Key', 'Enter {name} API key', { name: sp.id })
-                            }
-                            onChange={(e) =>
-                              setStockKeyInputs((prev) => ({ ...prev, [sp.id]: e.target.value }))
-                            }
-                          />
-                          {status?.configured && (
-                            <button
-                              type="button"
-                              className="zrjd-btn zrjd-btn-sm"
-                              style={{ color: 'var(--danger)' }}
-                              disabled={assistantSaving}
-                              onClick={() => void handleSaveAssistantConfig({ clearStockProvider: sp.id })}
-                            >
-                              {tt('清除', 'Clear')}
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', flex: 1 }}>
-                    {assistantNotice ?? ''}
-                  </div>
-                  <button
-                    type="button"
-                    className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
-                    disabled={assistantSaving}
-                    onClick={() => void handleSaveAssistantConfig()}
-                  >
-                    <KeyRound size={13} />
-                    {assistantSaving ? tt('保存中…', 'Saving…') : tt('加密保存配置', 'Save Encrypted Config')}
-                  </button>
-                </div>
-              </div>
-            )}
-
             {tab === 'updates' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 {/* Software Self-Update Card */}
@@ -1631,7 +1109,7 @@ export function SettingsModal({
                         type="text"
                         className="zrjd-input zrjd-input-sm"
                         value={repoOverrideInput}
-                        placeholder="zuoren-jiandao/zuoren-jiandao-2"
+                        placeholder="barbarians1999/SparkCut"
                         onChange={(e) => setRepoOverrideInput(e.target.value)}
                       />
                     </label>
@@ -1753,69 +1231,9 @@ export function SettingsModal({
                     </div>
                   )}
                 </div>
-
-                {/* CLI PATH Installer Card */}
-                <div
-                  style={{
-                    padding: 12,
-                    borderRadius: 8,
-                    background: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-subtle)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 10,
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2, flex: 1 }}>
-                      <strong style={{ fontSize: 13 }}>
-                        {tt('一键安装 zrjd 命令行工具', 'Install zrjd Command-Line Tool')}
-                      </strong>
-                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        {tt(
-                          '将内置的 zrjd 命令自动配置到系统命令路径，之后可在终端直接运行工程检查、静帧抽帧与自动化脚本。',
-                          'Adds the built-in zrjd command to your system PATH so you can run checks and edits from any terminal.',
-                        )}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
-                      disabled={cliInstalling}
-                      onClick={() => void handleInstallCliPath()}
-                    >
-                      <Terminal size={13} />
-                      {cliInstalling
-                        ? tt('正在安装…', 'Installing…')
-                        : tt('一键安装 zrjd 命令行', 'Install zrjd CLI to PATH')}
-                    </button>
-                  </div>
-
-                  {cliResult && (
-                    <div
-                      style={{
-                        padding: '8px 10px',
-                        borderRadius: 6,
-                        background: 'var(--bg-surface, var(--panel))',
-                        border: '1px solid var(--border-subtle)',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 4,
-                        fontSize: 11.5,
-                        color: cliResult.ok ? 'var(--text-secondary)' : 'var(--danger)',
-                      }}
-                    >
-                      <span>{cliResult.message}</span>
-                      {cliResult.binPath && (
-                        <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-muted)' }}>
-                          {cliResult.binPath}
-                        </code>
-                      )}
-                    </div>
-                  )}
-                </div>
               </div>
             )}
+            </SlideTabPanel>
           </div>
 
           <div className="zrjd-modal-footer">

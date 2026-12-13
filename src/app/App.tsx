@@ -17,6 +17,7 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { LibraryPanel } from './components/LibraryPanel';
 import { McpGuideModal } from './components/McpGuideModal';
 import { MultiWindowConflictBanner } from './components/MultiWindowConflictBanner';
+import { PanelResizer } from './components/PanelResizer';
 import { PasteAttributesModal } from './components/PasteAttributesModal';
 import { PreviewCanvas } from './components/PreviewCanvas';
 import { ProjectDashboard } from './components/ProjectDashboard';
@@ -38,7 +39,6 @@ import {
   type ClipFxClipboard,
 } from './components/timeline/timelineUtils';
 import type { DragCollisionMode } from '../core/types';
-import { GlassOverlayHost } from './glass/GlassOverlayHost';
 import { hasExplicitLocalePref, setLocale, useT } from './i18n/locale';
 import { isPlaybackBusy, subscribePlaybackActivity } from './renderer/playbackActivity';
 import { isEditableTarget, matchShortcutEvent, setCustomKeymap, setShortcutPreset, useShortcuts } from './shortcuts';
@@ -58,6 +58,7 @@ const REGION_EFFECT_ASSET_IDS = new Set<string>([
   'builtin:fx-local-mosaic',
   'builtin:fx-rect-mask',
   'builtin:fx-circle-mask',
+  'builtin:fx-magnify',
 ]);
 
 interface ExtendedFxClipboard extends ClipFxClipboard {
@@ -205,7 +206,7 @@ function createSmokeProjectDoc(): ProjectDoc {
 
 export function App() {
   const { tt } = useT();
-  const { family: skinFamily, resolvedMode: resolvedTheme } = useSkin();
+  useSkin();
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfig | null>(null);
   const [hwPolicy, setHwPolicy] = useState<HwPolicy | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
@@ -245,6 +246,20 @@ export function App() {
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved');
   const [toast, setToast] = useState<string | null>(null);
   const [selectedLibraryAssetId, setSelectedLibraryAssetId] = useState<string | null>(null);
+  // 点素材库素材时临时在预览框展示原片；点时间轴或开始播放时恢复
+  const [sourcePreviewAssetId, setSourcePreviewAssetId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!sourcePreviewAssetId) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest?.('.zrjd-timeline-pane')) setSourcePreviewAssetId(null);
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    return () => document.removeEventListener('pointerdown', onDown, true);
+  }, [sourcePreviewAssetId]);
+  useEffect(() => {
+    if (isPlaying) setSourcePreviewAssetId(null);
+  }, [isPlaying]);
   const [selectedTrackId, setSelectedTrackId] = useState<TrackId | null>(null);
   const [markerNoteTriggerSeq, setMarkerNoteTriggerSeq] = useState(0);
   const [clipboardCount, setClipboardCount] = useState(0);
@@ -253,6 +268,30 @@ export function App() {
   const [cropModeActive, setCropModeActive] = useState(false);
   const [pasteAttrsModalState, setPasteAttrsModalState] = useState<{ targetItemIds: string[] } | null>(null);
   const [watchRules, setWatchRules] = useState<DirectoryWatchRule[]>([]);
+  const [leftPanelWidth, setLeftPanelWidth] = useState<number>(() => {
+    try {
+      const raw = Number(localStorage.getItem('zrjd.layout.leftW'));
+      return Number.isFinite(raw) && raw >= 260 && raw <= 560 ? raw : 368;
+    } catch {
+      return 368;
+    }
+  });
+  const [rightPanelWidth, setRightPanelWidth] = useState<number>(() => {
+    try {
+      const raw = Number(localStorage.getItem('zrjd.layout.rightW'));
+      return Number.isFinite(raw) && raw >= 280 && raw <= 520 ? raw : 340;
+    } catch {
+      return 340;
+    }
+  });
+  const [timelineHeight, setTimelineHeight] = useState<number>(() => {
+    try {
+      const raw = Number(localStorage.getItem('zrjd.layout.timelineH'));
+      return Number.isFinite(raw) && raw >= 180 && raw <= 640 ? raw : 270;
+    } catch {
+      return 270;
+    }
+  });
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     if (typeof window.matchMedia === 'function') {
@@ -721,24 +760,32 @@ export function App() {
       const engine = AudioPlaybackEngine.getActiveInstance();
       let nextFrame: number;
       if (engine && engine.isShuttlePlaying() && engine.getShuttleSpeed() === shuttleSpeed) {
+        if (!engine.isClockAnchored()) {
+          const heldFrame = Math.max(0, Math.min(maxFrame, Math.round(engine.getCurrentTimeSec() * fps)));
+          if (heldFrame !== playheadRef.current) {
+            setPlayheadFrame(heldFrame);
+          }
+          rafId = requestAnimationFrame(stepLoop);
+          return;
+        }
         nextFrame = Math.round(engine.getCurrentTimeSec() * fps);
       } else {
         const elapsedSec = (performance.now() - startPerfMs) / 1000;
         nextFrame = Math.round(startFrame + elapsedSec * fps * shuttleSpeed);
       }
       if (nextFrame <= 0 && shuttleSpeed < 0) {
-        seekToFrame(0);
+        setPlayheadFrame(0);
         setShuttleSpeed(0);
         return;
       }
       if (nextFrame >= maxFrame && shuttleSpeed > 0) {
-        seekToFrame(maxFrame);
+        setPlayheadFrame(maxFrame);
         setShuttleSpeed(0);
         return;
       }
       const clamped = Math.max(0, Math.min(maxFrame, nextFrame));
       if (clamped !== playheadRef.current) {
-        seekToFrame(clamped);
+        setPlayheadFrame(clamped);
       }
       engine?.tick();
       rafId = requestAnimationFrame(stepLoop);
@@ -750,7 +797,7 @@ export function App() {
       cancelAnimationFrame(rafId);
       AudioPlaybackEngine.syncActiveShuttle(0, playheadRef.current / fps);
     };
-  }, [shuttleSpeed, activeTimeline, totalFrames, seekToFrame]);
+  }, [shuttleSpeed, activeTimeline, totalFrames]);
 
   const selectedItem: TimelineItem | null = useMemo(() => {
     if (!activeTimeline || !selectedItemId) return null;
@@ -977,6 +1024,239 @@ export function App() {
       return 'forbid';
     },
     [],
+  );
+
+  // Auto-prune stale sub-selection when timeline/selection changes
+  useEffect(() => {
+    if (!activeTimeline || !selectedSubTarget) return;
+    if (selectedSubTarget.kind === 'transition') {
+      const exists = Boolean(activeTimeline.transitions?.[selectedSubTarget.transitionId]);
+      if (!exists) setSelectedSubTarget(null);
+      return;
+    }
+    if (selectedItemId !== selectedSubTarget.itemId) {
+      setSelectedSubTarget(null);
+      return;
+    }
+    const item = activeTimeline.items[selectedSubTarget.itemId];
+    if (!item) {
+      setSelectedSubTarget(null);
+      return;
+    }
+    if (selectedSubTarget.kind === 'effect') {
+      const hasFx = (item.effects ?? []).some((e) => e.id === selectedSubTarget.effectId);
+      if (!hasFx) setSelectedSubTarget(null);
+    } else if (selectedSubTarget.kind === 'mask') {
+      if (!item.mask) setSelectedSubTarget(null);
+    } else if (selectedSubTarget.kind === 'motion-keyframe') {
+      const hasX = (item.keyframes?.x ?? []).some((k) => k.frame === selectedSubTarget.localFrame);
+      const hasY = (item.keyframes?.y ?? []).some((k) => k.frame === selectedSubTarget.localFrame);
+      if (!hasX && !hasY) setSelectedSubTarget(null);
+    }
+  }, [activeTimeline, selectedItemId, selectedSubTarget]);
+
+  const deleteCurrentSelection = useCallback(
+    async (ripple: boolean): Promise<boolean> => {
+      if (!activeTimeline || externalLocked) return false;
+
+      // Priority 1: Active sub-target (effect / mask / motion-keyframe / transition)
+      if (selectedSubTarget) {
+        if (selectedSubTarget.kind === 'transition') {
+          const exists = Boolean(activeTimeline.transitions?.[selectedSubTarget.transitionId]);
+          if (!exists) {
+            setSelectedSubTarget(null);
+            return false;
+          }
+          await runUiTool('edit_item', {
+            deletes: [{ type: 'transition', id: selectedSubTarget.transitionId }],
+          });
+          setSelectedSubTarget(null);
+          showToast(tt('已删除转场', 'Transition removed'));
+          return true;
+        }
+
+        const item = activeTimeline.items[selectedSubTarget.itemId];
+        if (!item) {
+          setSelectedSubTarget(null);
+          return false;
+        }
+        if (activeTimeline.tracks[item.track]?.locked) {
+          showToast(tt('所选片段所在轨道已锁定，无法执行此操作', 'Selected clips are on locked tracks'));
+          return false;
+        }
+
+        if (selectedSubTarget.kind === 'effect') {
+          await runUiTool('manage_effects', {
+            action: 'remove',
+            targetItemId: item.id,
+            effectId: selectedSubTarget.effectId,
+          });
+          setSelectedSubTarget(null);
+          showToast(
+            selectedSubTarget.label
+              ? tt('已移除{label}', 'Removed {label}', { label: selectedSubTarget.label })
+              : tt('已移除效果', 'Effect removed'),
+          );
+          return true;
+        }
+
+        if (selectedSubTarget.kind === 'mask') {
+          await runUiTool('edit_item', {
+            updates: [{ itemId: item.id, mask: null }],
+          });
+          setSelectedSubTarget(null);
+          showToast(tt('已移除蒙版', 'Mask removed'));
+          return true;
+        }
+
+        if (selectedSubTarget.kind === 'motion-keyframe') {
+          const nextKf = {
+            ...(item.keyframes ?? {}),
+            x: (item.keyframes?.x ?? []).filter((k) => k.frame !== selectedSubTarget.localFrame),
+            y: (item.keyframes?.y ?? []).filter((k) => k.frame !== selectedSubTarget.localFrame),
+          };
+          await runUiTool('edit_item', {
+            updates: [{ itemId: item.id, keyframes: nextKf }],
+          });
+          setSelectedSubTarget(null);
+          showToast(tt('已删除位置关键帧', 'Position keyframe removed'));
+          return true;
+        }
+      }
+
+      // Priority 2: Selected subtitle cue
+      if (selectedCueId) {
+        const capTracks = activeTimeline.trackOrder.filter(
+          (tid) => trackKindOfTimeline(activeTimeline, tid) === 'caption',
+        );
+        if (capTracks.length === 0 && activeTimeline.captions) {
+          capTracks.push('C1');
+        }
+        for (const tid of capTracks) {
+          const cues = extractEditableCuesForTrack(activeTimeline, tid);
+          const match = cues.find((c) => c.id === selectedCueId);
+          if (!match) continue;
+          if (activeTimeline.tracks[tid]?.locked) {
+            showToast(tt('字幕轨已锁定，无法修改', 'Caption track is locked'));
+            return false;
+          }
+          const rid = match.id.startsWith('cue-idx-') ? undefined : match.id;
+          await runUiTool('edit_captions', {
+            action: 'cue_remove',
+            captionTrackId: tid,
+            json: {
+              ...(rid ? { cueId: rid } : {}),
+              index: match.index,
+            },
+          });
+          setSelectedCueId(null);
+          showToast(tt('已删除选中字幕', 'Caption cue deleted'));
+          return true;
+        }
+        setSelectedCueId(null);
+        return false;
+      }
+
+      // Priority 3: Selected timeline clips
+      const currentSelection =
+        selectedIds.length > 0
+          ? selectedIds.filter((id) => Boolean(activeTimeline.items[id]))
+          : selectedItemId && activeTimeline.items[selectedItemId]
+            ? [selectedItemId]
+            : [];
+      if (currentSelection.length === 0) return false;
+
+      const mainId = getMainTrackId(activeTimeline);
+      const magnetOn = readInteractionMainMagnet(activeTimeline);
+      const linkageOn = activeTimeline.interaction?.linkage === true;
+
+      const expanded = new Set<string>();
+      for (const id of currentSelection) {
+        if (!activeTimeline.items[id]) continue;
+        expanded.add(id);
+        const grp = groupByItemId.get(id);
+        if (grp) {
+          for (const memberId of grp.itemIds) {
+            if (activeTimeline.items[memberId]) expanded.add(memberId);
+          }
+        }
+      }
+      const unlocked = [...expanded].filter(
+        (id) =>
+          activeTimeline.items[id] &&
+          !activeTimeline.tracks[activeTimeline.items[id]!.track]?.locked,
+      );
+      if (unlocked.length === 0) {
+        if (expanded.size > 0) {
+          showToast(tt('所选片段所在轨道已锁定，无法执行此操作', 'Selected clips are on locked tracks'));
+        }
+        return false;
+      }
+
+      const finalSet = new Set(unlocked);
+      if (ripple) {
+        if (linkageOn) {
+          for (const id of [...finalSet]) {
+            const it = activeTimeline.items[id];
+            if (it?.mainClipId && finalSet.has(it.mainClipId)) {
+              finalSet.delete(id);
+            }
+          }
+        }
+      } else if (linkageOn && !magnetOn) {
+        for (const id of unlocked) {
+          const it = activeTimeline.items[id];
+          if (it && it.track === mainId) {
+            for (const other of Object.values(activeTimeline.items)) {
+              if (other.mainClipId === it.id && !activeTimeline.tracks[other.track]?.locked) {
+                finalSet.add(other.id);
+              }
+            }
+          }
+        }
+      } else if (linkageOn && magnetOn) {
+        for (const id of [...finalSet]) {
+          const it = activeTimeline.items[id];
+          if (it?.mainClipId && finalSet.has(it.mainClipId)) {
+            finalSet.delete(id);
+          }
+        }
+      }
+
+      const finalIds = [...finalSet];
+      if (finalIds.length === 1) {
+        const target = activeTimeline.items[finalIds[0]!];
+        const useRipple = ripple || Boolean(magnetOn && target?.track === mainId);
+        await runUiTool('remove_item', { itemId: finalIds[0], ripple: useRipple });
+        handleSelectItemIds([]);
+        return true;
+      }
+      if (finalIds.length > 1) {
+        await runUiTool('edit_item', {
+          deletes: finalIds.map((itemId) => ({
+            itemId,
+            ripple: ripple || Boolean(magnetOn && activeTimeline.items[itemId]?.track === mainId),
+          })),
+        });
+        handleSelectItemIds([]);
+        return true;
+      }
+      return false;
+    },
+    [
+      activeTimeline,
+      externalLocked,
+      groupByItemId,
+      handleSelectItemIds,
+      readInteractionMainMagnet,
+      runUiTool,
+      selectedCueId,
+      selectedIds,
+      selectedItemId,
+      selectedSubTarget,
+      showToast,
+      tt,
+    ],
   );
 
   const handlePasteItems = useCallback(async () => {
@@ -1534,7 +1814,8 @@ export function App() {
       showSceneDetect ||
       pasteAttrsModalState !== null ||
       (typeof document !== 'undefined' &&
-        Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')));
+        (Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')) ||
+          Boolean(document.querySelector('[data-inline-text-editor="true"]'))));
 
     if (!activeProject || !activeTimeline || isAnyModalOpen()) return;
 
@@ -1547,6 +1828,20 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isAnyModalOpen()) return;
       if (isEditableTarget(e.target)) return;
+      if (e.key === 'Escape') {
+        if (selectedSubTarget !== null) {
+          e.preventDefault();
+          e.stopPropagation();
+          setSelectedSubTarget(null);
+          return;
+        }
+        if (selectedCueId !== null) {
+          e.preventDefault();
+          e.stopPropagation();
+          setSelectedCueId(null);
+          return;
+        }
+      }
       const action = matchShortcutEvent(e, keymap);
       if (!action) return;
 
@@ -1693,7 +1988,6 @@ export function App() {
 
       const mainId = getMainTrackId(activeTimeline);
       const magnetOn = readInteractionMainMagnet(activeTimeline);
-      const linkageOn = activeTimeline.interaction?.linkage === true;
 
       const expandAndFilterUnlocked = (): string[] => {
         if (currentSelection.length === 0) return [];
@@ -1760,67 +2054,11 @@ export function App() {
           break;
         }
         case 'delete': {
-          const targetIds = expandAndFilterUnlocked();
-          if (targetIds.length === 0) break;
-          const expanded = new Set(targetIds);
-          if (linkageOn && !magnetOn) {
-            for (const id of targetIds) {
-              const it = activeTimeline.items[id];
-              if (it && it.track === mainId) {
-                for (const other of Object.values(activeTimeline.items)) {
-                  if (other.mainClipId === it.id && !activeTimeline.tracks[other.track]?.locked) {
-                    expanded.add(other.id);
-                  }
-                }
-              }
-            }
-          } else if (linkageOn && magnetOn) {
-            for (const id of [...expanded]) {
-              const it = activeTimeline.items[id];
-              if (it?.mainClipId && expanded.has(it.mainClipId)) {
-                expanded.delete(id);
-              }
-            }
-          }
-          const finalIds = [...expanded];
-          if (finalIds.length === 1) {
-            const target = activeTimeline.items[finalIds[0]!];
-            const rippleMain = Boolean(magnetOn && target?.track === mainId);
-            void runUiTool('remove_item', { itemId: finalIds[0], ripple: rippleMain });
-            handleSelectItemIds([]);
-          } else if (finalIds.length > 1) {
-            void runUiTool('edit_item', {
-              deletes: finalIds.map((itemId) => ({
-                itemId,
-                ripple: Boolean(magnetOn && activeTimeline.items[itemId]?.track === mainId),
-              })),
-            });
-            handleSelectItemIds([]);
-          }
+          void deleteCurrentSelection(false);
           break;
         }
         case 'rippleDelete': {
-          const targetIds = expandAndFilterUnlocked();
-          if (targetIds.length === 0) break;
-          const expanded = new Set(targetIds);
-          if (linkageOn) {
-            for (const id of [...expanded]) {
-              const it = activeTimeline.items[id];
-              if (it?.mainClipId && expanded.has(it.mainClipId)) {
-                expanded.delete(id);
-              }
-            }
-          }
-          const finalIds = [...expanded];
-          if (finalIds.length === 1) {
-            void runUiTool('remove_item', { itemId: finalIds[0], ripple: true });
-            handleSelectItemIds([]);
-          } else if (finalIds.length > 1) {
-            void runUiTool('edit_item', {
-              deletes: finalIds.map((itemId) => ({ itemId, ripple: true })),
-            });
-            handleSelectItemIds([]);
-          }
+          void deleteCurrentSelection(true);
           break;
         }
         case 'toggleDisable': {
@@ -2054,6 +2292,9 @@ export function App() {
     totalFrames,
     selectedItemId,
     selectedIds,
+    selectedCueId,
+    selectedSubTarget,
+    deleteCurrentSelection,
     playheadFrame,
     externalLocked,
     seekToFrame,
@@ -2137,7 +2378,6 @@ export function App() {
         />
         <WindowCloseConfirmDialog />
         {toast && <div className="zrjd-toast">{toast}</div>}
-        <GlassOverlayHost enabled={skinFamily === 'liquid-glass'} themeMode={resolvedTheme} />
       </>
     );
   }
@@ -2177,6 +2417,7 @@ export function App() {
           setSelectedIds([]);
           setSelectedItemId(null);
           setSelectedCueId(null);
+          setSelectedSubTarget(null);
           setActiveProject(null);
           void refreshProjects();
         }}
@@ -2224,7 +2465,66 @@ export function App() {
         />
       )}
 
-      <div className="zrjd-workspace" data-narrow-workspace={isNarrowViewport ? 'true' : 'false'}>
+      <div
+        className="zrjd-workspace"
+        data-narrow-workspace={isNarrowViewport ? 'true' : 'false'}
+        style={{
+          gridTemplateColumns: isNarrowViewport
+            ? `${Math.min(340, Math.max(260, leftPanelWidth))}px 1fr`
+            : `${leftPanelWidth}px 1fr ${rightPanelWidth}px`,
+        }}
+      >
+        <PanelResizer
+          direction="horizontal"
+          value={leftPanelWidth}
+          min={260}
+          max={560}
+          label={tt('拖动调整左侧素材栏宽度', 'Drag to resize media library width')}
+          style={{ left: `${isNarrowViewport ? Math.min(340, Math.max(260, leftPanelWidth)) : leftPanelWidth}px` }}
+          onChange={setLeftPanelWidth}
+          onCommit={(v) => {
+            try {
+              localStorage.setItem('zrjd.layout.leftW', String(v));
+            } catch {
+              // ignore
+            }
+          }}
+          onReset={() => {
+            setLeftPanelWidth(368);
+            try {
+              localStorage.removeItem('zrjd.layout.leftW');
+            } catch {
+              // ignore
+            }
+          }}
+        />
+        {!isNarrowViewport && (
+          <PanelResizer
+            direction="horizontal"
+            invert
+            value={rightPanelWidth}
+            min={280}
+            max={520}
+            label={tt('拖动调整右侧属性栏宽度', 'Drag to resize inspector width')}
+            style={{ right: `${rightPanelWidth}px`, left: 'auto' }}
+            onChange={setRightPanelWidth}
+            onCommit={(v) => {
+              try {
+                localStorage.setItem('zrjd.layout.rightW', String(v));
+              } catch {
+                // ignore
+              }
+            }}
+            onReset={() => {
+              setRightPanelWidth(340);
+              try {
+                localStorage.removeItem('zrjd.layout.rightW');
+              } catch {
+                // ignore
+              }
+            }}
+          />
+        )}
         <LibraryPanel
           mediaPool={activeProject.media}
           timeline={activeTimeline}
@@ -2237,6 +2537,10 @@ export function App() {
           decodeToken={runtimeConfig?.decodeToken}
           selectedAssetId={selectedLibraryAssetId}
           onSelectAsset={(asset) => setSelectedLibraryAssetId(asset.id)}
+          onPreviewAsset={(asset) => {
+            setIsPlaying(false);
+            setSourcePreviewAssetId(asset.id);
+          }}
           onImportMedia={async () => {
             if (isImportingMediaRef.current) return;
             const projId = activeProject.id;
@@ -2321,20 +2625,6 @@ export function App() {
               ],
             });
           }}
-          onAddAssetRange={async (asset: MediaAsset, range) => {
-            const itemType = asset.kind === 'audio' ? 'audio' : asset.kind;
-            await runUiTool('edit_item', {
-              adds: [
-                {
-                  type: itemType,
-                  assetId: asset.id,
-                  startFrame: playheadFrame,
-                  srcInFrame: range.srcInFrame,
-                  durationInFrames: range.durationInFrames,
-                },
-              ],
-            });
-          }}
           onForceProxy={async (asset: MediaAsset) => {
             await window.zrjdApi.requestProxyForAsset?.(asset.id, asset.src, { force: true });
             showToast(
@@ -2347,13 +2637,29 @@ export function App() {
             await openProjectById(activeProject.id, true);
           }}
           onToast={showToast}
-          onApplyEffect={async (assetId: string) => {
-            if (!selectedItem) return;
-            await runUiTool('manage_effects', {
+          onApplyEffect={async (assetId: string, explicitItemId?: string) => {
+            const targetId = explicitItemId ?? selectedItem?.id;
+            if (!targetId) {
+              showToast(
+                tt(
+                  '请先选中一个画面片段，或将特效直接拖放到画布/片段上',
+                  'Select a visual clip or drop the effect onto a clip/canvas',
+                ),
+              );
+              return;
+            }
+            const res = (await runUiToolWithResult('manage_effects', {
               action: 'add',
-              targetItemId: selectedItem.id,
+              targetItemId: targetId,
               assetId,
-            });
+            })) as { effect?: { id?: string } } | null;
+            const fxId = res?.effect?.id;
+            if (explicitItemId && explicitItemId !== selectedItem?.id) {
+              handleSelectItemIds([explicitItemId]);
+            }
+            if (REGION_EFFECT_ASSET_IDS.has(assetId) && typeof fxId === 'string') {
+              setSelectedSubTarget({ kind: 'effect', itemId: targetId, effectId: fxId });
+            }
           }}
           onApplyTransition={async (transitionType: string) => {
             if (!selectedItem) return;
@@ -2384,18 +2690,24 @@ export function App() {
           onAddAuthoredItem={async (entry) => {
             await runUiTool('edit_item', { adds: [entry] });
           }}
+          onUpdateTextProps={async (itemId, propsPatch) => {
+            await runUiTool('update_item_props', { itemId, props: propsPatch });
+          }}
           onUpdateCaptions={async (args) => {
             await runUiTool('edit_captions', args);
           }}
           onOpenTranscriptWorkspace={() => setShowTranscriptWorkspace(true)}
           onSeekFrame={seekToFrame}
           selectedCueId={selectedCueId}
-          onSelectCue={setSelectedCueId}
+          onSelectCue={handleSelectCue}
           isPlaying={isPlaying}
           {...(libraryWatchProps as unknown as Partial<ComponentProps<typeof LibraryPanel>>)}
         />
 
         <PreviewCanvas
+          sourcePreviewAsset={
+            sourcePreviewAssetId ? activeProject.media[sourcePreviewAssetId] ?? null : null
+          }
           project={activeProject}
           timeline={activeTimeline}
           playheadFrame={hoverPreviewFrame !== null && !isPlaying ? hoverPreviewFrame : playheadFrame}
@@ -2412,6 +2724,10 @@ export function App() {
           onTelemetryChange={setTelemetry}
           selectedItemId={selectedItemId}
           onSelectItem={(id) => handleSelectItemIds(id ? [id] : [])}
+          selectedSubTarget={selectedSubTarget}
+          onSelectSubTarget={setSelectedSubTarget}
+          selectedCueId={selectedCueId}
+          onSelectCue={handleSelectCue}
           onCommitItemPatch={async (itemId, patch) => {
             await runUiTool('edit_item', { updates: [{ itemId, ...patch }] });
           }}
@@ -2426,6 +2742,22 @@ export function App() {
               propertyOverrides: overrides,
             });
           }}
+          onApplyEffect={async (assetId: string, explicitItemId?: string) => {
+            const targetId = explicitItemId ?? selectedItem?.id;
+            if (!targetId) return;
+            const res = (await runUiToolWithResult('manage_effects', {
+              action: 'add',
+              targetItemId: targetId,
+              assetId,
+            })) as { effect?: { id?: string } } | null;
+            const fxId = res?.effect?.id;
+            if (explicitItemId && explicitItemId !== selectedItem?.id) {
+              handleSelectItemIds([explicitItemId]);
+            }
+            if (REGION_EFFECT_ASSET_IDS.has(assetId) && typeof fxId === 'string') {
+              setSelectedSubTarget({ kind: 'effect', itemId: targetId, effectId: fxId });
+            }
+          }}
           onCommitCaptionCueText={async (trackId, cueIndex, text) => {
             await runUiTool('edit_captions', {
               action: 'cue_update',
@@ -2436,6 +2768,76 @@ export function App() {
           }}
           onSeekFrame={seekToFrame}
           disabled={externalLocked}
+          shuttleSpeed={shuttleSpeed}
+          onShuttleBack={() => {
+            const cur = shuttleSpeedRef.current;
+            const next = cur >= 0 ? -1 : cur === -1 ? -2 : -4;
+            setIsPlaying(false);
+            setShuttleSpeed(next);
+          }}
+          onShuttleForward={() => {
+            const cur = shuttleSpeedRef.current;
+            const next = cur <= 0 ? 1 : cur === 1 ? 2 : 4;
+            setIsPlaying(next === 1);
+            setShuttleSpeed(next);
+          }}
+          onAddMarker={() => {
+            void runUiTool('manage_markers', {
+              action: 'create',
+              fromFrame: playheadFrame,
+              durationFrames: 0,
+              color: 'yellow',
+              note: tt('标记', 'Marker'),
+            });
+          }}
+          onTrimToPlayhead={(side) => {
+            if (externalLocked) return;
+            const curIds = selectedIds.length > 0 ? selectedIds : selectedItemId ? [selectedItemId] : [];
+            let target: TimelineItem | null = null;
+            for (const id of curIds) {
+              const it = activeTimeline.items[id];
+              if (
+                it &&
+                !activeTimeline.tracks[it.track]?.locked &&
+                playheadFrame > it.startFrame &&
+                playheadFrame < it.startFrame + it.durationInFrames
+              ) {
+                target = it;
+                break;
+              }
+            }
+            if (!target) {
+              const mainId = getMainTrackId(activeTimeline);
+              for (const tid of [
+                ...(selectedTrackId ? [selectedTrackId] : []),
+                mainId,
+                ...activeTimeline.trackOrder,
+              ]) {
+                if (activeTimeline.tracks[tid]?.locked) continue;
+                for (const id of activeTimeline.itemOrderByTrack[tid] ?? []) {
+                  const it = activeTimeline.items[id];
+                  if (it && playheadFrame > it.startFrame && playheadFrame < it.startFrame + it.durationInFrames) {
+                    target = it;
+                    break;
+                  }
+                }
+                if (target) break;
+              }
+            }
+            if (!target) {
+              showToast(tt('请将播放头停在需要裁剪的片段中间', 'Move playhead inside a clip to trim'));
+              return;
+            }
+            const mainId = getMainTrackId(activeTimeline);
+            const magnetOn = readInteractionMainMagnet(activeTimeline);
+            void runUiTool('edit_timeline_ops', {
+              action: side === 'left' ? 'trim_left' : 'trim_right',
+              itemId: target.id,
+              atFrame: playheadFrame,
+              ripple: magnetOn && target.track === mainId,
+            });
+          }}
+          onToast={showToast}
           previewQualityMode={previewQualityMode}
           onTogglePreviewQualityMode={(mode) => {
             setPreviewQualityMode(mode);
@@ -2485,12 +2887,18 @@ export function App() {
             });
           }}
           onApplyQuickEffect={async (itemId, assetId) => {
-            await runUiTool('manage_effects', {
+            const res = (await runUiToolWithResult('manage_effects', {
               action: 'add',
               targetItemId: itemId,
               assetId,
-            });
+            })) as { effect?: { id?: string } } | null;
+            const fxId = res?.effect?.id;
+            if (REGION_EFFECT_ASSET_IDS.has(assetId) && typeof fxId === 'string') {
+              setSelectedSubTarget({ kind: 'effect', itemId, effectId: fxId });
+            }
           }}
+          selectedSubTarget={selectedSubTarget}
+          onSelectSubTarget={setSelectedSubTarget}
           onSetZoom={async (itemId, zoom) => {
             if (!zoom) {
               await runUiTool('edit_item', {
@@ -2597,14 +3005,65 @@ export function App() {
         )}
       </div>
 
+      <PanelResizer
+        direction="vertical"
+        invert
+        value={timelineHeight}
+        min={180}
+        max={typeof window !== 'undefined' ? Math.max(280, Math.round(window.innerHeight * 0.6)) : 540}
+        label={tt('上下拖动调整时间轴高度', 'Drag to resize timeline height')}
+        onChange={setTimelineHeight}
+        onCommit={(v) => {
+          try {
+            localStorage.setItem('zrjd.layout.timelineH', String(v));
+          } catch {
+            // ignore
+          }
+        }}
+        onReset={() => {
+          setTimelineHeight(270);
+          try {
+            localStorage.removeItem('zrjd.layout.timelineH');
+          } catch {
+            // ignore
+          }
+        }}
+      />
+
       <TimelinePanel
+        heightPx={timelineHeight}
         timeline={activeTimeline}
         playheadFrame={playheadFrame}
         isPlaying={isPlaying}
         totalFrames={totalFrames}
         selectedItemId={selectedItemId}
+        onPausePlayback={() => {
+          setShuttleSpeed(0);
+          setIsPlaying(false);
+        }}
+        onApplyEffect={async (assetId: string, explicitItemId?: string) => {
+          const targetId = explicitItemId ?? selectedItem?.id;
+          if (!targetId) return;
+          const res = (await runUiToolWithResult('manage_effects', {
+            action: 'add',
+            targetItemId: targetId,
+            assetId,
+          })) as { effect?: { id?: string } } | null;
+          const fxId = res?.effect?.id;
+          if (explicitItemId && explicitItemId !== selectedItem?.id) {
+            handleSelectItemIds([explicitItemId]);
+          }
+          if (REGION_EFFECT_ASSET_IDS.has(assetId) && typeof fxId === 'string') {
+            setSelectedSubTarget({ kind: 'effect', itemId: targetId, effectId: fxId });
+          }
+        }}
         selectedCueId={selectedCueId}
-        onSelectCue={setSelectedCueId}
+        onSelectCue={handleSelectCue}
+        selectedTransitionId={
+          selectedSubTarget?.kind === 'transition' ? selectedSubTarget.transitionId : null
+        }
+        onSelectTransition={handleSelectTransition}
+        hasSubSelection={Boolean(selectedSubTarget)}
         zoomPxPerSec={zoomPxPerSec}
         disabled={externalLocked}
         onZoomChange={setZoomPxPerSec}
@@ -2634,9 +3093,7 @@ export function App() {
           await runUiTool('duplicate_item', { itemId: selectedItemId });
         }}
         onDeleteSelected={async () => {
-          if (!selectedItemId) return;
-          await runUiTool('remove_item', { itemId: selectedItemId });
-          handleSelectItemIds([]);
+          await deleteCurrentSelection(false);
         }}
         onUpdateItemTiming={async (itemId, patch) => {
           if (patch.track) {
@@ -2891,7 +3348,6 @@ export function App() {
       <WindowCloseConfirmDialog />
 
       {toast && <div className="zrjd-toast">{toast}</div>}
-      <GlassOverlayHost enabled={skinFamily === 'liquid-glass'} themeMode={resolvedTheme} />
     </div>
   );
 }

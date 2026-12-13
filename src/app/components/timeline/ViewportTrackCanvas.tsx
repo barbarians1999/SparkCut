@@ -25,7 +25,7 @@ import { formatShortTime } from '../../utils/format';
 import { CaptionTrackLane } from './CaptionTrackLane';
 import { ClipEffectBadges } from './ClipEffectBadges';
 import { ClipMediaLayers } from './ClipMediaLayers';
-import { NewTrackDropZone, parseDraggedAssetPayload, type DroppedAssetPayload } from './NewTrackDropZone';
+import { parseDraggedAssetPayload, type DroppedAssetPayload } from './NewTrackDropZone';
 import {
   ITEM_COLOR_BY_KIND,
   MARKER_HEX,
@@ -457,6 +457,8 @@ interface VirtualizedTrackLaneProps {
   onTransitionMouseDown: (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem, incomingItemId: string) => void;
   onTransitionContextMenu: (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem) => void;
   onSelectCue: (cueId: string | null) => void;
+  onPausePlayback?: () => void;
+  onApplyEffect?: (assetId: string, targetItemId?: string) => Promise<void>;
   onSnapGuideChange: (frame: number | null) => void;
   onRunTool?: (toolName: string, args: Record<string, unknown>) => Promise<void>;
   onNotify: (msg: string) => void;
@@ -506,6 +508,8 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
   onTransitionMouseDown,
   onTransitionContextMenu,
   onSelectCue,
+  onPausePlayback,
+  onApplyEffect,
   onSnapGuideChange,
   onRunTool,
   onNotify,
@@ -684,6 +688,7 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
           selectedCueId={selectedCueId}
           disabled={disabled}
           onSelectCue={onSelectCue}
+          onPausePlayback={onPausePlayback}
           onSnapGuideChange={onSnapGuideChange}
           onRunTool={onRunTool}
           onToast={onNotify}
@@ -795,6 +800,7 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
             onClipContextMenu={onClipContextMenu}
             onClipDoubleClick={onClipDoubleClick}
             onRunTool={onRunTool}
+            onApplyEffect={onApplyEffect}
             onNotify={onNotify}
           />
         );
@@ -868,6 +874,7 @@ export interface ViewportTrackCanvasProps {
   kindLabel: (kind: string) => string;
   frameFromClientX: (clientX: number) => number;
   onWheel: (e: ReactWheelEvent<HTMLDivElement>) => void;
+  onLanesScroll?: () => void;
   onMouseLeave: () => void;
   onCanvasMouseDown: (e: ReactMouseEvent<HTMLDivElement>) => void;
   onCanvasMouseMove: (e: ReactMouseEvent<HTMLDivElement>) => void;
@@ -890,6 +897,8 @@ export interface ViewportTrackCanvasProps {
   onTransitionMouseDown: (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem, incomingItemId: string) => void;
   onTransitionContextMenu: (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem) => void;
   onSelectCue: (cueId: string | null) => void;
+  onPausePlayback?: () => void;
+  onApplyEffect?: (assetId: string, targetItemId?: string) => Promise<void>;
   onSnapGuideChange: (frame: number | null) => void;
   onRunTool?: (toolName: string, args: Record<string, unknown>) => Promise<void>;
   onCreateTrack: (kind: TrackKind) => Promise<void>;
@@ -957,6 +966,7 @@ interface ClipNodeProps {
   onClipContextMenu: (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem) => void;
   onClipDoubleClick: (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem) => void;
   onRunTool?: (toolName: string, args: Record<string, unknown>) => Promise<void>;
+  onApplyEffect?: (assetId: string, targetItemId?: string) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -1010,6 +1020,7 @@ const ClipNode = memo(function ClipNode({
   onClipContextMenu,
   onClipDoubleClick,
   onRunTool,
+  onApplyEffect,
   onNotify,
 }: ClipNodeProps) {
   return (
@@ -1032,9 +1043,25 @@ const ClipNode = memo(function ClipNode({
       }}
       onMouseDown={(e) => onClipMouseDown(e, item, 'move')}
       onDragOver={(e) => {
-        if (!e.altKey || disabled || isLocked) return;
-        if (!['video', 'image', 'gif', 'svg', 'audio'].includes(item.kind)) return;
+        if (disabled || isLocked) return;
         const types = Array.from(e.dataTransfer.types);
+        const isFxDrop = types.includes('application/x-zrjd-effect');
+        if (isFxDrop) {
+          if (
+            !['video', 'image', 'gif', 'svg', 'solid', 'text', 'shape', 'motion-graphic'].includes(
+              item.kind,
+            )
+          ) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = 'copy';
+          if (!isAltDropTarget) onSetAltDropClipId(id);
+          return;
+        }
+        if (!e.altKey) return;
+        if (!['video', 'image', 'gif', 'svg', 'audio'].includes(item.kind)) return;
         if (
           !types.includes('application/x-zrjd-asset') &&
           !types.includes('application/x-openchatcut-editor-item') &&
@@ -1051,6 +1078,41 @@ const ClipNode = memo(function ClipNode({
         if (isAltDropTarget) onSetAltDropClipId(null);
       }}
       onDrop={(e) => {
+        const rawFx = e.dataTransfer.getData('application/x-zrjd-effect');
+        if (rawFx) {
+          e.preventDefault();
+          e.stopPropagation();
+          onSetAltDropClipId(null);
+          onSetDropHoverTrackId(null);
+          if (disabled || isLocked) {
+            if (isLocked) onNotify(lockedReplaceMsg);
+            return;
+          }
+          if (
+            !['video', 'image', 'gif', 'svg', 'solid', 'text', 'shape', 'motion-graphic'].includes(
+              item.kind,
+            )
+          ) {
+            return;
+          }
+          try {
+            const fxPayload = JSON.parse(rawFx) as { assetId?: string };
+            if (typeof fxPayload?.assetId === 'string' && fxPayload.assetId) {
+              if (onApplyEffect) {
+                void onApplyEffect(fxPayload.assetId, item.id);
+              } else if (onRunTool) {
+                void onRunTool('manage_effects', {
+                  action: 'add',
+                  targetItemId: item.id,
+                  assetId: fxPayload.assetId,
+                });
+              }
+            }
+          } catch {
+            // ignore invalid payload
+          }
+          return;
+        }
         if (!e.altKey) return;
         const payload = parseDraggedAssetPayload(e.dataTransfer);
         if (!payload) return;
@@ -1230,6 +1292,7 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
   kindLabel,
   frameFromClientX,
   onWheel,
+  onLanesScroll,
   onMouseLeave,
   onCanvasMouseDown,
   onCanvasMouseMove,
@@ -1248,12 +1311,12 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
   onTransitionMouseDown,
   onTransitionContextMenu,
   onSelectCue,
+  onPausePlayback,
+  onApplyEffect,
   onSnapGuideChange,
   onRunTool,
-  onCreateTrack,
   onNotify,
 }: ViewportTrackCanvasProps) {
-  const { tt } = useT();
   const [viewportMetrics, setViewportMetrics] = useState({ scrollLeft: 0, width: 1200 });
   const scrollRafRef = useRef<number | null>(null);
 
@@ -1263,6 +1326,7 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
     if (headersRef.current) {
       headersRef.current.scrollTop = el.scrollTop;
     }
+    onLanesScroll?.();
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null;
@@ -1292,7 +1356,7 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
       ro.disconnect();
       if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
     };
-  }, [lanesRef, syncViewportMetrics]);
+  }, [headersRef, lanesRef, onLanesScroll, syncViewportMetrics]);
 
   const visibleWindow = useMemo(() => {
     const step = Math.max(32, Math.floor(viewportMetrics.width * 0.1));
@@ -1451,26 +1515,14 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
               onTransitionMouseDown={onTransitionMouseDown}
               onTransitionContextMenu={onTransitionContextMenu}
               onSelectCue={onSelectCue}
+              onPausePlayback={onPausePlayback}
+              onApplyEffect={onApplyEffect}
               onSnapGuideChange={onSnapGuideChange}
               onRunTool={onRunTool}
               onNotify={onNotify}
             />
           );
         })}
-
-        {/* Bottom Explicit Track Creation Bar (Zero Drop-to-Create) */}
-        <NewTrackDropZone
-          disabled={disabled}
-          onExplicitCreateTrack={(kind) => onCreateTrack(kind)}
-          onForbiddenDrop={() =>
-            onNotify(
-              tt(
-                '拖拽不会自动新建轨道，请拖入已有轨道或点击「新建轨道」',
-                'Drop does not auto-create tracks; drop onto an existing track or click + Add',
-              ),
-            )
-          }
-        />
 
         {/* Preview Axis Hover Guide */}
         {previewAxis && previewAxisHoverFrame !== null && !isPlaying && (

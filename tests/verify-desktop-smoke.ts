@@ -372,13 +372,26 @@ async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: strin
       `Boolean(document.querySelector('.zrjd-clip'))`,
       'Added clip rendered on timeline',
     );
-    await s1.cdp.evalJs(`document.querySelector('.zrjd-clip')?.click()`);
+    await s1.cdp.evalJs(`(() => {
+      const c = document.querySelector('.zrjd-clip');
+      if (!c) throw new Error('Clip missing');
+      c.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 }));
+      window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    })()`);
     await new Promise((r) => setTimeout(r, 200));
 
-    // Verify GlassOverlayHost mounted in liquid-glass mode
+    // Verify WebGL2 liquid-glass overlay is disabled and frosted-glass pure-text rail fits cleanly
     await s1.cdp.waitFor(
-      `Boolean(document.querySelector('[data-cc-gl]') && document.querySelector('canvas[data-gl-for]'))`,
-      'GlassOverlayHost WebGL2 controls mounted in liquid-glass skin',
+      `(() => {
+        const hasGl = Boolean(document.querySelector('[data-cc-gl]') || document.querySelector('canvas[data-gl-for]'));
+        const rail = document.querySelector('.zrjd-library-rail');
+        const railBtns = [...document.querySelectorAll('.zrjd-rail-btn')];
+        const inspTabs = document.querySelector('.zrjd-insp-tabs');
+        const noSvgInRail = railBtns.every((b) => !b.querySelector('svg'));
+        const fits = Boolean(rail && rail.scrollWidth <= rail.clientWidth + 1);
+        return !hasGl && railBtns.length === 7 && noSvgInRail && fits && Boolean(inspTabs);
+      })()`,
+      'Frosted-glass pure-text library rail & inspector tabs verified without WebGL2 overlay',
     );
 
     // Silent frame capture via zrjdApi.exportPreviewFrames
@@ -412,13 +425,13 @@ async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: strin
     );
     assert(expRes?.ok === true && existsSync(exportMp4), `Smoke export MP4 failed: ${JSON.stringify(expRes)}`);
 
-    // Switch skin to 'material' (light mode) via SkinPicker UI (separated ticks so React state updates)
+    // Switch skin to 'studio' (light mode) via SkinPicker UI (separated ticks so React state updates)
     await s1.cdp.evalJs(`document.querySelector('.zrjd-skin-picker-trigger').click()`);
-    await s1.cdp.waitFor(`Boolean(document.querySelector('[data-skin-choice="material"]'))`, 'SkinPicker popover opened');
-    await s1.cdp.evalJs(`document.querySelector('[data-skin-choice="material"]').click()`);
+    await s1.cdp.waitFor(`Boolean(document.querySelector('[data-skin-choice="studio"]'))`, 'SkinPicker popover opened');
+    await s1.cdp.evalJs(`document.querySelector('[data-skin-choice="studio"]').click()`);
     await s1.cdp.waitFor(
-      `document.documentElement.getAttribute('data-skin') === 'material' && document.querySelector('[data-skin-choice="material"]')?.classList.contains('is-active')`,
-      'Switched skin family to material',
+      `document.documentElement.getAttribute('data-skin') === 'studio' && document.querySelector('[data-skin-choice="studio"]')?.classList.contains('is-active')`,
+      'Switched skin family to studio',
     );
     await new Promise((r) => setTimeout(r, 100));
     await s1.cdp.evalJs(`(() => {
@@ -430,8 +443,8 @@ async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: strin
       document.querySelector('.zrjd-skin-picker-backdrop')?.click();
     })()`);
     await s1.cdp.waitFor(
-      `document.documentElement.getAttribute('data-skin') === 'material' && document.documentElement.getAttribute('data-theme') === 'light'`,
-      'Switched skin to material/light',
+      `document.documentElement.getAttribute('data-skin') === 'studio' && document.documentElement.getAttribute('data-theme') === 'light'`,
+      'Switched skin to studio/light',
     );
 
     // Toggle proxy setting via SettingsModal UI (Proxy & Cache tab -> Original Quality + 540p)
@@ -476,7 +489,7 @@ async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: strin
           const parsed = JSON.parse(await readFile(settingsDiskPath, 'utf8')) as Record<string, unknown>;
           savedCfg = parsed;
           if (
-            parsed.skinFamily === 'material' &&
+            parsed.skinFamily === 'studio' &&
             parsed.skinModePref === 'light' &&
             parsed.previewQualityMode === 'original' &&
             parsed.proxyResolution === '540p'
@@ -491,7 +504,7 @@ async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: strin
     }
     assert(existsSync(settingsDiskPath), `app-settings.json missing at ${settingsDiskPath}`);
     assert(
-      savedCfg.skinFamily === 'material' &&
+      savedCfg.skinFamily === 'studio' &&
         savedCfg.skinModePref === 'light' &&
         savedCfg.previewQualityMode === 'original' &&
         savedCfg.proxyResolution === '540p',
@@ -513,13 +526,13 @@ async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: strin
       `({ skin: document.documentElement.getAttribute('data-skin'), theme: document.documentElement.getAttribute('data-theme') })`,
     );
     assert(
-      persistedAttrs.skin === 'material' && persistedAttrs.theme === 'light',
+      persistedAttrs.skin === 'studio' && persistedAttrs.theme === 'light',
       `Skin/theme did not persist across restart: ${JSON.stringify(persistedAttrs)}`,
     );
 
     const appSettingsAfter = await s2.cdp.evalJs<Record<string, unknown>>(`window.zrjdApi.getAppSettings()`);
     assert(
-      appSettingsAfter.skinFamily === 'material' &&
+      appSettingsAfter.skinFamily === 'studio' &&
         appSettingsAfter.skinModePref === 'light' &&
         appSettingsAfter.previewQualityMode === 'original' &&
         appSettingsAfter.proxyResolution === '540p',
@@ -537,7 +550,7 @@ async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: strin
     await s2.closeAndVerify('Smoke2-Session2');
   }
 
-  console.log('PASS [2/2]: Isolated create, edit, frame-capture, export, material skin & proxy persistence verified across restart.');
+  console.log('PASS [2/2]: Isolated create, edit, frame-capture, export, studio skin & proxy persistence verified across restart.');
 }
 
 async function main(): Promise<void> {
@@ -549,7 +562,7 @@ async function main(): Promise<void> {
   await runFastWebglSmoke(electronBin, mainEntry);
   await runIsolatedPersistenceSmoke(electronBin, mainEntry);
 
-  console.log('PASS: ALL Desktop Smoke checks verified (WebGL2 render, GlassOverlayHost, isolated workflow, restart persistence, 0 orphan processes).');
+  console.log('PASS: ALL Desktop Smoke checks verified (WebGL2 render, frosted-glass UI, isolated workflow, restart persistence, 0 orphan processes).');
 }
 
 main().catch((err) => {

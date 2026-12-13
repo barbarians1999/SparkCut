@@ -127,7 +127,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.1.0';
+  return '0.1.5';
 }
 
 export interface ProjectCommittedEvent {
@@ -137,10 +137,16 @@ export interface ProjectCommittedEvent {
   readonly summary?: string;
 }
 
+export interface AssetsImportedEvent {
+  readonly projectId: string;
+  readonly assets: readonly MediaAsset[];
+}
+
 export interface SessionEngineOptions {
   readonly dataDir?: string;
   readonly cacheDir?: string;
   readonly onProjectCommitted?: (event: ProjectCommittedEvent) => void;
+  readonly onAssetsImported?: (event: AssetsImportedEvent) => void;
   readonly editorBaseUrl?: string;
   readonly allowUnattendedExport?: boolean;
   readonly sessionHeartbeatTimeoutMs?: number;
@@ -224,6 +230,7 @@ export class SessionEngine {
   readonly cacheDir: string;
   readonly exportRunner: HeadlessExportRunner;
   private readonly onProjectCommitted?: (event: ProjectCommittedEvent) => void;
+  private readonly onAssetsImported?: (event: AssetsImportedEvent) => void;
   private readonly editorBaseUrl: string;
   private readonly allowUnattendedExport: boolean;
   private readonly sessionHeartbeatTimeoutMs: number;
@@ -240,6 +247,7 @@ export class SessionEngine {
     this.dataDir = resolveDataRoot(options.dataDir);
     this.cacheDir = resolveRebuildableCacheRoot(options.cacheDir, this.dataDir);
     this.onProjectCommitted = options.onProjectCommitted;
+    this.onAssetsImported = options.onAssetsImported;
     this.editorBaseUrl = options.editorBaseUrl ?? 'http://127.0.0.1:5199';
     this.allowUnattendedExport =
       options.allowUnattendedExport ?? process.env.ZRJD_ALLOW_MCP_EXPORT === '1';
@@ -1414,6 +1422,14 @@ export class SessionEngine {
       );
       imported.push(asset);
       resolvedByIndex[i] = asset;
+    }
+
+    if (imported.length > 0 && this.onAssetsImported) {
+      try {
+        this.onAssetsImported({ projectId: doc.id, assets: imported });
+      } catch {
+        // ignore hook failure
+      }
     }
 
     return { imported, duplicateCount, unsupportedFiles, errors };

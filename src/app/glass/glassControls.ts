@@ -7,6 +7,7 @@ import { getGlassEngine, type GlassEngine, type GlassView, type LensFrame } from
 import { GLIDE, PRESS, TRAVEL, clamp, lerp, stepSpring, type Spring } from './springs';
 
 export const GLASS_TABS_SELECTOR = [
+  '.zrjd-library-rail',
   '.zrjd-insp-tabs',
   '.zrjd-insp-segmented',
   '.zrjd-skin-picker-mode-group',
@@ -328,6 +329,8 @@ class TabsView extends ViewBase<TabsMeasure> {
     const scrollOffset = host.scrollLeft || 0;
     for (const child of host.children) {
       if (!(child instanceof HTMLElement) || child === this.canvas) continue;
+      // 选中项的文字由真实按钮自己显示；再画进玻璃背景会因折射出现重影
+      if (child.matches(SELECTED_SELECTOR)) continue;
       const text = child.textContent?.trim();
       if (!text) continue;
       const cs = getComputedStyle(child);

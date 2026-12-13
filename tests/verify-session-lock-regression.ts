@@ -22,7 +22,7 @@ import {
 
 async function main(): Promise<void> {
   const workDir = await cleanDir(path.join(TEST_DATA_ROOT, 'session_lock_regression'));
-  const cliEntry = path.join(REPO_ROOT, 'dist-cli', 'zrjd.mjs');
+  const cliEntry = path.join(REPO_ROOT, 'dist-cli', 'scut.mjs');
   assert(existsSync(cliEntry), `Built CLI missing at ${cliEntry}`);
 
   // ── 1. Stale PID recovery & concurrent edit.lock contention ─────────────────

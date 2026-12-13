@@ -4,19 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron';
-import {
-  AssistantAgent,
-  type AssistantChatMessage,
-  type AssistantChatRequest,
-} from '../src/ai/assistantAgent';
-import {
-  AssistantConfigStore,
-  createSafeStorageCipher,
-  type AssistantConfigPatch,
-  type StockProviderId,
-} from '../src/ai/assistantConfig';
-import { StockMediaService, type StockMediaKind } from '../src/ai/stockMediaService';
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import type {
   AppSettings,
   ApplyUpdateResult,
@@ -54,7 +42,9 @@ import {
   readProjectLock,
 } from '../src/core/projectStore';
 import { sharedFontRegistry } from '../src/layers/FontRegistry';
+import { AudioAssetCache } from '../src/media/AudioAssetCache';
 import { extractPcmWindow } from '../src/media/AudioMixPlanner';
+import type { ProjectDoc } from '../src/core/types';
 import {
   cancelAsrJob,
   discoverLocalAsrEnvironment,
@@ -119,7 +109,7 @@ function normalizeAppSettings(raw: unknown): AppSettings {
   const obj = raw && typeof raw === 'object' ? (raw as Partial<AppSettings>) : {};
   const skinFamily =
     obj.skinFamily === 'constructivism' ||
-    obj.skinFamily === 'material' ||
+    obj.skinFamily === 'studio' ||
     obj.skinFamily === 'minimalism'
       ? obj.skinFamily
       : 'liquid-glass';
@@ -209,7 +199,7 @@ function resolvePaths() {
       ? path.join(resourcesPath, 'public')
       : path.join(appRoot, 'public');
 
-  let appVersion = '0.1.0';
+  let appVersion = '0.1.5';
   const pkgPath = path.join(appRoot, 'package.json');
   if (existsSync(pkgPath)) {
     try {
@@ -233,8 +223,8 @@ function resolvePaths() {
 function resolveCliEntryPath(appRoot: string): string | null {
   const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
   const candidates = [
-    ...(resourcesPath ? [path.join(resourcesPath, 'cli', 'zrjd.mjs')] : []),
-    path.join(appRoot, 'dist-cli', 'zrjd.mjs'),
+    ...(resourcesPath ? [path.join(resourcesPath, 'cli', 'scut.mjs')] : []),
+    path.join(appRoot, 'dist-cli', 'scut.mjs'),
   ];
   return candidates.find((p) => existsSync(p)) ?? null;
 }
@@ -274,15 +264,17 @@ export async function installCliToPath(appRoot: string): Promise<CliInstallResul
     return {
       ok: false,
       binPath: '',
-      message: '未找到命令行入口文件 (zrjd.mjs)，请先执行构建或重新安装软件。',
+      message: '未找到命令行入口文件 (scut.mjs)，请先执行构建或重新安装软件。',
     };
   }
 
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA?.trim() || path.join(os.homedir(), 'AppData', 'Local');
     const binDir = path.join(localAppData, 'ZuorenJiandao2', 'bin');
-    const binPath = path.join(binDir, 'zrjd.cmd');
+    const binPath = path.join(binDir, 'scut.cmd');
+    const legacyBinPath = path.join(binDir, 'zrjd.cmd');
     await mkdir(binDir, { recursive: true });
+    await rm(legacyBinPath, { force: true }).catch(() => undefined);
     const cmdBody = [
       '@echo off',
       'setlocal',
@@ -306,15 +298,17 @@ export async function installCliToPath(appRoot: string): Promise<CliInstallResul
       targetPath: cliEntry,
       pathUpdated,
       message: pathUpdated
-        ? `已安装 zrjd 命令到 ${binPath} 并写入用户环境变量 PATH，重开终端即可直接使用 zrjd。`
+        ? `已安装 scut 命令到 ${binPath} 并写入用户环境变量 PATH，重开终端即可直接使用 scut。`
         : `已生成 ${binPath}；请将 ${binDir} 加入系统 PATH 环境变量后在终端使用。`,
     };
   }
 
   const binDir = path.join(os.homedir(), '.local', 'bin');
-  const binPath = path.join(binDir, 'zrjd');
+  const binPath = path.join(binDir, 'scut');
+  const legacyBinPath = path.join(binDir, 'zrjd');
   await mkdir(binDir, { recursive: true });
   await rm(binPath, { force: true }).catch(() => undefined);
+  await rm(legacyBinPath, { force: true }).catch(() => undefined);
   const escapedCli = cliEntry.replace(/'/g, "'\\''");
   const escapedExec = process.execPath.replace(/'/g, "'\\''");
   const shBody = [
@@ -336,8 +330,8 @@ export async function installCliToPath(appRoot: string): Promise<CliInstallResul
     targetPath: cliEntry,
     pathUpdated: pathHasLocalBin,
     message: pathHasLocalBin
-      ? `已安装 zrjd 命令到 ${binPath}，终端可直接运行 zrjd。`
-      : `已安装 zrjd 命令到 ${binPath}；若终端提示未找到命令，请将 ~/.local/bin 加入 PATH。`,
+      ? `已安装 scut 命令到 ${binPath}，终端可直接运行 scut。`
+      : `已安装 scut 命令到 ${binPath}；若终端提示未找到命令，请将 ~/.local/bin 加入 PATH。`,
   };
 }
 
@@ -544,6 +538,7 @@ async function sweepStartupOrphanTemps(
 
   await Promise.all([
     sweepMatches(path.join(dataDir, 'exports'), 2, 0, false),
+    sweepMatches(path.join(cacheDir, 'audio-cache'), 1, 0, false),
     sweepMatches(tempAudioDir, 1, 5 * 60 * 1000, true),
   ]);
 }
@@ -559,6 +554,7 @@ async function scanOrphanTmpStats(
     path.join(cacheDir, 'proxies'),
     path.join(cacheDir, 'filmstrips'),
     path.join(cacheDir, 'waveforms'),
+    path.join(cacheDir, 'audio-cache'),
     path.join(cacheDir, 'image-compat'),
     path.join(dataDir, 'exports'),
     tempAudioDir,
@@ -594,6 +590,7 @@ async function runDesktopApp(): Promise<void> {
   let assetServer: LocalAssetServerHandle | null = null;
   let decodePool: DualModeVideoDecodePool | null = null;
   let proxyManager: ProxyManager | null = null;
+  let audioAssetCache: AudioAssetCache | null = null;
   let directoryWatch: DirectoryWatchController | null = null;
   let cleaningUp = false;
   let appQuitting = false;
@@ -607,6 +604,46 @@ async function runDesktopApp(): Promise<void> {
 
   const fontStore = getSharedImportedFontStore({ dataDir });
 
+  const enqueueProjectAudioAssets = (doc: ProjectDoc): void => {
+    if (!audioAssetCache) return;
+    const timelineSources = new Set<string>();
+    const timelineAssetIds = new Set<string>();
+    const entries: Array<{ srcPath: string; priority: number; hasAudio?: boolean }> = [];
+
+    const activeTl = doc.timelines[doc.activeTimelineId];
+    if (activeTl) {
+      for (const item of Object.values(activeTl.items)) {
+        if (item.kind !== 'audio' && item.kind !== 'video') continue;
+        if (item.disabled === true || item.pictureDisabled === true) continue;
+        if (item.sourceAssetId) timelineAssetIds.add(item.sourceAssetId);
+        if (item.src) {
+          timelineSources.add(item.src);
+          entries.push({ srcPath: item.src, priority: 0 });
+        }
+        if (item.denoisedSrc) {
+          timelineSources.add(item.denoisedSrc);
+          entries.push({ srcPath: item.denoisedSrc, priority: 0 });
+        }
+      }
+    }
+
+    for (const asset of Object.values(doc.media)) {
+      if (asset.hasAudio === false) continue;
+      if (asset.kind !== 'video' && asset.kind !== 'audio') continue;
+      if (!asset.src) continue;
+      const isOnTimeline = timelineAssetIds.has(asset.id) || timelineSources.has(asset.src);
+      entries.push({
+        srcPath: asset.src,
+        priority: isOnTimeline ? 0 : 100,
+        hasAudio: asset.hasAudio,
+      });
+    }
+
+    if (entries.length > 0) {
+      audioAssetCache.enqueueAssets(entries);
+    }
+  };
+
   const sessionEngine = new SessionEngine({
     dataDir,
     cacheDir,
@@ -615,12 +652,18 @@ async function runDesktopApp(): Promise<void> {
         mainWindow.webContents.send('zrjd:project-committed', event);
       }
     },
+    onAssetsImported: ({ assets }) => {
+      if (!audioAssetCache || assets.length === 0) return;
+      const entries = assets
+        .filter((a) => a.hasAudio !== false && (a.kind === 'video' || a.kind === 'audio') && a.src)
+        .map((a) => ({ srcPath: a.src, priority: 50, hasAudio: a.hasAudio }));
+      if (entries.length > 0) {
+        audioAssetCache.enqueueAssets(entries);
+      }
+    },
   });
 
   let unsubExportProgress: (() => void) | null = null;
-  let assistantConfigStore: AssistantConfigStore | null = null;
-  let assistantAgent: AssistantAgent | null = null;
-  let stockMediaService: StockMediaService | null = null;
 
   const syncImportedFontsToRegistry = async (): Promise<ImportedFontRecord[]> => {
     const records = await fontStore.listFonts();
@@ -644,6 +687,12 @@ async function runDesktopApp(): Promise<void> {
       for (const asset of Object.values(doc.media)) {
         if (asset.src) paths.push(asset.src);
         if (asset.originalFilePath) paths.push(asset.originalFilePath);
+      }
+      for (const tl of Object.values(doc.timelines)) {
+        for (const item of Object.values(tl.items)) {
+          if (item.src) paths.push(item.src);
+          if (item.denoisedSrc) paths.push(item.denoisedSrc);
+        }
       }
       return paths;
     } catch {
@@ -688,6 +737,10 @@ async function runDesktopApp(): Promise<void> {
       proxyManager.dispose();
       proxyManager = null;
     }
+    if (audioAssetCache) {
+      await audioAssetCache.dispose().catch(() => {});
+      audioAssetCache = null;
+    }
     if (directoryWatch) {
       directoryWatch.dispose();
       directoryWatch = null;
@@ -725,7 +778,7 @@ async function runDesktopApp(): Promise<void> {
 
   await app.whenReady();
 
-  void sweepStartupOrphanTemps(dataDir, cacheDir, tempAudioDir).catch(() => {});
+  await sweepStartupOrphanTemps(dataDir, cacheDir, tempAudioDir).catch(() => {});
 
   decodePool = new DualModeVideoDecodePool({
     mode: 'preview',
@@ -738,6 +791,10 @@ async function runDesktopApp(): Promise<void> {
     proxyResolution: appSettings.proxyResolution,
     proxyMaxGb: appSettings.proxyMaxGb,
     proxyTtlDays: appSettings.proxyTtlDays,
+  });
+
+  audioAssetCache = new AudioAssetCache({
+    cacheDir,
   });
 
   proxyManager.on('updated', (ev) => {
@@ -757,6 +814,7 @@ async function runDesktopApp(): Promise<void> {
     proxyManager,
     getQualityMode: () => appSettings.previewQualityMode,
     fontStore,
+    getAudioAssetCache: () => audioAssetCache,
     cacheDir,
   });
 
@@ -767,29 +825,6 @@ async function runDesktopApp(): Promise<void> {
     writeDiscovery: true,
     owner: 'mcp',
     role: 'desktop-primary',
-  });
-
-  const safeCipher = createSafeStorageCipher(safeStorage);
-  assistantConfigStore = new AssistantConfigStore({
-    userDataRoot: dataDir,
-    cipher: safeCipher.cipher,
-    isEncryptionAvailable: () => {
-      if (!safeCipher.cipher) return false;
-      try {
-        return safeStorage.isEncryptionAvailable();
-      } catch {
-        return false;
-      }
-    },
-  });
-  assistantAgent = new AssistantAgent({
-    configStore: assistantConfigStore,
-    sessionEngine,
-  });
-  stockMediaService = new StockMediaService({
-    configStore: assistantConfigStore,
-    sessionEngine,
-    cacheDir,
   });
 
   unsubExportProgress = sessionEngine.exportRunner.onProgress((ev) => {
@@ -861,6 +896,7 @@ async function runDesktopApp(): Promise<void> {
   ipcMain.handle('zrjd:open-project', async (_ev, projectId: string) => {
     await sessionEngine.executeTool('target_project', { projectId }, 'ui');
     const doc = await readProject(projectId, dataDir);
+    enqueueProjectAudioAssets(doc);
     return { ok: true, doc };
   });
   ipcMain.handle(
@@ -1184,99 +1220,36 @@ async function runDesktopApp(): Promise<void> {
     return res;
   });
 
-  ipcMain.handle('zrjd:assistant-config-get', () =>
-    assistantConfigStore!.getSanitizedConfig(),
-  );
-
-  ipcMain.handle('zrjd:assistant-config-set', (_ev, patch: AssistantConfigPatch = {}) =>
-    assistantConfigStore!.updateConfig(patch),
-  );
-
-  ipcMain.handle('zrjd:assistant-list-skills', () => assistantAgent!.listSkills());
-
-  ipcMain.handle(
-    'zrjd:assistant-chat',
-    (
-      _ev,
-      messagesOrReq: AssistantChatMessage[] | AssistantChatRequest,
-      projectId?: string,
-      opts?: { timelineId?: string; skillId?: string; maxToolRounds?: number },
-    ) => {
-      const req: AssistantChatRequest = Array.isArray(messagesOrReq)
-        ? {
-            messages: messagesOrReq,
-            ...(projectId ? { projectId } : {}),
-            ...(opts?.timelineId ? { timelineId: opts.timelineId } : {}),
-            ...(opts?.skillId ? { skillId: opts.skillId } : {}),
-            ...(typeof opts?.maxToolRounds === 'number'
-              ? { maxToolRounds: opts.maxToolRounds }
-              : {}),
-          }
-        : messagesOrReq;
-      return assistantAgent!.chat(req);
-    },
-  );
-
-  ipcMain.handle(
-    'zrjd:stock-search',
-    (
-      _ev,
-      queryOrOpts:
-        | string
-        | {
-            query: string;
-            provider?: StockProviderId;
-            kind?: StockMediaKind;
-            limit?: number;
-          },
-      provider?: StockProviderId,
-      kind?: StockMediaKind,
-    ) => stockMediaService!.searchStock(queryOrOpts, provider, kind),
-  );
-
-  ipcMain.handle(
-    'zrjd:stock-import',
-    (
-      _ev,
-      urlOrReq:
-        | string
-        | {
-            url: string;
-            projectId: string;
-            provider?: StockProviderId;
-            kind?: StockMediaKind;
-            title?: string;
-            addToTimeline?: boolean;
-            track?: string;
-            startFrame?: number;
-          },
-      projectId?: string,
-      opts?: {
-        provider?: StockProviderId;
-        kind?: StockMediaKind;
-        title?: string;
-        addToTimeline?: boolean;
-        track?: string;
-        startFrame?: number;
-      },
-    ) => {
-      if (typeof urlOrReq === 'string') {
-        return stockMediaService!.importStockToProject({
-          url: urlOrReq,
-          projectId: projectId ?? '',
-          ...(opts ?? {}),
-        });
-      }
-      return stockMediaService!.importStockToProject(urlOrReq);
-    },
-  );
-
   ipcMain.handle('zrjd:get-active-export-jobs', (_ev, projectId?: string) =>
     sessionEngine.exportRunner.getActiveExportJobs(projectId),
   );
 
   ipcMain.handle('zrjd:estimate-export-preflight', (_ev, params: ExportPreflightParams) =>
     sessionEngine.exportRunner.estimateExportPreflight(params),
+  );
+
+  ipcMain.handle(
+    'zrjd:save-canvas-snapshot',
+    async (
+      _ev,
+      payload: { projectId: string; dataUrl: string; frame?: number },
+    ): Promise<{ ok: boolean; filePath?: string; error?: string }> => {
+      try {
+        const dataUrl = String(payload?.dataUrl ?? '');
+        const match = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+        if (!match) return { ok: false, error: '无效的截图数据' };
+        const safeProj = String(payload?.projectId ?? 'project').replace(/[^a-zA-Z0-9_-]/g, '_');
+        const snapDir = path.join(dataDir, 'projects', safeProj, 'snapshots');
+        await mkdir(snapDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const frameTag = typeof payload?.frame === 'number' ? `_f${Math.max(0, Math.round(payload.frame))}` : '';
+        const outPath = path.join(snapDir, `frame_${stamp}${frameTag}.png`);
+        await writeFile(outPath, Buffer.from(match[1]!, 'base64'));
+        return { ok: true, filePath: outPath };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
   );
 
   // M2: Directory Watch & Multicam Sync
@@ -1356,6 +1329,10 @@ async function runDesktopApp(): Promise<void> {
   );
 
   ipcMain.handle('zrjd:get-proxy-stats', async () => {
+    const audioStats = audioAssetCache
+      ? await audioAssetCache.getStats()
+      : { count: 0, bytes: 0, maxBytes: 0, activeExtractions: 0, queuedCount: 0, orphanTmp: { count: 0, bytes: 0 } };
+
     if (!proxyManager) {
       const orphanTmp = await scanOrphanTmpStats(cacheDir, dataDir, tempAudioDir);
       return {
@@ -1369,15 +1346,35 @@ async function runDesktopApp(): Promise<void> {
         },
         filmstrips: { count: 0, bytes: 0 },
         waveforms: { count: 0, bytes: 0 },
+        audioCache: {
+          count: audioStats.count,
+          bytes: audioStats.bytes,
+          maxBytes: audioStats.maxBytes,
+        },
         orphanTmp,
-        totalBytes: orphanTmp.bytes,
+        totalBytes: orphanTmp.bytes + audioStats.bytes,
       };
     }
-    return proxyManager.getCacheStats(cacheDir);
+    const baseStats = await proxyManager.getCacheStats(cacheDir);
+    return {
+      ...baseStats,
+      audioCache: {
+        count: audioStats.count,
+        bytes: audioStats.bytes,
+        maxBytes: audioStats.maxBytes,
+      },
+      orphanTmp: {
+        count: baseStats.orphanTmp.count + audioStats.orphanTmp.count,
+        bytes: baseStats.orphanTmp.bytes + audioStats.orphanTmp.bytes,
+      },
+      totalBytes: baseStats.totalBytes + audioStats.bytes + audioStats.orphanTmp.bytes,
+    };
   });
 
   ipcMain.handle('zrjd:set-playback-busy', (_ev, busy: boolean) => {
-    proxyManager?.setPausedByPlayback(Boolean(busy));
+    const isBusy = Boolean(busy);
+    proxyManager?.setPausedByPlayback(isBusy);
+    audioAssetCache?.setPlaybackBusy(isBusy);
     return { ok: true };
   });
 
@@ -1408,8 +1405,13 @@ async function runDesktopApp(): Promise<void> {
     'zrjd:cleanup-caches',
     async (
       _ev,
-      scope: 'inactive' | 'all' | 'non-active' | 'all-proxies' | 'thumbnails' = 'inactive',
+      scope: 'inactive' | 'all' | 'non-active' | 'all-proxies' | 'thumbnails' | 'audio-cache' = 'inactive',
     ) => {
+      if (scope === 'audio-cache') {
+        if (!audioAssetCache) return { removed: 0, freedBytes: 0 };
+        return audioAssetCache.cleanup('all', []);
+      }
+
       if (scope === 'thumbnails') {
         let removed = 0;
         let freedBytes = 0;
@@ -1432,17 +1434,38 @@ async function runDesktopApp(): Promise<void> {
         return { removed, freedBytes };
       }
 
-      if (!proxyManager) {
-        return { removed: 0, freedBytes: 0 };
+      const activePaths = await getActiveProjectMediaPaths();
+      if (scope === 'all') {
+        const proxyRes = proxyManager
+          ? await proxyManager.cleanupCaches('all', [])
+          : { removed: 0, freedBytes: 0 };
+        const audioRes = audioAssetCache
+          ? await audioAssetCache.cleanup('all', [])
+          : { removed: 0, freedBytes: 0 };
+        await evictActiveProjectDecodeCache();
+        return {
+          removed: proxyRes.removed + audioRes.removed,
+          freedBytes: proxyRes.freedBytes + audioRes.freedBytes,
+        };
       }
 
-      const activePaths = await getActiveProjectMediaPaths();
-      if (scope === 'all' || scope === 'all-proxies') {
+      if (scope === 'all-proxies') {
+        if (!proxyManager) return { removed: 0, freedBytes: 0 };
         const res = await proxyManager.cleanupCaches('all', []);
         await evictActiveProjectDecodeCache();
         return res;
       }
-      return proxyManager.cleanupCaches('inactive', activePaths);
+
+      const proxyRes = proxyManager
+        ? await proxyManager.cleanupCaches('inactive', activePaths)
+        : { removed: 0, freedBytes: 0 };
+      const audioRes = audioAssetCache
+        ? await audioAssetCache.cleanup('inactive', activePaths)
+        : { removed: 0, freedBytes: 0 };
+      return {
+        removed: proxyRes.removed + audioRes.removed,
+        freedBytes: proxyRes.freedBytes + audioRes.freedBytes,
+      };
     },
   );
 
@@ -1523,7 +1546,7 @@ async function runDesktopApp(): Promise<void> {
       endpoint,
       token: mcpToken,
       discoveryPath,
-      cliCommand: 'zrjd',
+      cliCommand: 'scut',
       cliAvailable,
       clients,
     };

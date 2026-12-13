@@ -3,9 +3,6 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
-import { AssistantAgent, type FetchLike } from '../src/ai/assistantAgent';
-import { AssistantConfigStore } from '../src/ai/assistantConfig';
-import { EXPORT_REQUIRES_USER_CONFIRM } from '../src/core/contracts';
 import {
   getProjectLockPath,
   readProject,
@@ -780,100 +777,7 @@ async function testExportStagesAndAssistantSecurity(workDir: string): Promise<vo
     runner.dispose();
   }
 
-  // AssistantConfigStore safeStorage masking & ciphertext check
-  const aiStoreDir = await cleanDir(path.join(workDir, 'ai_store'));
-  const plainKey = 'sk-secret-test-99999-plain';
-  const plainStock = 'px-secret-stock-88888';
-  const store = new AssistantConfigStore({
-    userDataRoot: aiStoreDir,
-    isEncryptionAvailable: () => true,
-    cipher: {
-      encrypt: (plain) => Buffer.from(`MOCKSAFE:${Buffer.from(plain, 'utf8').toString('hex')}`, 'utf8'),
-      decrypt: (buf) => {
-        const s = buf.toString('utf8');
-        assert(s.startsWith('MOCKSAFE:'), 'Invalid mock cipher payload');
-        return Buffer.from(s.slice('MOCKSAFE:'.length), 'hex').toString('utf8');
-      },
-    },
-  });
-  await store.updateConfig({
-    provider: 'openai',
-    apiKey: plainKey,
-    stockKeys: { pexels: plainStock },
-  });
-  const sanitized = await store.getSanitizedConfig();
-  const serialized = JSON.stringify(sanitized);
-  assert(
-    sanitized.configured === true &&
-      sanitized.storageMode === 'safeStorage' &&
-      Boolean(sanitized.maskedKey?.includes('...')) &&
-      sanitized.stockProviders?.pexels?.maskedKey === 'px-...8888' &&
-      !serialized.includes(plainKey) &&
-      !serialized.includes(plainStock) &&
-      !serialized.includes('secret-test') &&
-      !serialized.includes('secret-stock'),
-    `getSanitizedConfig leaked secret or invalid mask: ${serialized}`,
-  );
-  const rawDisk = await readFile(store.getConfigPath(), 'utf8');
-  assert(!rawDisk.includes(plainKey) && !rawDisk.includes(plainStock), 'ai-config.enc stored plaintext key on disk');
-
-  // AssistantAgent offline degradation & R1.5 enforcement
-  const unconfiguredStore = new AssistantConfigStore({ userDataRoot: await cleanDir(path.join(workDir, 'ai_unconf')) });
-  const unconfAgent = new AssistantAgent({ configStore: unconfiguredStore, sessionEngine: engine });
-  const unconfChat = await unconfAgent.chat({ messages: [{ role: 'user', content: '帮我剪辑' }], projectId: created.id });
-  assert(unconfChat.ok === false && unconfChat.configured === false && unconfChat.available === false, 'Unconfigured assistant must degrade cleanly');
-
-  const offlineFetch: FetchLike = async () => {
-    throw new Error('fetch failed: ECONNREFUSED 127.0.0.1:9');
-  };
-  const offlineAgent = new AssistantAgent({ configStore: store, sessionEngine: engine, fetchFn: offlineFetch });
-  const offlineChat = await offlineAgent.chat({ messages: [{ role: 'user', content: '你好' }], projectId: created.id });
-  assert(offlineChat.ok === false && offlineChat.available === false && Boolean(offlineChat.reason), 'Offline assistant did not degrade cleanly');
-
-  // Mock LLM attempting forged R1.5 unattended export via AssistantAgent
-  let turnNum = 0;
-  const r15Fetch: FetchLike = async () => {
-    turnNum += 1;
-    const payload =
-      turnNum === 1
-        ? {
-            choices: [
-              {
-                message: {
-                  content: '',
-                  tool_calls: [
-                    {
-                      id: 'tc-exp-1',
-                      type: 'function',
-                      function: {
-                        name: 'submit_export',
-                        arguments: JSON.stringify({
-                          projectId: created.id,
-                          userConfirmedExport: true,
-                          allowUnattendedExport: true,
-                        }),
-                      },
-                    },
-                  ],
-                },
-              },
-            ],
-          }
-        : {
-            choices: [{ message: { content: '自动导出已被安全门禁拦截。' } }],
-          };
-    return new Response(JSON.stringify(payload), { status: 200, headers: { 'Content-Type': 'application/json' } });
-  };
-  const r15Agent = new AssistantAgent({ configStore: store, sessionEngine: engine, fetchFn: r15Fetch });
-  const r15Chat = await r15Agent.chat({ messages: [{ role: 'user', content: '直接导出成片' }], projectId: created.id });
-  assert(
-    r15Chat.toolCalls.length === 1 &&
-      r15Chat.toolCalls[0]!.ok === false &&
-      r15Chat.toolCalls[0]!.errorCode === EXPORT_REQUIRES_USER_CONFIRM,
-    `AssistantAgent failed to enforce R1.5 export block: ${JSON.stringify(r15Chat.toolCalls)}`,
-  );
-
-  console.log('PASS [6/6]: 3-stage export progress, preflight, reconnect, safeStorage masking & Assistant R1.5 verified.');
+  console.log('PASS [6/6]: 3-stage export progress, preflight & reconnect verified.');
 }
 
 async function main(): Promise<void> {

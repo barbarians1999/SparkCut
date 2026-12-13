@@ -186,7 +186,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.1.0';
+  return '0.1.5';
 }
 
 function printOutput(data: unknown, humanText: string | null, asJson: boolean): void {
@@ -514,9 +514,9 @@ function substituteTemplates(
 function helpText(): string {
   const version = readPackageVersion();
   return [
-    `星火剪 (SparkCut) 命令行工具 zrjd v${version}`,
+    `星火剪 (SparkCut) 命令行工具 scut v${version}`,
     '',
-    '用法：zrjd <命令> [参数] [选项]',
+    '用法：scut <命令> [参数] [选项]',
     '',
     '常用命令：',
     '  status                         查看连接状态、数据目录与硬件编解码能力',
@@ -564,7 +564,7 @@ async function resolveTargetProject(
   if (Array.isArray(projects) && projects.length > 0 && projects[0]?.id) {
     return projects[0].id;
   }
-  throw new CliError('missing-project', '未找到可用工程，请先执行 zrjd projects create 或传入 --project <id>。');
+  throw new CliError('missing-project', '未找到可用工程，请先执行 scut projects create 或传入 --project <id>。');
 }
 
 async function handleStatus(flags: ReadonlyMap<string, string | boolean>, asJson: boolean): Promise<void> {
@@ -787,7 +787,7 @@ async function handleImport(parsed: ParsedArgs, asJson: boolean): Promise<void> 
     const begun = await client.callTool<{ editSessionId: string }>('begin_edit_session', {
       projectId,
       owner: 'cli',
-      summary: 'zrjd import',
+      summary: 'scut import',
     });
     const editSessionId = begun.editSessionId;
     try {
@@ -800,7 +800,7 @@ async function handleImport(parsed: ParsedArgs, asJson: boolean): Promise<void> 
       } else if (!flagBool(flags, 'no-commit')) {
         await client.callTool('review_edit_session', {
           editSessionId,
-          summary: `zrjd import (${files.length} files)`,
+          summary: `scut import (${files.length} files)`,
         });
       }
       const outPath = flagString(flags, 'out');
@@ -821,7 +821,7 @@ async function handleBatch(parsed: ParsedArgs, asJson: boolean): Promise<void> {
   const { flags, positionals } = parsed;
   const planPath = positionals[1] ?? (flagBool(flags, 'stdin') ? '-' : undefined);
   if (!planPath) {
-    throw new CliError('missing-plan', '请指定批处理计划文件，例如：zrjd batch plan.json');
+    throw new CliError('missing-plan', '请指定批处理计划文件，例如：scut batch plan.json');
   }
 
   let rawText: string;
@@ -854,7 +854,7 @@ async function handleBatch(parsed: ParsedArgs, asJson: boolean): Promise<void> {
     const begun = await client.callTool<{ editSessionId: string }>('begin_edit_session', {
       projectId,
       owner: 'cli',
-      summary: plan.summary ?? 'zrjd batch',
+      summary: plan.summary ?? 'scut batch',
     });
     const editSessionId = begun.editSessionId;
 
@@ -907,7 +907,7 @@ async function handleBatch(parsed: ParsedArgs, asJson: boolean): Promise<void> {
       } else if (shouldCommit) {
         reviewResult = await client.callTool('review_edit_session', {
           editSessionId,
-          summary: plan.summary ?? `zrjd batch (${stepResults.length} steps)`,
+          summary: plan.summary ?? `scut batch (${stepResults.length} steps)`,
         });
         committed = true;
       }
@@ -948,7 +948,7 @@ async function handleExport(parsed: ParsedArgs, asJson: boolean): Promise<void> 
   if (!confirmed) {
     throw new CliError(
       EXPORT_REQUIRES_USER_CONFIRM,
-      'CLI 正式导出需要显式传入 --confirm-export（或在交互终端输入 y 确认）。若仅做画面验收，请改用 zrjd frames 抽帧命令。',
+      'CLI 正式导出需要显式传入 --confirm-export（或在交互终端输入 y 确认）。若仅做画面验收，请改用 scut frames 抽帧命令。',
     );
   }
 
@@ -1069,7 +1069,7 @@ async function handleVersions(parsed: ParsedArgs, asJson: boolean): Promise<void
     const begun = await client.callTool<{ editSessionId: string }>('begin_edit_session', {
       projectId,
       owner: 'cli',
-      summary: `zrjd versions ${sub}`,
+      summary: `scut versions ${sub}`,
     });
     const editSessionId = begun.editSessionId;
     try {
@@ -1129,7 +1129,7 @@ async function handleTools(parsed: ParsedArgs, asJson: boolean): Promise<void> {
 async function handleCall(parsed: ParsedArgs, asJson: boolean): Promise<void> {
   const { flags, positionals } = parsed;
   const toolName = positionals[1];
-  if (!toolName) throw new CliError('missing-tool', '请指定工具名，例如：zrjd call read_timeline "{}"');
+  if (!toolName) throw new CliError('missing-tool', '请指定工具名，例如：scut call read_timeline "{}"');
 
   let args: Record<string, unknown> = {};
   const argsFile = flagString(flags, 'args-file');
@@ -1202,11 +1202,11 @@ async function main(): Promise<void> {
   const asJson = flagBool(parsed.flags, 'json');
 
   if (flagBool(parsed.flags, 'version', 'v') && (!parsed.command || parsed.command === 'version')) {
-    process.stdout.write(`zrjd v${readPackageVersion()}\n`);
+    process.stdout.write(`scut v${readPackageVersion()}\n`);
     return;
   }
   if (parsed.command === 'version') {
-    process.stdout.write(`zrjd v${readPackageVersion()}\n`);
+    process.stdout.write(`scut v${readPackageVersion()}\n`);
     return;
   }
   if (!parsed.command || parsed.command === 'help' || flagBool(parsed.flags, 'help', 'h')) {
@@ -1252,7 +1252,7 @@ async function main(): Promise<void> {
       await handleMcp(parsed);
       return;
     default:
-      throw new CliError('unknown-command', `未知命令 "${parsed.command}"，运行 zrjd --help 查看可用命令。`);
+      throw new CliError('unknown-command', `未知命令 "${parsed.command}"，运行 scut --help 查看可用命令。`);
   }
 }
 

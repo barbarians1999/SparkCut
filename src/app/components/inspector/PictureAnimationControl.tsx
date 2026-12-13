@@ -8,6 +8,8 @@ import { resolvePictureAnimation, resolvePictureComboAnimation } from '../../../
 import type { TimelineItem } from '../../../core/types';
 import { useT } from '../../i18n/locale';
 import { ScalarControl } from './ScalarControl';
+import { SegmentedTabsContainer, SlideTabPanel } from '../ui/SegmentedTabs';
+import { PictureAnimMiniBadge } from '../library/LibraryLivePreviews';
 
 export interface PictureAnimationControlProps {
   item: TimelineItem;
@@ -188,18 +190,11 @@ export function PictureAnimationControl({
   return (
     <div className="zrjd-picture-anim" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
       {/* 3 Tabs: Entrance / Exit / Combo */}
-      <div
+      <SegmentedTabsContainer
+        activeKey={tab}
         role="tablist"
         aria-label={tt('画面动画类型', 'Clip Animation')}
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(3, 1fr)',
-          gap: 4,
-          padding: 3,
-          borderRadius: 8,
-          background: 'var(--cc-inset, #141519)',
-          border: '1px solid var(--cc-border, #2c2e36)',
-        }}
+        className="zrjd-picture-anim-tabs"
       >
         {tabs.map((itemTab) => {
           const selected = tab === itemTab.id;
@@ -212,25 +207,17 @@ export function PictureAnimationControl({
               aria-selected={selected}
               aria-controls={`${id}-panel`}
               tabIndex={selected ? 0 : -1}
+              className={`zrjd-picture-anim-tab${selected ? ' active' : ''}`}
               onKeyDown={(e) => handleTabKeyDown(itemTab.id, e)}
               onClick={() => setTab(itemTab.id)}
-              style={{
-                height: 28,
-                borderRadius: 6,
-                border: 'none',
-                background: selected ? 'var(--cc-accent, #3b9eff)' : 'transparent',
-                color: selected ? 'var(--cc-on-accent, #071426)' : 'var(--text-secondary)',
-                fontSize: 11.5,
-                fontWeight: selected ? 600 : 500,
-                cursor: 'pointer',
-              }}
             >
               {locale === 'en' ? itemTab.en : itemTab.zh}
             </button>
           );
         })}
-      </div>
+      </SegmentedTabsContainer>
 
+      <SlideTabPanel tabKey={tab} tabOrder={['entrance', 'exit', 'combo']}>
       <div id={`${id}-panel`} role="tabpanel" aria-labelledby={`${id}-${tab}-tab`} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
         <div
           style={{
@@ -306,6 +293,7 @@ export function PictureAnimationControl({
               <button
                 key={opt.id}
                 type="button"
+                className={`zrjd-anim-card-btn${selected ? ' is-selected' : ''}`}
                 disabled={disabled}
                 aria-pressed={selected}
                 onClick={() => onChange(propKey, opt.id)}
@@ -315,9 +303,9 @@ export function PictureAnimationControl({
                   alignItems: 'center',
                   justifyContent: 'center',
                   gap: 4,
-                  minHeight: 46,
+                  minHeight: 54,
                   padding: '6px 4px',
-                  borderRadius: 6,
+                  borderRadius: 8,
                   border: `1px solid ${selected ? 'var(--cc-accent, #3b9eff)' : 'var(--cc-border, #2c2e36)'}`,
                   background: selected
                     ? 'var(--cc-accent-soft, rgba(59, 158, 255, 0.14))'
@@ -330,29 +318,7 @@ export function PictureAnimationControl({
                   opacity: disabled ? 0.45 : 1,
                 }}
               >
-                <span
-                  aria-hidden="true"
-                  style={{
-                    width: isText && tab !== 'combo' ? 24 : 18,
-                    height: isText && tab !== 'combo' ? 18 : 12,
-                    borderRadius: 4,
-                    border: `1px solid ${selected ? 'var(--cc-accent, #3b9eff)' : 'var(--cc-border-light, #3c3f4a)'}`,
-                    background: opt.id === 'none'
-                      ? 'transparent'
-                      : selected
-                        ? 'var(--cc-accent, #3b9eff)'
-                        : 'var(--bg-elevated, #24262c)',
-                    color: selected ? 'var(--cc-on-accent, #071426)' : 'var(--text-primary)',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontSize: 10.5,
-                    fontWeight: 700,
-                    opacity: opt.id === 'none' ? 0.55 : 0.92,
-                  }}
-                >
-                  {isText && tab !== 'combo' ? 'Aa' : null}
-                </span>
+                <PictureAnimMiniBadge animId={opt.id} tab={tab} isText={isText} selected={selected} />
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>
                   {opt.label}
                 </span>
@@ -401,6 +367,7 @@ export function PictureAnimationControl({
           </div>
         )}
       </div>
+      </SlideTabPanel>
     </div>
   );
 }

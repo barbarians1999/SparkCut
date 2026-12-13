@@ -1,20 +1,4 @@
 import type {
-  AssistantConfigPatch,
-  AssistantProvider,
-  AssistantStorageMode,
-  SanitizedAssistantConfig,
-  SanitizedStockProviderStatus,
-  StockProviderId,
-} from '../ai/assistantConfig';
-import type {
-  StockImportRequest,
-  StockImportResult,
-  StockMediaItem,
-  StockMediaKind,
-  StockSearchOptions,
-  StockSearchResult,
-} from '../ai/stockMediaService';
-import type {
   BeatAnalysisOptions,
   BeatAnalysisResult,
   CapabilityStatus,
@@ -73,14 +57,6 @@ import type { StaleSessionInfo } from '../server/SessionEngine';
 export type {
   AsrEnvironmentInfo,
   AsrProgressEvent,
-  AssistantChatMessage,
-  AssistantChatRequest,
-  AssistantChatResult,
-  AssistantConfigPatch,
-  AssistantProvider,
-  AssistantSkill,
-  AssistantStorageMode,
-  AssistantToolCallTrace,
   BeatAnalysisOptions,
   BeatAnalysisResult,
   CacheCleanupResult,
@@ -102,20 +78,11 @@ export type {
   ObjectTrackingResult,
   ProxyCacheStats,
   ProxyUpdateEvent,
-  SanitizedAssistantConfig,
-  SanitizedStockProviderStatus,
   SceneDetectionResult,
   SemanticSearchOptions,
   SemanticSearchResult,
   SilenceDetectionResult,
   StaleSessionInfo,
-  StockImportRequest,
-  StockImportResult,
-  StockMediaItem,
-  StockMediaKind,
-  StockProviderId,
-  StockSearchOptions,
-  StockSearchResult,
   SubtitleExportResult,
   SystemFontScanEntry,
   DirectoryWatchRule,
@@ -141,7 +108,7 @@ export interface TranscriptScriptCutProps {
   onApplyScriptRoughCut?: (plan: ScriptRoughCutPlan) => Promise<void> | void;
 }
 
-export type SkinFamilyPref = 'liquid-glass' | 'constructivism' | 'material' | 'minimalism';
+export type SkinFamilyPref = 'liquid-glass' | 'constructivism' | 'studio' | 'minimalism';
 export type SkinModePref = 'system' | 'dark' | 'light';
 export type LocalePref = 'zh' | 'en';
 export type ShortcutPresetPref = 'jianying' | 'premiere' | 'custom';
@@ -418,27 +385,20 @@ export interface ZrjdApi {
   semanticSearch: (opts: SemanticSearchOptions) => Promise<SemanticSearchResult>;
   trackObject: (opts: ObjectTrackingOptions) => Promise<ObjectTrackingResult>;
 
-  // M4 Stale Session Recovery, Stock Media & Export Progress/Preflight
+  // M4 Stale Session Recovery & Export Progress/Preflight
   listStaleEditSessions: (projectId?: string) => Promise<StaleSessionInfo[]>;
   forceReleaseStaleSessions: (projectId?: string) => Promise<{
     releasedCount: number;
     releasedSessionIds: string[];
     affectedProjectIds: string[];
   }>;
-  assistantConfigGet: () => Promise<SanitizedAssistantConfig>;
-  assistantConfigSet: (patch: AssistantConfigPatch) => Promise<SanitizedAssistantConfig>;
-  stockSearch: (
-    queryOrOpts: string | StockSearchOptions,
-    provider?: StockProviderId,
-    kind?: StockMediaKind,
-  ) => Promise<StockSearchResult>;
-  stockImport: (
-    urlOrReq: string | StockImportRequest,
-    projectId?: string,
-    opts?: Omit<StockImportRequest, 'url' | 'projectId'>,
-  ) => Promise<StockImportResult>;
   getActiveExportJobs: (projectId?: string) => Promise<ExportJobRecord[]>;
   estimateExportPreflight: (params: ExportPreflightParams) => Promise<ExportPreflightEstimate>;
+  saveCanvasSnapshot?: (payload: {
+    projectId: string;
+    dataUrl: string;
+    frame?: number;
+  }) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
   onExportProgress: (callback: (event: ExportProgressEvent) => void) => () => void;
 
   // M5 Self-Updater & CLI PATH Installer

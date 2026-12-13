@@ -23,6 +23,7 @@ import type {
   TimelineDoc,
   TimelineItem,
 } from '../../../core/types';
+import type { ActiveSubSelection } from '../../types';
 import { useT } from '../../i18n/locale';
 import {
   clientToCompositionPoint,
@@ -38,6 +39,7 @@ const REGION_EFFECT_IDS = new Set<string>([
   'builtin:fx-local-mosaic',
   'builtin:fx-rect-mask',
   'builtin:fx-circle-mask',
+  'builtin:fx-magnify',
 ]);
 
 const BORDER_RADIUS_ELIGIBLE_KINDS = new Set<TimelineItem['kind']>([
@@ -135,6 +137,8 @@ export interface PreviewRegionOverlayProps {
   playheadFrame: number;
   isPlaying: boolean;
   selectedItemId: string | null;
+  selectedSubTarget?: ActiveSubSelection | null;
+  onSelectSubTarget?: (target: ActiveSubSelection | null) => void;
   disabled?: boolean;
   viewportScale?: number;
   onPausePlayback: () => void;
@@ -308,6 +312,26 @@ function collectRegionTargets(
         cornerRadiusNorm: 0,
         cornerRadiusRaw: 0,
       });
+    } else if (fx.assetId === 'builtin:fx-magnify') {
+      const r = clamp(fxNum(fx, 'radius', def('radius', 0.15)), 0.02, 1);
+      targets.push({
+        id: fx.id,
+        label: tt('放大镜', 'Magnify'),
+        source: 'effect',
+        effect: fx,
+        shape: 'circle',
+        cx: clamp(fxNum(fx, 'center_x', def('center_x', 0.5)), 0, 1),
+        cy: clamp(1 - fxNum(fx, 'center_y', def('center_y', 0.5)), 0, 1),
+        w: clamp((r * shortSide) / W, 0.02, 1),
+        h: clamp((r * shortSide) / H, 0.02, 1),
+        inLayerSpace: true,
+        supportsFeather: false,
+        featherNorm: 0,
+        featherRaw: 0,
+        supportsCornerRadius: false,
+        cornerRadiusNorm: 0,
+        cornerRadiusRaw: 0,
+      });
     }
   }
 
@@ -344,6 +368,8 @@ export function PreviewRegionOverlay({
   playheadFrame,
   isPlaying,
   selectedItemId,
+  selectedSubTarget,
+  onSelectSubTarget,
   disabled = false,
   viewportScale = 1,
   onPausePlayback,
@@ -374,6 +400,15 @@ export function PreviewRegionOverlay({
     if (!selectedItem) return [];
     return collectRegionTargets(selectedItem, timeline, localFrame, tt);
   }, [localFrame, selectedItem, timeline, tt]);
+
+  useEffect(() => {
+    if (!selectedItem || !selectedSubTarget) return;
+    if (selectedSubTarget.kind === 'effect' && selectedSubTarget.itemId === selectedItem.id) {
+      setActiveRegionId(selectedSubTarget.effectId);
+    } else if (selectedSubTarget.kind === 'mask' && selectedSubTarget.itemId === selectedItem.id) {
+      setActiveRegionId('item:mask');
+    }
+  }, [selectedItem, selectedSubTarget]);
 
   const activeTarget = useMemo(() => {
     if (targets.length === 0) return null;
@@ -790,7 +825,7 @@ export function PreviewRegionOverlay({
             height: r4(nextH),
           };
         } else {
-          // builtin:fx-circle-mask
+          // builtin:fx-circle-mask & builtin:fx-magnify share circle center/radius convention
           const diamPx = d.handle === 'n' || d.handle === 's' ? nextH * H : nextW * W;
           const nextRadius = clamp(diamPx / shortSide, 0.02, 1);
           patch = {
@@ -816,6 +851,31 @@ export function PreviewRegionOverlay({
 
   const isBorderRadiusOnly = activeTarget.source === 'border-radius';
 
+  const focusRegionTarget = (target: RegionTarget) => {
+    if (!selectedItem || !onSelectSubTarget) return;
+    if (target.source === 'effect' && target.effect) {
+      onSelectSubTarget({
+        kind: 'effect',
+        itemId: selectedItem.id,
+        effectId: target.effect.id,
+        label: target.label,
+      });
+    } else if (target.source === 'mask') {
+      onSelectSubTarget({ kind: 'mask', itemId: selectedItem.id });
+    }
+  };
+
+  const isRegionFocused = Boolean(
+    selectedItem &&
+      ((activeTarget.source === 'effect' &&
+        selectedSubTarget?.kind === 'effect' &&
+        selectedSubTarget.itemId === selectedItem.id &&
+        selectedSubTarget.effectId === activeTarget.effect?.id) ||
+        (activeTarget.source === 'mask' &&
+          selectedSubTarget?.kind === 'mask' &&
+          selectedSubTarget.itemId === selectedItem.id)),
+  );
+
   const startHandleDrag = (
     event: ReactPointerEvent<HTMLElement | SVGElement>,
     handle: RegionHandle,
@@ -823,6 +883,7 @@ export function PreviewRegionOverlay({
     if (disabled || event.button !== 0 || dragRef.current) return;
     event.preventDefault();
     event.stopPropagation();
+    focusRegionTarget(activeTarget);
     onPausePlayback();
     rootRef.current?.setPointerCapture(event.pointerId);
     const startMask =
@@ -861,6 +922,7 @@ export function PreviewRegionOverlay({
     <div
       ref={rootRef}
       data-preview-region-overlay="true"
+      data-region-focused={isRegionFocused ? 'true' : 'false'}
       style={{
         position: 'absolute',
         inset: 0,
@@ -906,7 +968,10 @@ export function PreviewRegionOverlay({
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setActiveRegionId(t.id)}
+                onClick={() => {
+                  setActiveRegionId(t.id);
+                  focusRegionTarget(t);
+                }}
                 style={{
                   border: 'none',
                   borderRadius: 999,
@@ -941,10 +1006,10 @@ export function PreviewRegionOverlay({
           <polygon
             data-region-box={activeTarget.id}
             points={geometry.corners.map((c) => `${c.x},${c.y}`).join(' ')}
-            fill="rgba(230, 184, 76, 0.06)"
+            fill={isRegionFocused ? 'rgba(230, 184, 76, 0.1)' : 'rgba(230, 184, 76, 0.06)'}
             stroke="var(--cc-gold, #e6b84c)"
-            strokeWidth={1.75}
-            strokeDasharray="6 4"
+            strokeWidth={isRegionFocused ? 2.25 : 1.75}
+            strokeDasharray={isRegionFocused ? undefined : '6 4'}
             vectorEffect="non-scaling-stroke"
             style={{
               pointerEvents: disabled ? 'none' : 'all',

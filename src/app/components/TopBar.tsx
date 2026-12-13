@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   ArrowLeft,
   Bot,
@@ -12,7 +11,6 @@ import {
   ScanLine,
   Settings,
   ShieldAlert,
-  Sparkles,
   Undo2,
   Zap,
 } from 'lucide-react';
@@ -23,8 +21,8 @@ import { useT } from '../i18n/locale';
 import { useShortcuts, type ShortcutPreset } from '../shortcuts';
 import type { ProjectLockStatus } from '../types';
 import { formatAspectLabel } from '../utils/format';
-import { AiAssistantDrawer } from './AiAssistantDrawer';
 import { SkinPicker } from './SkinPicker';
+import { PillSelect } from './ui/PillSelect';
 
 interface StaleSessionEntry {
   sessionId: string;
@@ -82,7 +80,6 @@ export function TopBar({
 }: TopBarProps) {
   const { tt } = useT();
   const { preset, setPreset } = useShortcuts();
-  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
   const [staleSessions, setStaleSessions] = useState<StaleSessionEntry[]>([]);
   const [releasingStale, setReleasingStale] = useState(false);
 
@@ -170,18 +167,16 @@ export function TopBar({
         </div>
 
         {timelines.length > 1 && (
-          <select
-            className="zrjd-select zrjd-select-sm"
+          <PillSelect
+            size="sm"
             aria-label={tt('切换时间轴草稿', 'Switch Timeline')}
             value={timeline.id}
-            onChange={(e) => onSwitchTimeline(e.target.value)}
-          >
-            {timelines.map((tl) => (
-              <option key={tl.id} value={tl.id}>
-                {tl.name}
-              </option>
-            ))}
-          </select>
+            onChange={(val) => onSwitchTimeline(val)}
+            options={timelines.map((tl) => ({
+              value: tl.id,
+              label: tl.name,
+            }))}
+          />
         )}
 
         <div className="zrjd-topbar-divider" />
@@ -325,12 +320,12 @@ export function TopBar({
           role="group"
           aria-label={tt('快捷键方案', 'Shortcut Preset')}
         >
-          <select
-            className="zrjd-select zrjd-select-sm"
+          <PillSelect
+            size="sm"
             aria-label={tt('切换快捷键方案', 'Switch shortcut preset')}
             value={preset}
-            onChange={(e) => {
-              const next = e.target.value as ShortcutPreset;
+            onChange={(val) => {
+              const next = val as ShortcutPreset;
               setPreset(next);
               void window.zrjdApi?.updateAppSettings?.({ shortcutPreset: next }).catch(() => {});
               if (next === 'custom') {
@@ -344,13 +339,13 @@ export function TopBar({
               background: 'transparent',
               padding: '0 8px 0 10px',
               fontSize: 12,
-              cursor: 'pointer',
             }}
-          >
-            <option value="jianying">{tt('剪映快捷键', 'Jianying Keys')}</option>
-            <option value="premiere">{tt('PR 快捷键', 'Premiere Keys')}</option>
-            <option value="custom">{tt('自定义…', 'Custom…')}</option>
-          </select>
+            options={[
+              { value: 'jianying', label: tt('剪映快捷键', 'Jianying Keys') },
+              { value: 'premiere', label: tt('PR 快捷键', 'Premiere Keys') },
+              { value: 'custom', label: tt('自定义…', 'Custom…') },
+            ]}
+          />
           {onOpenShortcuts && (
             <>
               <span className="zrjd-btn-group-divider" aria-hidden="true" />
@@ -414,19 +409,6 @@ export function TopBar({
             <History size={15} />
           </button>
         )}
-
-        <button
-          type="button"
-          className={`zrjd-btn zrjd-btn-md ${aiDrawerOpen ? 'zrjd-btn-primary' : ''}`}
-          data-ai-assistant-toggle="true"
-          onClick={() => setAiDrawerOpen((v) => !v)}
-          title={tt('打开内置 AI 剪辑助手', 'Toggle Built-in AI Assistant')}
-          aria-label={tt('AI 助手', 'AI Assistant')}
-          aria-pressed={aiDrawerOpen}
-        >
-          <Sparkles size={14} />
-          <span>{tt('AI 助手', 'AI Assistant')}</span>
-        </button>
 
         {onOpenMcpGuide && (
           <button
@@ -493,17 +475,6 @@ export function TopBar({
           </div>
         )}
       </div>
-      {typeof document !== 'undefined' &&
-        createPortal(
-          <AiAssistantDrawer
-            open={aiDrawerOpen}
-            onClose={() => setAiDrawerOpen(false)}
-            projectId={project.id}
-            timelineId={timeline.id}
-            onOpenSettings={onOpenSettings}
-          />,
-          document.body,
-        )}
     </header>
   );
 }

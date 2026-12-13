@@ -141,12 +141,6 @@ export function ProjectDashboard({
           </div>
           <div>
             <div className="zrjd-brand-title">{tt('星火剪', 'SparkCut')}</div>
-            <div className="zrjd-brand-sub">
-              {tt(
-                '全效果所见即所得 · 硬件加速流畅剪辑 · 支持智能助手协作',
-                'WYSIWYG Effects · Smooth Hardware Acceleration · Smart Assistant Ready',
-              )}
-            </div>
           </div>
         </div>
 

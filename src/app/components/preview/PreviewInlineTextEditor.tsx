@@ -372,6 +372,7 @@ export function PreviewInlineTextEditor({
   return (
     <div
       data-preview-inline-editor="true"
+      data-inline-text-editor="true"
       style={{
         position: 'absolute',
         inset: 0,

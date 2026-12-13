@@ -534,6 +534,12 @@ export async function checkForReleaseUpdate(
   }
 
   if (!releaseRes.ok) {
+    if (releaseRes.status === 404) {
+      throw new Error('仓库暂无已发布的正式版本，或仓库地址不存在 (HTTP 404)');
+    }
+    if (releaseRes.status === 403) {
+      throw new Error('GitHub 接口请求受限（常见于匿名访问限流），请稍后再试 (HTTP 403)');
+    }
     throw new Error(`GitHub Releases 接口返回异常 (HTTP ${releaseRes.status})`);
   }
 

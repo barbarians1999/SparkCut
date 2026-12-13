@@ -36,8 +36,11 @@ import {
   sampleKeyframes,
   upsertKeyframe,
 } from '../../core/keyframes';
+import { PillSelect } from './ui/PillSelect';
+import { SegmentedTabsContainer, SlideTabPanel } from './ui/SegmentedTabs';
 import { tCatalog } from '../i18n/dict';
 import { useT } from '../i18n/locale';
+import { saveUserTextStyle } from '../utils/savedTextStyles';
 import {
   CAPTION_SCALE_MAX,
   CAPTION_SCALE_MIN,
@@ -53,6 +56,7 @@ import {
   textScaleToPx,
 } from '../utils/fontSizeScale';
 import { formatAspectLabel } from '../utils/format';
+import type { ActiveSubSelection } from '../types';
 import { FontPickerModal, type FontSelectionResult } from './FontPickerModal';
 import { BackgroundFillControl } from './inspector/BackgroundFillControl';
 import { KeyframeCurveEditor } from './inspector/KeyframeCurveEditor';
@@ -220,6 +224,8 @@ export interface InspectorPanelProps {
     },
   ) => Promise<void>;
   onToast?: (msg: string) => void;
+  selectedSubTarget?: ActiveSubSelection | null;
+  onSelectSubTarget?: (target: ActiveSubSelection | null) => void;
   drawerMode?: boolean;
   drawerOpen?: boolean;
   onCloseDrawer?: () => void;
@@ -248,6 +254,8 @@ export function InspectorPanel({
   onUpdateWatermark,
   onApplyTrackBackgroundFill,
   onToast,
+  selectedSubTarget,
+  onSelectSubTarget,
   drawerMode = false,
   drawerOpen = true,
   onCloseDrawer,
@@ -256,6 +264,8 @@ export function InspectorPanel({
   const tabGroupId = useId();
   const [activeTab, setActiveTab] = useState<InspectorTab>('basic');
   const [draftDuration, setDraftDuration] = useState('');
+  const [saveStyleOpen, setSaveStyleOpen] = useState(false);
+  const [saveStyleName, setSaveStyleName] = useState('');
   const [targetSecDraft, setTargetSecDraft] = useState('');
   const [fontPickerTarget, setFontPickerTarget] = useState<
     'text' | 'captions' | 'explainer' | 'explainer-batch' | null
@@ -513,35 +523,34 @@ export function InspectorPanel({
           <InspectorSection title={tt('画幅与画面适配', 'Aspect & Framing')}>
             <label className="zrjd-field">
               <span>{tt('画幅比例', 'Aspect Ratio')}</span>
-              <select
-                className="zrjd-select"
+              <PillSelect
                 disabled={disabled}
                 value={ASPECT_PRESETS.some((p) => p.label === curRatio) ? curRatio : '16:9'}
-                onChange={(e) => void onSetAspectRatio(e.target.value, timeline.fit ?? 'contain')}
-              >
-                {ASPECT_PRESETS.map((p) => (
-                  <option key={p.label} value={p.label}>
-                    {p.label} ({p.width}×{p.height})
-                  </option>
-                ))}
-              </select>
+                aria-label={tt('画幅比例', 'Aspect Ratio')}
+                onChange={(val) => void onSetAspectRatio(val, timeline.fit ?? 'contain')}
+                options={ASPECT_PRESETS.map((p) => ({
+                  value: p.label,
+                  label: `${p.label} (${p.width}×${p.height})`,
+                }))}
+              />
             </label>
             <label className="zrjd-field">
               <span>{tt('默认铺排方式', 'Default Framing')}</span>
-              <select
-                className="zrjd-select"
+              <PillSelect
                 disabled={disabled}
                 value={timeline.fit ?? 'contain'}
-                onChange={(e) =>
+                aria-label={tt('默认铺排方式', 'Default Framing')}
+                onChange={(val) =>
                   void onSetAspectRatio(
                     ASPECT_PRESETS.some((p) => p.label === curRatio) ? curRatio : '16:9',
-                    e.target.value === 'cover' ? 'cover' : 'contain',
+                    val === 'cover' ? 'cover' : 'contain',
                   )
                 }
-              >
-                <option value="contain">{tt('完整保留画面（不裁切）', 'Fit Inside (No Crop)')}</option>
-                <option value="cover">{tt('铺满整个屏幕（自动裁边）', 'Fill Screen (Auto Crop)')}</option>
-              </select>
+                options={[
+                  { value: 'contain', label: tt('完整保留画面（不裁切）', 'Fit Inside (No Crop)') },
+                  { value: 'cover', label: tt('铺满整个屏幕（自动裁边）', 'Fill Screen (Auto Crop)') },
+                ]}
+              />
             </label>
           </InspectorSection>
 
@@ -568,19 +577,20 @@ export function InspectorPanel({
             </label>
             <label className="zrjd-field">
               <span>{tt('摆放位置', 'Corner Position')}</span>
-              <select
-                className="zrjd-select"
+              <PillSelect
                 disabled={disabled}
                 value={wm.position}
-                onChange={(e) =>
-                  void onUpdateWatermark({ position: e.target.value as WatermarkPosition })
+                aria-label={tt('摆放位置', 'Corner Position')}
+                onChange={(val) =>
+                  void onUpdateWatermark({ position: val as WatermarkPosition })
                 }
-              >
-                <option value="tl">{tt('左上角', 'Top Left')}</option>
-                <option value="tr">{tt('右上角', 'Top Right')}</option>
-                <option value="bl">{tt('左下角', 'Bottom Left')}</option>
-                <option value="br">{tt('右下角', 'Bottom Right')}</option>
-              </select>
+                options={[
+                  { value: 'tl', label: tt('左上角', 'Top Left') },
+                  { value: 'tr', label: tt('右上角', 'Top Right') },
+                  { value: 'bl', label: tt('左下角', 'Bottom Left') },
+                  { value: 'br', label: tt('右下角', 'Bottom Right') },
+                ]}
+              />
             </label>
             <div className="zrjd-slider-row">
               <div className="zrjd-slider-head">
@@ -1180,22 +1190,20 @@ export function InspectorPanel({
     >
       <label className="zrjd-field">
         <span>{tt('画面叠加方式', 'Blend Mode')}</span>
-        <select
-          className="zrjd-select"
+        <PillSelect
           disabled={controlsDisabled}
           value={tr.blendMode ?? 'normal'}
-          onChange={(e) =>
+          aria-label={tt('画面叠加方式', 'Blend Mode')}
+          onChange={(val) =>
             void commitItemPatch({
-              transform: { blendMode: e.target.value as ClipBlendMode },
+              transform: { blendMode: val as ClipBlendMode },
             })
           }
-        >
-          {CLIP_BLEND_MODES.map((bm) => (
-            <option key={bm.id} value={bm.id}>
-              {tCatalog(bm.label, locale)}
-            </option>
-          ))}
-        </select>
+          options={CLIP_BLEND_MODES.map((bm) => ({
+            value: bm.id,
+            label: tCatalog(bm.label, locale),
+          }))}
+        />
       </label>
       {scalarRow(
         tt('定格抽帧感（0=关闭）', 'Stop-Motion Feel (0=Off)'),
@@ -1249,26 +1257,26 @@ export function InspectorPanel({
       >
         <label className="zrjd-field">
           <span>{tt('样式预设', 'Style Preset')}</span>
-          <select
-            className="zrjd-select"
+          <PillSelect
             disabled={controlsDisabled}
             value={typeof props.textStylePreset === 'string' ? props.textStylePreset : ''}
-            onChange={(e) => {
-              const preset = TEXT_STYLE_PRESETS.find((entry) => entry.id === e.target.value);
+            aria-label={tt('样式预设', 'Style Preset')}
+            onChange={(val) => {
+              const preset = TEXT_STYLE_PRESETS.find((entry) => entry.id === val);
               if (!preset) return;
               void commitPropsPatch({
                 textStylePreset: preset.id,
                 ...preset.patch,
               });
             }}
-          >
-            <option value="">{tt('自定义样式', 'Custom')}</option>
-            {TEXT_STYLE_PRESETS.map((preset) => (
-              <option key={preset.id} value={preset.id}>
-                {textStylePresetLabel(preset.id, preset.label)}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: '', label: tt('自定义样式', 'Custom') },
+              ...TEXT_STYLE_PRESETS.map((preset) => ({
+                value: preset.id,
+                label: textStylePresetLabel(preset.id, preset.label),
+              })),
+            ]}
+          />
         </label>
 
         <label className="zrjd-field">
@@ -1323,7 +1331,12 @@ export function InspectorPanel({
                 onChange={(e) => void commitPropsPatch({ color: e.target.value })}
               />
             </label>
-            <div className="zrjd-insp-segmented" role="group" aria-label={tt('对齐', 'Alignment')}>
+            <SegmentedTabsContainer
+              activeKey={textAlign}
+              className="zrjd-insp-segmented"
+              role="group"
+              aria-label={tt('对齐', 'Alignment')}
+            >
               {(['left', 'center', 'right'] as const).map((al) => (
                 <button
                   key={al}
@@ -1335,7 +1348,7 @@ export function InspectorPanel({
                   {al === 'left' ? tt('左', 'L') : al === 'center' ? tt('中', 'C') : tt('右', 'R')}
                 </button>
               ))}
-            </div>
+            </SegmentedTabsContainer>
             <div className="zrjd-insp-segmented" role="group" aria-label={tt('粗斜下划线', 'Font Style')}>
               <button
                 type="button"
@@ -1525,6 +1538,61 @@ export function InspectorPanel({
             )}
           </div>
         </details>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 4 }}>
+          {!saveStyleOpen ? (
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm"
+              disabled={controlsDisabled}
+              onClick={() => {
+                setSaveStyleName('');
+                setSaveStyleOpen(true);
+              }}
+            >
+              {tt('保存为我的文字样式', 'Save as My Text Style')}
+            </button>
+          ) : (
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input
+                type="text"
+                className="zrjd-input zrjd-input-sm"
+                placeholder={tt('样式名称（如：重点红底标题）', 'Style name...')}
+                value={saveStyleName}
+                onChange={(e) => setSaveStyleName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const saved = saveUserTextStyle(saveStyleName, props);
+                    setSaveStyleOpen(false);
+                    setSaveStyleName('');
+                    onToast?.(tt('已保存样式：{name}', 'Saved style: {name}', { name: saved.name }));
+                  } else if (e.key === 'Escape') {
+                    setSaveStyleOpen(false);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
+                onClick={() => {
+                  const saved = saveUserTextStyle(saveStyleName, props);
+                  setSaveStyleOpen(false);
+                  setSaveStyleName('');
+                  onToast?.(tt('已保存样式：{name}', 'Saved style: {name}', { name: saved.name }));
+                }}
+              >
+                {tt('保存', 'Save')}
+              </button>
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-sm"
+                onClick={() => setSaveStyleOpen(false)}
+              >
+                {tt('取消', 'Cancel')}
+              </button>
+            </div>
+          )}
+        </div>
       </InspectorSection>
     );
   };
@@ -1580,18 +1648,16 @@ export function InspectorPanel({
         <InspectorSection title={tt('底板纸张与色彩', 'Backdrop Appearance')}>
           <label className="zrjd-field">
             <span>{tt('底板风格', 'Backdrop Style')}</span>
-            <select
-              className="zrjd-select"
+            <PillSelect
               disabled={controlsDisabled}
               value={String(props.paperPreset ?? 'none')}
-              onChange={(e) => void commitPropsPatch({ paperPreset: e.target.value })}
-            >
-              {PAPER_PRESET_IDS.map((pid) => (
-                <option key={pid} value={pid}>
-                  {paperPresetLabel(pid)}
-                </option>
-              ))}
-            </select>
+              aria-label={tt('底板风格', 'Backdrop Style')}
+              onChange={(val) => void commitPropsPatch({ paperPreset: val })}
+              options={PAPER_PRESET_IDS.map((pid) => ({
+                value: pid,
+                label: paperPresetLabel(pid),
+              }))}
+            />
           </label>
           {scalarRow(
             tt('纸张颗粒感', 'Paper Grain'),
@@ -1618,18 +1684,16 @@ export function InspectorPanel({
         <InspectorSection title={tt('图形标注外观', 'Shape Appearance')}>
           <label className="zrjd-field">
             <span>{tt('图形样式', 'Shape Type')}</span>
-            <select
-              className="zrjd-select"
+            <PillSelect
               disabled={controlsDisabled}
               value={String(props.shapeKind ?? 'arrow')}
-              onChange={(e) => void commitPropsPatch({ shapeKind: e.target.value })}
-            >
-              {VECTOR_SHAPE_KINDS.map((sk) => (
-                <option key={sk.id} value={sk.id}>
-                  {tCatalog(sk.label, locale)}
-                </option>
-              ))}
-            </select>
+              aria-label={tt('图形样式', 'Shape Type')}
+              onChange={(val) => void commitPropsPatch({ shapeKind: val })}
+              options={VECTOR_SHAPE_KINDS.map((sk) => ({
+                value: sk.id,
+                label: tCatalog(sk.label, locale),
+              }))}
+            />
           </label>
           {scalarRow(
             tt('线条粗细', 'Line Thickness'),
@@ -1692,19 +1756,16 @@ export function InspectorPanel({
 
             <div className="zrjd-field">
               <span>{tt('一键套用主题风格', 'One-Click Theme Preset')}</span>
-              <select
-                className="zrjd-select"
-                data-batch-explainer-theme="true"
+              <PillSelect
                 disabled={controlsDisabled}
                 value={curThemeId}
-                onChange={(e) => applyThemePresetBatch(e.target.value)}
-              >
-                {EXPLAINER_THEME_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {explainerThemeLabel(opt.value, opt.label)}
-                  </option>
-                ))}
-              </select>
+                aria-label={tt('一键套用主题风格', 'One-Click Theme Preset')}
+                onChange={(val) => applyThemePresetBatch(val)}
+                options={EXPLAINER_THEME_OPTIONS.map((opt) => ({
+                  value: opt.value,
+                  label: explainerThemeLabel(opt.value, opt.label),
+                }))}
+              />
               <div className="zrjd-batch-theme-swatches">
                 {(['warm-paper', 'crimson-archive', 'blueprint-blue', 'dark-charcoal', 'modern-clean', 'editorial-nyt'] as const).map(
                   (tid) => {
@@ -1734,19 +1795,16 @@ export function InspectorPanel({
 
             <label className="zrjd-field">
               <span>{tt('统一卡片样式', 'Card Style')}</span>
-              <select
-                className="zrjd-select"
-                data-batch-explainer-style="true"
+              <PillSelect
                 disabled={controlsDisabled}
                 value={curStyle}
-                onChange={(e) => void commitExplainerBatchProps({ visualStyle: e.target.value })}
-              >
-                {EXPLAINER_CARD_STYLE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {explainerStyleLabel(opt.value, opt.label)}
-                  </option>
-                ))}
-              </select>
+                aria-label={tt('统一卡片样式', 'Card Style')}
+                onChange={(val) => void commitExplainerBatchProps({ visualStyle: val })}
+                options={EXPLAINER_CARD_STYLE_OPTIONS.map((opt) => ({
+                  value: opt.value,
+                  label: explainerStyleLabel(opt.value, opt.label),
+                }))}
+              />
             </label>
 
             <div className="zrjd-field">
@@ -1856,12 +1914,11 @@ export function InspectorPanel({
         <InspectorSection title={tt('科普图卡外观', 'Card Appearance')}>
           <label className="zrjd-field">
             <span>{tt('配色风格', 'Color Theme')}</span>
-            <select
-              className="zrjd-select"
+            <PillSelect
               disabled={controlsDisabled}
               value={String(props.themePreset ?? 'warm-paper')}
-              onChange={(e) => {
-                const tid = e.target.value;
+              aria-label={tt('配色风格', 'Color Theme')}
+              onChange={(tid) => {
                 const preset = EXPLAINER_THEMES[tid];
                 void commitPropsPatch(
                   preset
@@ -1874,28 +1931,24 @@ export function InspectorPanel({
                     : { themePreset: tid },
                 );
               }}
-            >
-              {EXPLAINER_THEME_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {explainerThemeLabel(opt.value, opt.label)}
-                </option>
-              ))}
-            </select>
+              options={EXPLAINER_THEME_OPTIONS.map((opt) => ({
+                value: opt.value,
+                label: explainerThemeLabel(opt.value, opt.label),
+              }))}
+            />
           </label>
           <label className="zrjd-field">
             <span>{tt('卡片样式', 'Card Style')}</span>
-            <select
-              className="zrjd-select"
+            <PillSelect
               disabled={controlsDisabled}
               value={String(props.visualStyle ?? 'classic')}
-              onChange={(e) => void commitPropsPatch({ visualStyle: e.target.value })}
-            >
-              {EXPLAINER_CARD_STYLE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {explainerStyleLabel(opt.value, opt.label)}
-                </option>
-              ))}
-            </select>
+              aria-label={tt('卡片样式', 'Card Style')}
+              onChange={(val) => void commitPropsPatch({ visualStyle: val })}
+              options={EXPLAINER_CARD_STYLE_OPTIONS.map((opt) => ({
+                value: opt.value,
+                label: explainerStyleLabel(opt.value, opt.label),
+              }))}
+            />
           </label>
           <div className="zrjd-field">
             <span>{tt('自定义色板', 'Palette')}</span>
@@ -2048,12 +2101,11 @@ export function InspectorPanel({
         >
           <label className="zrjd-field">
             <span>{label}</span>
-            <select
-              className="zrjd-select"
+            <PillSelect
               disabled={controlsDisabled}
               value={curType}
-              onChange={(e) => {
-                const nextType = e.target.value;
+              aria-label={label}
+              onChange={(nextType) => {
                 if (nextType === 'none') {
                   if (existing && onRemoveTransition) {
                     void onRemoveTransition(existing.id);
@@ -2069,14 +2121,14 @@ export function InspectorPanel({
                   );
                 }
               }}
-            >
-              <option value="none">{tt('无转场（硬切）', 'None (Hard Cut)')}</option>
-              {TRANSITION_ORDER.map((trType) => (
-                <option key={trType} value={trType}>
-                  {tCatalog(TRANSITION_LABELS[trType] ?? trType, locale)}
-                </option>
-              ))}
-            </select>
+              options={[
+                { value: 'none', label: tt('无转场（硬切）', 'None (Hard Cut)') },
+                ...TRANSITION_ORDER.map((trType) => ({
+                  value: trType,
+                  label: tCatalog(TRANSITION_LABELS[trType] ?? trType, locale),
+                })),
+              ]}
+            />
           </label>
           {existing && onUpdateTransition && (
             <div className="zrjd-slider-row">
@@ -2191,25 +2243,23 @@ export function InspectorPanel({
           >
             <label className="zrjd-field">
               <span>{tt('推拉方式', 'Zoom Curve')}</span>
-              <select
-                className="zrjd-select"
+              <PillSelect
                 disabled={controlsDisabled}
                 value={curZoomShape}
-                onChange={(e) => {
-                  const val = e.target.value as 'none' | ZoomShape;
+                aria-label={tt('推拉方式', 'Zoom Curve')}
+                onChange={(raw) => {
+                  const val = raw as 'none' | ZoomShape;
                   if (val === 'none') {
                     void onSetZoom(primaryItem.id, null);
                   } else {
                     void onSetZoom(primaryItem.id, { shape: val, magnification: curZoomMag });
                   }
                 }}
-              >
-                {ZOOM_SHAPE_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {locale === 'en' ? opt.en : opt.zh}
-                  </option>
-                ))}
-              </select>
+                options={ZOOM_SHAPE_OPTIONS.map((opt) => ({
+                  value: opt.id,
+                  label: locale === 'en' ? opt.en : opt.zh,
+                }))}
+              />
             </label>
             {primaryItem.zoom &&
               scalarRow(
@@ -2352,6 +2402,104 @@ export function InspectorPanel({
               },
             )}
           </div>
+          {(() => {
+            const trackClips = Object.values(timeline.items)
+              .filter((it) => it.track === primaryItem.track)
+              .sort((a, b) => a.startFrame - b.startFrame);
+            const curIdx = trackClips.findIndex((it) => it.id === primaryItem.id);
+            const prevClip = curIdx > 0 ? trackClips[curIdx - 1] : undefined;
+            const nextClip =
+              curIdx >= 0 && curIdx + 1 < trackClips.length ? trackClips[curIdx + 1] : undefined;
+            const curStart = primaryItem.startFrame;
+            const curDur = primaryItem.durationInFrames;
+            const curEnd = curStart + curDur;
+            const curRate = primaryItem.playbackRate ?? 1;
+
+            const prevEnd = prevClip ? prevClip.startFrame + prevClip.durationInFrames : 0;
+            const gapBefore = prevClip ? curStart - prevEnd : 0;
+            const targetDurBefore = curDur + gapBefore;
+            const rateBefore =
+              gapBefore > 0 && targetDurBefore > 0
+                ? Number((curRate * (curDur / targetDurBefore)).toFixed(3))
+                : 0;
+            const canFillBackward =
+              !controlsDisabled &&
+              Boolean(prevClip) &&
+              gapBefore > 0 &&
+              rateBefore >= 0.1 &&
+              rateBefore <= 10;
+
+            const gapAfter = nextClip ? nextClip.startFrame - curEnd : 0;
+            const targetDurAfter = curDur + gapAfter;
+            const rateAfter =
+              gapAfter > 0 && targetDurAfter > 0
+                ? Number((curRate * (curDur / targetDurAfter)).toFixed(3))
+                : 0;
+            const canFillForward =
+              !controlsDisabled &&
+              Boolean(nextClip) &&
+              gapAfter > 0 &&
+              rateAfter >= 0.1 &&
+              rateAfter <= 10;
+
+            const backwardReason = !prevClip
+              ? tt('左侧没有相邻片段', 'No previous clip on this track')
+              : gapBefore <= 0
+                ? tt('左侧已无缝相接', 'No gap before this clip')
+                : rateBefore < 0.1 || rateBefore > 10
+                  ? tt('所需倍速超出 0.1×–10× 范围', 'Required speed exceeds 0.1×–10×')
+                  : tt('自动降/提速并向前延伸，刚好填满左侧空隙（{rate}×）', 'Fill gap before ({rate}×)', {
+                      rate: rateBefore,
+                    });
+
+            const forwardReason = !nextClip
+              ? tt('右侧没有相邻片段', 'No next clip on this track')
+              : gapAfter <= 0
+                ? tt('右侧已无缝相接', 'No gap after this clip')
+                : rateAfter < 0.1 || rateAfter > 10
+                  ? tt('所需倍速超出 0.1×–10× 范围', 'Required speed exceeds 0.1×–10×')
+                  : tt('自动降/提速并向后延伸，刚好填满右侧空隙（{rate}×）', 'Fill gap after ({rate}×)', {
+                      rate: rateAfter,
+                    });
+
+            return (
+              <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm"
+                  style={{ flex: 1 }}
+                  disabled={!canFillBackward}
+                  title={backwardReason}
+                  onClick={() => {
+                    if (!canFillBackward) return;
+                    void onUpdateItem(primaryItem.id, {
+                      startFrame: prevEnd,
+                      durationInFrames: targetDurBefore,
+                      playbackRate: rateBefore,
+                    });
+                  }}
+                >
+                  {tt('向前填充', 'Fill Backward')}
+                </button>
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm"
+                  style={{ flex: 1 }}
+                  disabled={!canFillForward}
+                  title={forwardReason}
+                  onClick={() => {
+                    if (!canFillForward) return;
+                    void onUpdateItem(primaryItem.id, {
+                      durationInFrames: targetDurAfter,
+                      playbackRate: rateAfter,
+                    });
+                  }}
+                >
+                  {tt('向后填充', 'Fill Forward')}
+                </button>
+              </div>
+            );
+          })()}
         </InspectorSection>
       )}
 
@@ -2468,28 +2616,28 @@ export function InspectorPanel({
         <InspectorSection title={tt('人声响起自动压低背景音', 'Auto-Duck Under Voice')}>
           <label className="zrjd-field">
             <span>{tt('参考人声轨道', 'Voice Reference Track')}</span>
-            <select
-              className="zrjd-select"
+            <PillSelect
               disabled={controlsDisabled}
               value={primaryItem.duckByTrack ?? ''}
-              onChange={(e) =>
+              aria-label={tt('参考人声轨道', 'Voice Reference Track')}
+              onChange={(val) =>
                 void commitItemPatch({
-                  duckByTrack: e.target.value ? e.target.value : null,
+                  duckByTrack: val ? val : null,
                 })
               }
-            >
-              <option value="">{tt('不启用自动避让', 'Off')}</option>
-              {audioTrackIds
-                .filter((tid) => tid !== primaryItem.track)
-                .map((tid) => {
-                  const tName = timeline.tracks[tid]?.name || tid;
-                  return (
-                    <option key={tid} value={tid}>
-                      {tName === tid ? tid : `${tName} (${tid})`}
-                    </option>
-                  );
-                })}
-            </select>
+              options={[
+                { value: '', label: tt('不启用自动避让', 'Off') },
+                ...audioTrackIds
+                  .filter((tid) => tid !== primaryItem.track)
+                  .map((tid) => {
+                    const tName = timeline.tracks[tid]?.name || tid;
+                    return {
+                      value: tid,
+                      label: tName === tid ? tid : `${tName} (${tid})`,
+                    };
+                  }),
+              ]}
+            />
           </label>
           {primaryItem.duckByTrack && (
             <>
@@ -2532,19 +2680,23 @@ export function InspectorPanel({
       title={tt('蒙版形状与羽化', 'Mask Shape & Feather')}
       resetLabel={tt('重置', 'Reset')}
       resetDisabled={controlsDisabled || !mask}
-      onReset={() => void commitItemPatch({ mask: null })}
+      onReset={() => {
+        onSelectSubTarget?.(null);
+        void commitItemPatch({ mask: null });
+      }}
     >
       <div className="zrjd-field">
         <span>{tt('遮罩形状', 'Mask Shape')}</span>
-        <select
-          className="zrjd-select"
+        <PillSelect
           disabled={controlsDisabled}
           value={detectMaskPresetValue(mask)}
-          onChange={(e) => {
-            const v = e.target.value;
+          aria-label={tt('遮罩形状', 'Mask Shape')}
+          onChange={(v) => {
             if (v === 'none') {
+              onSelectSubTarget?.(null);
               void commitItemPatch({ mask: null });
             } else {
+              onSelectSubTarget?.({ kind: 'mask', itemId: primaryItem.id });
               void commitItemPatch({
                 mask: {
                   maskPreset: v as MaskPresetId,
@@ -2553,14 +2705,14 @@ export function InspectorPanel({
               });
             }
           }}
-        >
-          <option value="none">{tt('不启用遮罩', 'No Mask')}</option>
-          {CLIP_MASK_PRESETS.map((mp) => (
-            <option key={mp.id} value={mp.id}>
-              {maskPresetLabel(mp.id, mp.label)}
-            </option>
-          ))}
-        </select>
+          options={[
+            { value: 'none', label: tt('不启用遮罩', 'No Mask') },
+            ...CLIP_MASK_PRESETS.map((mp) => ({
+              value: mp.id,
+              label: maskPresetLabel(mp.id, mp.label),
+            })),
+          ]}
+        />
       </div>
       {mask ? (
         <>
@@ -2657,15 +2809,43 @@ export function InspectorPanel({
       ) : (
         effects.map((fx) => {
           const def = FX_CATALOG[fx.assetId] ?? LUT_CATALOG[fx.assetId];
+          const fxLabel = tCatalog(def?.name ?? fx.assetId, locale);
+          const isFxSelected =
+            selectedSubTarget?.kind === 'effect' &&
+            selectedSubTarget.itemId === primaryItem.id &&
+            selectedSubTarget.effectId === fx.id;
           return (
-            <div key={fx.id} className="zrjd-fx-card">
+            <div
+              key={fx.id}
+              className="zrjd-fx-card"
+              onClick={() =>
+                onSelectSubTarget?.({
+                  kind: 'effect',
+                  itemId: primaryItem.id,
+                  effectId: fx.id,
+                  label: fxLabel,
+                })
+              }
+              style={
+                isFxSelected
+                  ? {
+                      borderColor: 'var(--accent)',
+                      boxShadow: '0 0 0 1px var(--accent)',
+                    }
+                  : undefined
+              }
+            >
               <div className="zrjd-fx-card-head">
-                <span>{tCatalog(def?.name ?? fx.assetId, locale)}</span>
+                <span>{fxLabel}</span>
                 <button
                   type="button"
                   className="zrjd-mini-btn warn"
                   disabled={controlsDisabled}
-                  onClick={() => void onRemoveEffect(primaryItem.id, fx.id)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (isFxSelected) onSelectSubTarget?.(null);
+                    void onRemoveEffect(primaryItem.id, fx.id);
+                  }}
                   title={tt('移除此效果', 'Remove Effect')}
                   aria-label={tt('移除此效果', 'Remove Effect')}
                 >
@@ -2839,7 +3019,8 @@ export function InspectorPanel({
           </div>
         </div>
 
-        <div
+        <SegmentedTabsContainer
+          activeKey={visibleTab}
           className="zrjd-insp-tabs"
           role="tablist"
           aria-label={tt('属性分类', 'Inspector Categories')}
@@ -2866,7 +3047,7 @@ export function InspectorPanel({
                 </button>
               );
             })}
-        </div>
+        </SegmentedTabsContainer>
 
         <div
           id={`${tabGroupId}-panel`}
@@ -2874,19 +3055,25 @@ export function InspectorPanel({
           aria-labelledby={`${tabGroupId}-${visibleTab}-tab`}
           className="zrjd-inspector-scroll"
         >
-          {isTrackLocked && (
-            <div className="zrjd-warn-hint" role="status">
-              {tt('所属轨道已锁定，请先解锁再编辑', 'Track is locked — unlock it before editing')}
-            </div>
-          )}
+          <SlideTabPanel
+            tabKey={visibleTab}
+            tabOrder={tabMeta.map((t) => t.id)}
+            style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+          >
+            {isTrackLocked && (
+              <div className="zrjd-warn-hint" role="status">
+                {tt('所属轨道已锁定，请先解锁再编辑', 'Track is locked — unlock it before editing')}
+              </div>
+            )}
 
-          {visibleTab === 'basic' && renderBasicTab()}
-          {visibleTab === 'animation' && renderAnimationTab()}
-          {visibleTab === 'speed' && renderSpeedTab()}
-          {visibleTab === 'audio' && renderAudioTab()}
-          {visibleTab === 'mask' && renderMaskTab()}
-          {visibleTab === 'effects' && renderEffectsTab()}
-          {visibleTab === 'adjust' && renderAdjustTab()}
+            {visibleTab === 'basic' && renderBasicTab()}
+            {visibleTab === 'animation' && renderAnimationTab()}
+            {visibleTab === 'speed' && renderSpeedTab()}
+            {visibleTab === 'audio' && renderAudioTab()}
+            {visibleTab === 'mask' && renderMaskTab()}
+            {visibleTab === 'effects' && renderEffectsTab()}
+            {visibleTab === 'adjust' && renderAdjustTab()}
+          </SlideTabPanel>
         </div>
       </aside>
 

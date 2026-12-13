@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bookmark, CheckSquare, Film, Scissors, Sparkles, Square, X } from 'lucide-react';
 import type { ProjectDoc, TimelineDoc, TimelineItem } from '../../core/types';
 import { useT } from '../i18n/locale';
+import { PillSelect } from './ui/PillSelect';
 
 export interface SceneDetectModalProps {
   open: boolean;
@@ -460,26 +461,25 @@ export function SceneDetectModal({
             <span style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
               {tt('目标视频片段：', 'Video Clip:')}
             </span>
-            <select
-              className="zrjd-input"
+            <PillSelect
+              size="sm"
               style={{ flex: 1, height: 32, fontSize: 12 }}
               value={pickedItemId}
               disabled={scanning || applying}
-              onChange={(e) => {
-                setPickedItemId(e.target.value);
+              aria-label={tt('目标视频片段', 'Video Clip')}
+              onChange={(val) => {
+                setPickedItemId(val);
                 setCuts([]);
               }}
-            >
-              {videoItems.length === 0 ? (
-                <option value="">{tt('时间轴暂无视频片段', 'No video clips on timeline')}</option>
-              ) : (
-                videoItems.map((it) => (
-                  <option key={it.id} value={it.id}>
-                    [{it.track}] {it.name} ({(it.durationInFrames / fps).toFixed(1)}s)
-                  </option>
-                ))
-              )}
-            </select>
+              options={
+                videoItems.length === 0
+                  ? [{ value: '', label: tt('时间轴暂无视频片段', 'No video clips on timeline') }]
+                  : videoItems.map((it) => ({
+                      value: it.id,
+                      label: `[${it.track}] ${it.name} (${(it.durationInFrames / fps).toFixed(1)}s)`,
+                    }))
+              }
+            />
           </div>
 
           <div

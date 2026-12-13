@@ -28,6 +28,7 @@ import {
   Magnet,
   Maximize2,
   Mic,
+  MoreHorizontal,
   MousePointer2,
   MoveHorizontal,
   Music,
@@ -48,6 +49,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { ASPECT_PRESETS } from '../../core/catalogs';
+import { PillSelect } from './ui/PillSelect';
 import type {
   DragCollisionMode,
   Marker,
@@ -161,6 +163,12 @@ export interface TimelinePanelProps {
   onTogglePreviewQualityMode?: (mode: 'smooth' | 'original') => void;
   selectedCueId?: string | null;
   onSelectCue?: (cueId: string | null) => void;
+  selectedTransitionId?: string | null;
+  onSelectTransition?: (transitionId: string | null, incomingItemId?: string) => void;
+  hasSubSelection?: boolean;
+  onPausePlayback?: () => void;
+  onApplyEffect?: (assetId: string, targetItemId?: string) => Promise<void>;
+  heightPx?: number;
 }
 
 const P2_STYLE_ELEMENT_ID = 'zrjd-timeline-p2-styles';
@@ -284,11 +292,22 @@ const TIMELINE_P2_CSS = `
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 1;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
+  overflow: hidden;
 }
-.zrjd-tl-actions::-webkit-scrollbar {
+.zrjd-tl-core-groups {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.zrjd-tl-overflow-item {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.zrjd-tl-overflow-item.is-collapsed {
   display: none;
 }
 .zrjd-tl-add-track-wrap {
@@ -976,12 +995,106 @@ export function TimelinePanel({
   onTogglePreviewQualityMode,
   selectedCueId: controlledSelectedCueId,
   onSelectCue: controlledOnSelectCue,
+  selectedTransitionId: controlledSelectedTransitionId,
+  onSelectTransition: controlledOnSelectTransition,
+  hasSubSelection = false,
+  onPausePlayback,
+  onApplyEffect,
+  heightPx,
 }: TimelinePanelProps) {
   const { tt } = useT();
   const paneRef = useRef<HTMLElement | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const coreGroupsRef = useRef<HTMLDivElement | null>(null);
+  const zoomBarRef = useRef<HTMLDivElement | null>(null);
   const headersRef = useRef<HTMLDivElement | null>(null);
   const lanesRef = useRef<HTMLDivElement | null>(null);
   const addTrackWrapRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [moreMenuPos, setMoreMenuPos] = useState({ left: 0, top: 0 });
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
+  const overflowGroupElsRef = useRef<Record<string, HTMLDivElement | null>>({});
+  const overflowWidthsRef = useRef<Record<string, number>>({
+    speed: 78,
+    smart: 168,
+    aspect: 120,
+    align: 460,
+    proxy: 132,
+  });
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (moreMenuWrapRef.current?.contains(target)) return;
+      if (target?.closest('[data-tl-more-popover="true"]')) return;
+      setMoreMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => window.removeEventListener('pointerdown', onDown, true);
+  }, [moreMenuOpen]);
+
+  useLayoutEffect(() => {
+    const toolbar = toolbarRef.current;
+    if (!toolbar) return;
+    const order = ['speed', 'smart', 'aspect', 'align', 'proxy'] as const;
+    const measure = () => {
+      for (const k of order) {
+        const el = overflowGroupElsRef.current[k];
+        if (el && el.offsetParent !== null) {
+          const w = el.getBoundingClientRect().width;
+          if (w > 10) overflowWidthsRef.current[k] = w;
+        }
+      }
+      const totalW = toolbar.clientWidth;
+      const coreW = coreGroupsRef.current?.getBoundingClientRect().width ?? 360;
+      const zoomW = zoomBarRef.current?.getBoundingClientRect().width ?? 220;
+      const reserveMore = 82;
+      let budget = totalW - coreW - zoomW - 32;
+      const nextHidden = new Set<string>();
+      let used = 0;
+      for (let i = 0; i < order.length; i++) {
+        const k = order[i]!;
+        const w = (overflowWidthsRef.current[k] ?? 120) + 8;
+        const needReserve = i < order.length - 1 ? reserveMore : 0;
+        if (used + w <= budget - (nextHidden.size > 0 ? reserveMore : 0)) {
+          used += w;
+        } else {
+          // Once one overflows, also check if reserving "More" button pushes previous items out
+          nextHidden.add(k);
+          for (let j = i + 1; j < order.length; j++) {
+            nextHidden.add(order[j]!);
+          }
+          // Re-check if previous visible items still fit alongside More button
+          let reUsed = 0;
+          for (let j = 0; j < i; j++) {
+            const pk = order[j]!;
+            const pw = (overflowWidthsRef.current[pk] ?? 120) + 8;
+            if (reUsed + pw <= budget - reserveMore) {
+              reUsed += pw;
+            } else {
+              nextHidden.add(pk);
+            }
+          }
+          void needReserve;
+          break;
+        }
+      }
+      setCollapsedGroups((prev) => {
+        if (prev.size === nextHidden.size && [...prev].every((x) => nextHidden.has(x))) {
+          return prev;
+        }
+        return nextHidden;
+      });
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measure());
+    ro.observe(toolbar);
+    return () => ro.disconnect();
+  }, [onOpenSceneDetect, onOpenTranscriptWorkspace, onSetAspectRatio]);
 
   // Inject Phase 2 styles once cleanly without editing external CSS files
   useLayoutEffect(() => {
@@ -1228,7 +1341,22 @@ export function TimelinePanel({
     x: number;
     y: number;
   } | null>(null);
-  const [selectedTransitionId, setSelectedTransitionId] = useState<string | null>(null);
+  const [internalSelectedTransitionId, setSelectedTransitionId] = useState<string | null>(null);
+  const effectiveSelectedTransitionId =
+    controlledSelectedTransitionId !== undefined
+      ? controlledSelectedTransitionId
+      : internalSelectedTransitionId;
+  const handleSelectTransition = useCallback(
+    (transitionId: string | null, incomingItemId?: string) => {
+      if (controlledOnSelectTransition) {
+        controlledOnSelectTransition(transitionId, incomingItemId);
+      } else {
+        setSelectedTransitionId(transitionId);
+        if (incomingItemId) commitSelection([incomingItemId]);
+      }
+    },
+    [commitSelection, controlledOnSelectTransition],
+  );
   const [markerPopover, setMarkerPopover] = useState<{
     marker: Marker;
     x: number;
@@ -1341,6 +1469,67 @@ export function TimelinePanel({
   playheadFrameRef.current = playheadFrame;
   const pxPerFrameRef = useRef(pxPerFrame);
   pxPerFrameRef.current = pxPerFrame;
+  const userScrolledDuringPlayRef = useRef(false);
+  const lastProgramScrollAtRef = useRef(0);
+  const prevIsPlayingRef = useRef(isPlaying);
+  const prevPlayheadForScrollRef = useRef(playheadFrame);
+
+  const handleLanesScroll = useCallback(() => {
+    const el = lanesRef.current;
+    if (!el) return;
+    if (performance.now() - lastProgramScrollAtRef.current < 150) return;
+    if (!isPlaying) return;
+    const playheadPx = playheadFrameRef.current * pxPerFrameRef.current;
+    const visible = playheadPx >= el.scrollLeft && playheadPx <= el.scrollLeft + el.clientWidth;
+    userScrolledDuringPlayRef.current = !visible;
+  }, [isPlaying]);
+
+  // Page-follow playback + auto-locate when jumping outside viewport
+  useEffect(() => {
+    const el = lanesRef.current;
+    const wasPlaying = prevIsPlayingRef.current;
+    const prevFrame = prevPlayheadForScrollRef.current;
+    prevIsPlayingRef.current = isPlaying;
+    prevPlayheadForScrollRef.current = playheadFrame;
+    if (!el) return;
+
+    const viewW = el.clientWidth;
+    if (viewW <= 0) return;
+    const playheadPx = playheadFrame * pxPerFrame;
+    const leftEdge = el.scrollLeft;
+    const rightEdge = leftEdge + Math.max(40, viewW - 24);
+
+    if (isPlaying) {
+      if (!wasPlaying) {
+        userScrolledDuringPlayRef.current = false;
+        if (playheadPx < leftEdge || playheadPx >= rightEdge) {
+          lastProgramScrollAtRef.current = performance.now();
+          el.scrollLeft = Math.max(0, playheadPx - 24);
+        }
+        return;
+      }
+      if (userScrolledDuringPlayRef.current) {
+        if (playheadPx >= leftEdge && playheadPx <= leftEdge + viewW) {
+          userScrolledDuringPlayRef.current = false;
+        } else {
+          return;
+        }
+      }
+      if (playheadPx >= rightEdge || playheadPx < leftEdge) {
+        lastProgramScrollAtRef.current = performance.now();
+        el.scrollLeft = Math.max(0, playheadPx - 24);
+      }
+      return;
+    }
+
+    userScrolledDuringPlayRef.current = false;
+    if (!isScrubbingRulerRef.current && Math.abs(playheadFrame - prevFrame) > 1) {
+      if (playheadPx < leftEdge || playheadPx > leftEdge + viewW - 12) {
+        lastProgramScrollAtRef.current = performance.now();
+        el.scrollLeft = Math.max(0, playheadPx - Math.min(80, viewW * 0.25));
+      }
+    }
+  }, [isPlaying, playheadFrame, pxPerFrame]);
 
   const notify = useCallback(
     (msg: string) => {
@@ -1464,6 +1653,7 @@ export function TimelinePanel({
   const handleRulerMouseDownImpl = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('.zrjd-marker-pin, .zrjd-marker-range-bar')) return;
+    onPausePlayback?.();
     isScrubbingRulerRef.current = true;
     emitPreviewAxisFrame(null);
     setPlaybackActivity({ scrubbing: true });
@@ -1858,6 +2048,7 @@ export function TimelinePanel({
     }
 
     if (e.button !== 0) return;
+    onPausePlayback?.();
 
     const canvasRect = e.currentTarget.getBoundingClientRect();
     const startX = e.clientX - canvasRect.left;
@@ -1909,7 +2100,7 @@ export function TimelinePanel({
       if (!moved) {
         commitSelection([]);
         handleSelectCue(null);
-        setSelectedTransitionId(null);
+        handleSelectTransition(null);
       }
     };
 
@@ -1925,6 +2116,7 @@ export function TimelinePanel({
   ) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    onPausePlayback?.();
 
     const trackLocked = timeline.tracks[item.track]?.locked === true;
 
@@ -2490,6 +2682,7 @@ export function TimelinePanel({
   ) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    onPausePlayback?.();
     if (disabled || timeline.tracks[item.track]?.locked) return;
     if (!effectiveSelectedIdSet.has(item.id)) commitSelection([item.id]);
 
@@ -2552,6 +2745,7 @@ export function TimelinePanel({
   ) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    onPausePlayback?.();
     if (!effectiveSelectedIdSet.has(item.id)) commitSelection([item.id]);
     if (disabled || timeline.tracks[item.track]?.locked) return;
 
@@ -2759,20 +2953,19 @@ export function TimelinePanel({
   const handleTransitionMouseDown = useCallback(
     (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem, incomingItemId: string) => {
       e.stopPropagation();
-      setSelectedTransitionId(tr.id);
-      commitSelection([incomingItemId]);
+      handleSelectTransition(tr.id, incomingItemId);
     },
-    [commitSelection],
+    [handleSelectTransition],
   );
 
   const handleTransitionContextMenu = useCallback(
     (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem) => {
       e.preventDefault();
       e.stopPropagation();
-      setSelectedTransitionId(tr.id);
+      handleSelectTransition(tr.id);
       setTransitionMenu({ transition: tr, x: e.clientX, y: e.clientY });
     },
-    [],
+    [handleSelectTransition],
   );
 
   const handleCanvasMouseMove = useCallback(
@@ -2866,7 +3059,11 @@ export function TimelinePanel({
   );
 
   return (
-    <section ref={paneRef} className="zrjd-timeline-pane">
+    <section
+      ref={paneRef}
+      className="zrjd-timeline-pane"
+      style={heightPx ? { height: `${heightPx}px` } : undefined}
+    >
       {/* Multi-draft & Subdraft Tab Strip */}
       <TimelineTabs
         project={project}
@@ -2880,8 +3077,9 @@ export function TimelinePanel({
       />
 
       {/* Compact 32px Toolbar */}
-      <div className="zrjd-timeline-toolbar zrjd-row-32">
+      <div className="zrjd-timeline-toolbar zrjd-row-32" ref={toolbarRef}>
         <div className="zrjd-tl-actions">
+          <div className="zrjd-tl-core-groups" ref={coreGroupsRef}>
           {/* Categorized Add Track Dropdown */}
           <div className="zrjd-tl-add-track-wrap" ref={addTrackWrapRef}>
             <div className="zrjd-btn-group" role="group" aria-label={tt('添加轨道', 'Add Track')}>
@@ -3044,9 +3242,21 @@ export function TimelinePanel({
             <button
               type="button"
               className="zrjd-btn zrjd-btn-sm zrjd-btn-danger"
-              disabled={disabled || effectiveSelectedIds.length === 0}
-              onClick={() => void handleDeleteBatch(getBatchIdsFor(), false)}
-              title={tt('删除选中片段 (Delete)', 'Delete selected clip')}
+              disabled={
+                disabled ||
+                (effectiveSelectedIds.length === 0 &&
+                  !selectedCueId &&
+                  !effectiveSelectedTransitionId &&
+                  !hasSubSelection)
+              }
+              onClick={() => {
+                if (hasSubSelection || selectedCueId || effectiveSelectedTransitionId) {
+                  void onDeleteSelected();
+                } else {
+                  void handleDeleteBatch(getBatchIdsFor(), false);
+                }
+              }}
+              title={tt('删除选中内容 (Delete)', 'Delete selected (Delete)')}
             >
               <Trash2 size={13} />
               {tt('删除', 'Delete')}
@@ -3086,8 +3296,15 @@ export function TimelinePanel({
               </>
             )}
           </div>
+          </div>
 
           {/* Clip Speed Popover (Target Seconds & Stretch-to-Fill) */}
+          <div
+            ref={(el) => {
+              overflowGroupElsRef.current.speed = el;
+            }}
+            className={`zrjd-tl-overflow-item${collapsedGroups.has('speed') ? ' is-collapsed' : ''}`}
+          >
           {(() => {
             const primarySelectedItem =
               effectiveSelectedIds[0] ? timeline.items[effectiveSelectedIds[0]] ?? null : null;
@@ -3130,9 +3347,16 @@ export function TimelinePanel({
               />
             );
           })()}
+          </div>
 
           {/* Transcript Workspace & Scene Cut Triggers */}
           {(onOpenTranscriptWorkspace || onOpenSceneDetect) && (
+            <div
+              ref={(el) => {
+                overflowGroupElsRef.current.smart = el;
+              }}
+              className={`zrjd-tl-overflow-item${collapsedGroups.has('smart') ? ' is-collapsed' : ''}`}
+            >
             <div className="zrjd-btn-group" role="group" aria-label={tt('智能剪辑工具', 'Smart Edit Tools')}>
               {onOpenTranscriptWorkspace && (
                 <button
@@ -3162,10 +3386,17 @@ export function TimelinePanel({
                 </button>
               )}
             </div>
+            </div>
           )}
 
           {/* Quick Aspect Ratio Switcher */}
           {onSetAspectRatio && (
+            <div
+              ref={(el) => {
+                overflowGroupElsRef.current.aspect = el;
+              }}
+              className={`zrjd-tl-overflow-item${collapsedGroups.has('aspect') ? ' is-collapsed' : ''}`}
+            >
             <div className="zrjd-btn-group" role="group" aria-label={tt('画幅比例', 'Aspect Ratio')}>
               {(() => {
                 const curRatio = formatAspectLabel(timeline.width, timeline.height);
@@ -3175,12 +3406,12 @@ export function TimelinePanel({
                 const activeFit = timeline.fit === 'cover' ? 'cover' : 'contain';
                 return (
                   <>
-                    <select
-                      className="zrjd-select zrjd-select-sm"
+                    <PillSelect
+                      size="sm"
                       aria-label={tt('画幅比例', 'Aspect Ratio')}
                       disabled={disabled}
                       value={activeRatio}
-                      onChange={(e) => void onSetAspectRatio(e.target.value, activeFit)}
+                      onChange={(val) => void onSetAspectRatio(val, activeFit)}
                       style={{
                         width: 'auto',
                         height: 26,
@@ -3188,15 +3419,12 @@ export function TimelinePanel({
                         background: 'transparent',
                         padding: '0 6px 0 8px',
                         fontSize: 11,
-                        cursor: 'pointer',
                       }}
-                    >
-                      {ASPECT_PRESETS.map((p) => (
-                        <option key={p.label} value={p.label}>
-                          {p.label}
-                        </option>
-                      ))}
-                    </select>
+                      options={ASPECT_PRESETS.map((p) => ({
+                        value: p.label,
+                        label: p.label,
+                      }))}
+                    />
                     <span className="zrjd-btn-group-divider" aria-hidden="true" />
                     <button
                       type="button"
@@ -3220,9 +3448,16 @@ export function TimelinePanel({
                 );
               })()}
             </div>
+            </div>
           )}
 
           {/* Top 4 Timeline Switches: Snap, Main-Track Magnet, Linkage, Preview Axis + Collision Mode */}
+          <div
+            ref={(el) => {
+              overflowGroupElsRef.current.align = el;
+            }}
+            className={`zrjd-tl-overflow-item${collapsedGroups.has('align') ? ' is-collapsed' : ''}`}
+          >
           <div className="zrjd-btn-group" role="group" aria-label={tt('辅助对齐与交互开关', 'Timeline Interaction Toggles')}>
             <button
               type="button"
@@ -3307,13 +3542,13 @@ export function TimelinePanel({
               {tt('预览轴', 'Preview Axis')}
             </button>
             <span className="zrjd-btn-group-divider" aria-hidden="true" />
-            <select
-              className="zrjd-select zrjd-select-sm"
+            <PillSelect
+              size="sm"
               aria-label={tt('拖拽碰撞模式', 'Drag Collision Mode')}
               disabled={disabled}
               value={dragCollisionMode}
-              onChange={(e) => {
-                const next = e.target.value as DragCollisionMode;
+              onChange={(val) => {
+                const next = val as DragCollisionMode;
                 setDragCollisionMode(next);
                 writeLocalInteraction(timeline.id, 'dragCollisionMode', next);
                 if (onRunTool && !disabled) {
@@ -3331,13 +3566,13 @@ export function TimelinePanel({
                 background: 'transparent',
                 padding: '0 6px 0 6px',
                 fontSize: 11,
-                cursor: 'pointer',
               }}
-            >
-              <option value="forbid">{tt('禁叠', 'Block')}</option>
-              <option value="overwrite">{tt('覆盖', 'Overwrite')}</option>
-              <option value="ripple">{tt('顺延', 'Ripple')}</option>
-            </select>
+              options={[
+                { value: 'forbid', label: tt('禁叠', 'Block') },
+                { value: 'overwrite', label: tt('覆盖', 'Overwrite') },
+                { value: 'ripple', label: tt('顺延', 'Ripple') },
+              ]}
+            />
             {onRunTool && (
               <>
                 <span className="zrjd-btn-group-divider" aria-hidden="true" />
@@ -3375,8 +3610,15 @@ export function TimelinePanel({
               </>
             )}
           </div>
+          </div>
 
           {/* Compact Proxy Control Capsule */}
+          <div
+            ref={(el) => {
+              overflowGroupElsRef.current.proxy = el;
+            }}
+            className={`zrjd-tl-overflow-item${collapsedGroups.has('proxy') ? ' is-collapsed' : ''}`}
+          >
           <ProxyControlCapsule
             activeCount={proxyQueueCounts.active}
             readyCount={proxyQueueCounts.ready}
@@ -3384,10 +3626,252 @@ export function TimelinePanel({
             disabled={disabled}
             onToggleMode={handleToggleProxyQualityMode}
           />
+          </div>
+
+          {collapsedGroups.size > 0 && (
+            <div ref={moreMenuWrapRef} style={{ position: 'relative', flexShrink: 0 }}>
+              <button
+                type="button"
+                className={`zrjd-btn zrjd-btn-sm${moreMenuOpen ? ' is-active' : ''}`}
+                data-tl-more-btn="true"
+                aria-expanded={moreMenuOpen}
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setMoreMenuPos({
+                    left: Math.min(window.innerWidth - 250, Math.max(8, rect.left)),
+                    top: Math.max(8, rect.top - 8),
+                  });
+                  setMoreMenuOpen((v) => !v);
+                }}
+                title={tt('展开收起的工具栏功能', 'More timeline controls')}
+              >
+                <MoreHorizontal size={13} />
+                <span>{tt('更多', 'More')}</span>
+              </button>
+
+              {moreMenuOpen && (
+                <div
+                  className="zrjd-popover zrjd-tl-menu"
+                  data-tl-more-popover="true"
+                  style={{
+                    position: 'fixed',
+                    left: moreMenuPos.left,
+                    top: moreMenuPos.top,
+                    transform: 'translateY(-100%)',
+                    minWidth: 230,
+                    zIndex: 2200,
+                    padding: 6,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 4,
+                  }}
+                >
+                  {collapsedGroups.has('align') && (
+                    <>
+                      <button
+                        type="button"
+                        className={`zrjd-tl-menu-item${snapping ? ' is-active' : ''}`}
+                        onClick={() => {
+                          const next = !snapping;
+                          setSnapping(next);
+                          if (onRunTool && !disabled) {
+                            void runTool('edit_timeline_ops', { action: 'set_interaction', snapping: next });
+                          }
+                        }}
+                      >
+                        <Magnet size={13} />
+                        <span className="zrjd-tl-menu-label">{tt('自动吸附', 'Snap')}</span>
+                        <span style={{ marginLeft: 'auto', fontSize: 10.5, color: snapping ? 'var(--accent)' : 'var(--text-muted)' }}>
+                          {snapping ? tt('已开', 'On') : tt('已关', 'Off')}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`zrjd-tl-menu-item${mainTrackMagnet ? ' is-active' : ''}`}
+                        onClick={() => {
+                          const next = !mainTrackMagnet;
+                          setMainTrackMagnet(next);
+                          writeLocalInteraction(timeline.id, 'mainTrackMagnet', next ? '1' : '0');
+                          if (onRunTool && !disabled) {
+                            void runTool('edit_timeline_ops', { action: 'set_interaction', mainTrackMagnet: next, magnet: next });
+                          }
+                        }}
+                      >
+                        <Anchor size={13} />
+                        <span className="zrjd-tl-menu-label">{mainTrackMagnet ? tt('主轨磁吸', 'Main Magnet') : tt('自由模式', 'Free Mode')}</span>
+                        <span style={{ marginLeft: 'auto', fontSize: 10.5, color: mainTrackMagnet ? 'var(--accent)' : 'var(--text-muted)' }}>
+                          {mainTrackMagnet ? tt('已开', 'On') : tt('已关', 'Off')}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`zrjd-tl-menu-item${linkage ? ' is-active' : ''}`}
+                        onClick={() => {
+                          const next = !linkage;
+                          setLinkage(next);
+                          if (onRunTool && !disabled) {
+                            void runTool('edit_timeline_ops', { action: 'set_interaction', linkage: next });
+                          }
+                        }}
+                      >
+                        <Link2 size={13} />
+                        <span className="zrjd-tl-menu-label">{tt('轨道联动', 'Link')}</span>
+                        <span style={{ marginLeft: 'auto', fontSize: 10.5, color: linkage ? 'var(--accent)' : 'var(--text-muted)' }}>
+                          {linkage ? tt('已开', 'On') : tt('已关', 'Off')}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`zrjd-tl-menu-item${previewAxis ? ' is-active' : ''}`}
+                        onClick={() => {
+                          const next = !previewAxis;
+                          setPreviewAxis(next);
+                          writeLocalInteraction(timeline.id, 'previewAxis', next ? '1' : '0');
+                          if (!next) emitPreviewAxisFrame(null);
+                          if (onRunTool && !disabled) {
+                            void runTool('edit_timeline_ops', { action: 'set_interaction', previewAxis: next });
+                          }
+                        }}
+                      >
+                        <Crosshair size={13} />
+                        <span className="zrjd-tl-menu-label">{tt('预览轴', 'Preview Axis')}</span>
+                        <span style={{ marginLeft: 'auto', fontSize: 10.5, color: previewAxis ? 'var(--accent)' : 'var(--text-muted)' }}>
+                          {previewAxis ? tt('已开', 'On') : tt('已关', 'Off')}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        className="zrjd-tl-menu-item"
+                        onClick={() => {
+                          const modes: DragCollisionMode[] = ['forbid', 'overwrite', 'ripple'];
+                          const next = modes[(modes.indexOf(dragCollisionMode) + 1) % modes.length]!;
+                          setDragCollisionMode(next);
+                          writeLocalInteraction(timeline.id, 'dragCollisionMode', next);
+                          if (onRunTool && !disabled) {
+                            void runTool('edit_timeline_ops', { action: 'set_interaction', dragCollisionMode: next });
+                          }
+                        }}
+                      >
+                        <span className="zrjd-tl-menu-label">{tt('碰撞模式', 'Collision')}</span>
+                        <span style={{ marginLeft: 'auto', fontSize: 10.5, color: 'var(--accent)' }}>
+                          {dragCollisionMode === 'forbid'
+                            ? tt('禁叠', 'Block')
+                            : dragCollisionMode === 'overwrite'
+                              ? tt('覆盖', 'Overwrite')
+                              : tt('顺延', 'Ripple')}
+                        </span>
+                      </button>
+                      {onRunTool && (
+                        <button
+                          type="button"
+                          className="zrjd-tl-menu-item"
+                          disabled={disabled}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            void handleAddMarker(true);
+                          }}
+                        >
+                          <Bookmark size={13} />
+                          <span className="zrjd-tl-menu-label">{tt('添加标记批注', 'Add Marker')}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="zrjd-tl-menu-item"
+                        onClick={() => {
+                          setMoreMenuOpen(false);
+                          fitTimelineToViewport();
+                        }}
+                      >
+                        <Maximize2 size={13} />
+                        <span className="zrjd-tl-menu-label">{tt('适配全片到可视宽度', 'Fit Timeline')}</span>
+                      </button>
+                      {onOpenShortcuts && (
+                        <button
+                          type="button"
+                          className="zrjd-tl-menu-item"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            onOpenShortcuts();
+                          }}
+                        >
+                          <Keyboard size={13} />
+                          <span className="zrjd-tl-menu-label">{tt('键盘快捷键设置', 'Shortcuts')}</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {collapsedGroups.has('smart') && (onOpenTranscriptWorkspace || onOpenSceneDetect) && (
+                    <>
+                      {onOpenTranscriptWorkspace && (
+                        <button
+                          type="button"
+                          className="zrjd-tl-menu-item"
+                          disabled={disabled}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            onOpenTranscriptWorkspace();
+                          }}
+                        >
+                          <Mic size={13} />
+                          <span className="zrjd-tl-menu-label">{tt('文稿/静音清理', 'Transcript Workspace')}</span>
+                        </button>
+                      )}
+                      {onOpenSceneDetect && (
+                        <button
+                          type="button"
+                          className="zrjd-tl-menu-item"
+                          disabled={disabled}
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            onOpenSceneDetect();
+                          }}
+                        >
+                          <ScanLine size={13} />
+                          <span className="zrjd-tl-menu-label">{tt('镜头切分检测', 'Scene Cut')}</span>
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {collapsedGroups.has('aspect') && onSetAspectRatio && (
+                    <button
+                      type="button"
+                      className="zrjd-tl-menu-item"
+                      disabled={disabled}
+                      onClick={() => {
+                        const curRatio = formatAspectLabel(timeline.width, timeline.height);
+                        const activeRatio = ASPECT_PRESETS.some((p) => p.label === curRatio) ? curRatio : '16:9';
+                        const nextFit = timeline.fit === 'cover' ? 'contain' : 'cover';
+                        void onSetAspectRatio(activeRatio, nextFit);
+                      }}
+                    >
+                      <span className="zrjd-tl-menu-label">{tt('画幅填充方式', 'Aspect Fit')}</span>
+                      <span style={{ marginLeft: 'auto', fontSize: 10.5, color: 'var(--accent)' }}>
+                        {timeline.fit === 'cover' ? tt('铺满', 'Fill') : tt('完整', 'Fit')}
+                      </span>
+                    </button>
+                  )}
+                  {collapsedGroups.has('proxy') && (
+                    <button
+                      type="button"
+                      className="zrjd-tl-menu-item"
+                      disabled={disabled}
+                      onClick={() => handleToggleProxyQualityMode()}
+                    >
+                      <span className="zrjd-tl-menu-label">{tt('代理/预览画质', 'Proxy Quality')}</span>
+                      <span style={{ marginLeft: 'auto', fontSize: 10.5, color: 'var(--accent)' }}>
+                        {effectiveQualityMode === 'smooth' ? tt('流畅', 'Smooth') : tt('原片', 'Original')}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Zoom Controls */}
-        <div className="zrjd-tl-zoom">
+        <div className="zrjd-tl-zoom" ref={zoomBarRef}>
           <button
             type="button"
             className="zrjd-icon-btn zrjd-btn-sm"
@@ -3678,7 +4162,7 @@ export function TimelinePanel({
           disabled={disabled}
           activeTool={activeTool}
           effectiveSelectedIdSet={effectiveSelectedIdSet}
-          selectedTransitionId={selectedTransitionId}
+          selectedTransitionId={effectiveSelectedTransitionId}
           selectedCueId={selectedCueId}
           snapping={snapping}
           snapTargets={snapTargets}
@@ -3697,6 +4181,7 @@ export function TimelinePanel({
           kindLabel={kindLabel}
           frameFromClientX={frameFromClientX}
           onWheel={handleLanesWheel}
+          onLanesScroll={handleLanesScroll}
           onMouseLeave={handleLanesMouseLeave}
           onCanvasMouseDown={handleLanesCanvasMouseDown}
           onCanvasMouseMove={handleCanvasMouseMove}
@@ -3715,6 +4200,8 @@ export function TimelinePanel({
           onTransitionMouseDown={handleTransitionMouseDown}
           onTransitionContextMenu={handleTransitionContextMenu}
           onSelectCue={handleSelectCue}
+          onPausePlayback={onPausePlayback}
+          onApplyEffect={onApplyEffect}
           onSnapGuideChange={setSnapGuideFrame}
           onRunTool={onRunTool}
           onCreateTrack={handleCreateTrack}

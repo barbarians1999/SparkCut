@@ -43,6 +43,8 @@ export interface MotionPathOverlayProps {
   playheadFrame: number;
   isPlaying: boolean;
   disabled?: boolean;
+  selectedKeyframeFrame?: number | null;
+  onSelectKeyframe?: (frame: number | null) => void;
   onLiveOverrideChange: (itemId: string, override: LiveItemOverride | null) => void;
   onCommitItemPatch?: (itemId: string, patch: Record<string, unknown>) => Promise<void>;
   onSeekFrame: (frame: number) => void;
@@ -76,6 +78,8 @@ export function MotionPathOverlay({
   playheadFrame,
   isPlaying,
   disabled = false,
+  selectedKeyframeFrame,
+  onSelectKeyframe,
   onLiveOverrideChange,
   onCommitItemPatch,
   onSeekFrame,
@@ -83,10 +87,12 @@ export function MotionPathOverlay({
   const { tt } = useT();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<DragNodeState | null>(null);
-  const [selectedNodeFrame, setSelectedNodeFrame] = useState<number | null>(null);
+  const [internalSelectedNodeFrame, setInternalSelectedNodeFrame] = useState<number | null>(null);
+  const selectedNodeFrame =
+    selectedKeyframeFrame !== undefined ? selectedKeyframeFrame : internalSelectedNodeFrame;
 
   useEffect(() => {
-    setSelectedNodeFrame(null);
+    setInternalSelectedNodeFrame(null);
   }, [item.id]);
 
   const keyframeFrames = useMemo(() => collectPositionKeyframeFrames(item), [item]);
@@ -142,7 +148,8 @@ export function MotionPathOverlay({
       const pos = positionAtLocalFrame(item, localFrame);
       nextKf.x = upsertKeyframe(nextKf.x, localFrame, pos.x);
       nextKf.y = upsertKeyframe(nextKf.y, localFrame, pos.y);
-      setSelectedNodeFrame(localFrame);
+      setInternalSelectedNodeFrame(localFrame);
+      onSelectKeyframe?.(localFrame);
     }
     void onCommitItemPatch(item.id, { keyframes: nextKf });
   }, [disabled, hasAtPlayhead, inClip, item, localFrame, onCommitItemPatch]);
@@ -182,7 +189,8 @@ export function MotionPathOverlay({
     if (event.button !== 0 || dragRef.current) return;
     event.preventDefault();
     event.stopPropagation();
-    setSelectedNodeFrame(nodeFrame);
+    setInternalSelectedNodeFrame(nodeFrame);
+    onSelectKeyframe?.(nodeFrame);
     if (disabled) {
       onSeekFrame(item.startFrame + nodeFrame);
       return;

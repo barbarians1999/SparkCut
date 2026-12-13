@@ -945,7 +945,7 @@ async function testUnforgeableExportGuard(workDir: string): Promise<void> {
   }
 
   // Real MCP stdio + CLI --confirm-export checks
-  const cliEntry = path.join(REPO_ROOT, 'dist-cli', 'zrjd.mjs');
+  const cliEntry = path.join(REPO_ROOT, 'dist-cli', 'scut.mjs');
   assert(existsSync(cliEntry), `Missing built CLI at ${cliEntry}`);
 
   const transport = new StdioClientTransport({
@@ -1718,8 +1718,8 @@ async function testLinuxPlatformSqliteWalAndCleanCli(workDir: string): Promise<v
     else process.env.ZUOREN_CACHE_DIR = prevC;
   }
 
-  // 6C. Clean CLI output (`node dist-cli/zrjd.mjs status --json` -> valid JSON + empty stderr)
-  const cliEntry = path.join(REPO_ROOT, 'dist-cli', 'zrjd.mjs');
+  // 6C. Clean CLI output (`node dist-cli/scut.mjs status --json` -> valid JSON + empty stderr)
+  const cliEntry = path.join(REPO_ROOT, 'dist-cli', 'scut.mjs');
   const cliDataDir = await cleanDir(path.join(workDir, 'cli_clean_data'));
   const statusRes = await runProcess(process.execPath, [
     cliEntry,
@@ -1729,10 +1729,10 @@ async function testLinuxPlatformSqliteWalAndCleanCli(workDir: string): Promise<v
     cliDataDir,
     '--json',
   ]);
-  assert(statusRes.exitCode === 0, `zrjd status --json exited ${statusRes.exitCode}: ${statusRes.stderr}`);
+  assert(statusRes.exitCode === 0, `scut status --json exited ${statusRes.exitCode}: ${statusRes.stderr}`);
   assert(
     statusRes.stderr.trim() === '',
-    `Expected empty stderr on zrjd status --json (no ExperimentalWarning), got: ${statusRes.stderr}`,
+    `Expected empty stderr on scut status --json (no ExperimentalWarning), got: ${statusRes.stderr}`,
   );
   const parsedStatus = JSON.parse(statusRes.stdout) as { ok?: boolean; mode?: string };
   assert(parsedStatus.ok === true && parsedStatus.mode === 'offline-local', `Unexpected CLI status: ${statusRes.stdout}`);

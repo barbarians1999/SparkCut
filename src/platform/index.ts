@@ -9,8 +9,9 @@ export { darwinAdapter } from './darwin';
 export { linuxAdapter } from './linux';
 
 export function getPlatformAdapter(): PlatformAdapter {
-  if (process.platform === 'darwin') return darwinAdapter;
-  if (process.platform === 'linux') return linuxAdapter;
+  const platform = typeof process !== 'undefined' ? process.platform : 'win32';
+  if (platform === 'darwin') return darwinAdapter;
+  if (platform === 'linux') return linuxAdapter;
   return win32Adapter;
 }
 

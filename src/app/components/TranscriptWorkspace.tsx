@@ -18,6 +18,7 @@ import { formatSrt } from '../../core/srt';
 import type { ProjectDoc, TimelineDoc, TimelineItem, TranscriptWord } from '../../core/types';
 import { useT } from '../i18n/locale';
 import type { ScriptRoughCutPlan, TranscriptScriptCutProps } from '../types';
+import { PillSelect } from './ui/PillSelect';
 
 export type TranscriptWorkspaceTab = 'transcribe' | 'text-edit' | 'silence' | 'script-cut';
 
@@ -1261,28 +1262,28 @@ export function TranscriptWorkspace({
           <span style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
             {tt('目标口播片段：', 'Target Clip:')}
           </span>
-          <select
-            className="zrjd-input"
+          <PillSelect
+            size="sm"
             style={{ flex: 1, minWidth: 200, height: 32, fontSize: 12 }}
             value={pickedItemId}
             disabled={asrRunning || editBusy}
-            onChange={(e) => {
-              setPickedItemId(e.target.value);
+            aria-label={tt('目标口播片段', 'Target Clip')}
+            onChange={(val) => {
+              setPickedItemId(val);
               setSelectedWordIndices(new Set());
               setSilenceList([]);
             }}
-          >
-            {mediaItems.length === 0 ? (
-              <option value="">{tt('时间轴暂无音视频片段', 'No audio/video clips on timeline')}</option>
-            ) : (
-              mediaItems.map((it) => (
-                <option key={it.id} value={it.id}>
-                  [{it.track}] {it.name} ({(it.durationInFrames / fps).toFixed(1)}s)
-                  {it.transcript?.length ? ` · ${tt('已有文字稿', 'Transcribed')}` : ''}
-                </option>
-              ))
-            )}
-          </select>
+            options={
+              mediaItems.length === 0
+                ? [{ value: '', label: tt('时间轴暂无音视频片段', 'No audio/video clips on timeline') }]
+                : mediaItems.map((it) => ({
+                    value: it.id,
+                    label: `[${it.track}] ${it.name} (${(it.durationInFrames / fps).toFixed(1)}s)${
+                      it.transcript?.length ? ` · ${tt('已有文字稿', 'Transcribed')}` : ''
+                    }`,
+                  }))
+            }
+          />
         </div>
 
         <div className="zrjd-chip-group">
@@ -1327,17 +1328,19 @@ export function TranscriptWorkspace({
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
               <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
                 <span style={{ color: 'var(--text-secondary)' }}>{tt('口播语言：', 'Language:')}</span>
-                <select
-                  className="zrjd-input"
-                  style={{ height: 32, fontSize: 12 }}
+                <PillSelect
+                  size="sm"
+                  style={{ height: 32, fontSize: 12, width: 'auto' }}
                   value={language}
                   disabled={asrRunning}
-                  onChange={(e) => setLanguage(e.target.value as 'zh' | 'en' | 'auto')}
-                >
-                  <option value="zh">{tt('中文为主', 'Chinese')}</option>
-                  <option value="en">{tt('英文为主', 'English')}</option>
-                  <option value="auto">{tt('自动判断', 'Auto Detect')}</option>
-                </select>
+                  aria-label={tt('口播语言', 'Language')}
+                  onChange={(val) => setLanguage(val as 'zh' | 'en' | 'auto')}
+                  options={[
+                    { value: 'zh', label: tt('中文为主', 'Chinese') },
+                    { value: 'en', label: tt('英文为主', 'English') },
+                    { value: 'auto', label: tt('自动判断', 'Auto Detect') },
+                  ]}
+                />
               </label>
 
               <label
@@ -1824,27 +1827,27 @@ export function TranscriptWorkspace({
                 </span>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
                   <span style={{ color: 'var(--text-secondary)' }}>{tt('目标轨道：', 'Target Track:')}</span>
-                  <select
-                    className="zrjd-input"
-                    style={{ height: 30, fontSize: 12 }}
+                  <PillSelect
+                    size="sm"
+                    style={{ height: 30, fontSize: 12, width: 'auto' }}
                     value={scriptTargetTrackId}
                     disabled={scriptBusy}
-                    onChange={(e) => {
-                      setScriptTargetTrackId(e.target.value);
+                    aria-label={tt('目标轨道', 'Target Track')}
+                    onChange={(val) => {
+                      setScriptTargetTrackId(val);
                       setScriptPlan(null);
                     }}
-                  >
-                    {trackCandidates.map((tid) => {
+                    options={trackCandidates.map((tid) => {
                       const cfg = timeline.tracks[tid];
                       const locked = cfg?.locked === true;
-                      return (
-                        <option key={tid} value={tid}>
-                          {tid} {cfg?.name && cfg.name !== tid ? `(${cfg.name})` : ''}
-                          {locked ? ` [${tt('已锁定', 'Locked')}]` : ''}
-                        </option>
-                      );
+                      return {
+                        value: tid,
+                        label: `${tid}${cfg?.name && cfg.name !== tid ? ` (${cfg.name})` : ''}${
+                          locked ? ` [${tt('已锁定', 'Locked')}]` : ''
+                        }`,
+                      };
                     })}
-                  </select>
+                  />
                 </label>
               </div>
 

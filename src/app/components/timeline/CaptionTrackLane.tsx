@@ -29,6 +29,7 @@ export interface CaptionTrackLaneProps {
   selectedCueId: string | null;
   disabled?: boolean;
   onSelectCue: (cueId: string | null) => void;
+  onPausePlayback?: () => void;
   onSnapGuideChange?: (frame: number | null) => void;
   onRunTool?: (toolName: string, args: Record<string, unknown>) => Promise<void>;
   onToast?: (msg: string) => void;
@@ -50,6 +51,7 @@ export function CaptionTrackLane({
   selectedCueId,
   disabled = false,
   onSelectCue,
+  onPausePlayback,
   onSnapGuideChange,
   onRunTool,
   onToast,
@@ -124,6 +126,7 @@ export function CaptionTrackLane({
     mode: 'move' | 'trim-left' | 'trim-right',
   ) => {
     e.stopPropagation();
+    onPausePlayback?.();
     const cue = cues[cueIdx];
     if (!cue) return;
     onSelectCue(cue.id);

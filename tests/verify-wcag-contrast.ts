@@ -7,7 +7,7 @@ import { findElectronBinary, findElectronMainEntry } from '../src/server/Headles
 import { SessionEngine } from '../src/server/SessionEngine';
 import { assert, cleanDir, REPO_ROOT, runProcess, TEST_DATA_ROOT } from './test-helpers';
 
-const SKIN_FAMILIES = ['liquid-glass', 'constructivism', 'material', 'minimalism'] as const;
+const SKIN_FAMILIES = ['liquid-glass', 'constructivism', 'studio', 'minimalism'] as const;
 const SKIN_MODES = ['dark', 'light'] as const;
 
 interface ContrastViolation {
@@ -402,9 +402,9 @@ async function auditCurrentView(
 }
 
 const SKIN_DISPLAY_MAP: Record<(typeof SKIN_FAMILIES)[number], string[]> = {
-  'liquid-glass': ['液态玻璃', 'Liquid Glass'],
+  'liquid-glass': ['毛玻璃', 'Frosted Glass', '液态玻璃', 'Liquid Glass'],
   constructivism: ['构成主义', 'Constructivism'],
-  material: ['Material'],
+  studio: ['黑白工作室', 'Studio'],
   minimalism: ['极简主义', 'Minimalism'],
 };
 
@@ -599,7 +599,7 @@ async function main(): Promise<void> {
     })()`);
     await new Promise((r) => setTimeout(r, 150));
 
-    // Phase B: Workspace, Narrow Drawer (1024x680), Settings (incl AI & Updates tabs), Export, McpGuide, AiAssistantDrawer across all 8 skins
+    // Phase B: Workspace, Narrow Drawer (1024x680), Settings (incl AI & Updates tabs), Export, McpGuide across all 8 skins
     console.log('=== [2/2] Auditing Workspace, Narrow Drawer (1024x680) & All Modals/Drawers across 8 skins ===');
     for (const family of SKIN_FAMILIES) {
       for (const mode of SKIN_MODES) {
@@ -631,14 +631,14 @@ async function main(): Promise<void> {
         await cdp.evalJs(`document.querySelector('.zrjd-inspector-drawer-scrim')?.click()`);
         await cdp.setViewport(1440, 900);
 
-        // SettingsModal (Appearance, Local AI, Built-in AI, Updates & CLI tabs)
+        // SettingsModal (Appearance, Local AI, Updates tabs)
         await cdp.evalJs(`(() => {
           const btn = document.querySelector('button[aria-label="设置"], button[aria-label="Settings"]');
           if (!btn) throw new Error('TopBar settings button missing');
           btn.click();
         })()`);
         await cdp.waitFor(`Boolean(document.querySelector('.zrjd-modal-lg'))`, 'SettingsModal opened');
-        for (const tabHint of ['外观', '本地智能', '内置 AI', '更新与命令行']) {
+        for (const tabHint of ['外观', '本地智能', '软件更新']) {
           await cdp.evalJs(`(() => {
             const btn = [...document.querySelectorAll('.zrjd-modal-lg .zrjd-chip')].find((b) =>
               (b.textContent || '').includes(${JSON.stringify(tabHint)})
@@ -674,15 +674,6 @@ async function main(): Promise<void> {
         allViolations.push(...mcpAudit.violations);
         await cdp.evalJs(`document.querySelector('.zrjd-modal button[aria-label="关闭"], .zrjd-modal button[aria-label="Close"]')?.click()`);
         await cdp.waitFor(`!document.querySelector('.zrjd-modal')`, 'McpGuideModal closed');
-
-        // AiAssistantDrawer
-        await cdp.evalJs(`document.querySelector('[data-ai-assistant-toggle="true"]')?.click()`);
-        await cdp.waitFor(`Boolean(document.querySelector('[data-ai-assistant-drawer="true"]'))`, 'AiAssistantDrawer opened');
-        const aiAudit = await auditCurrentView(cdp, skinLabel, 'AiAssistantDrawer', '[data-ai-assistant-drawer="true"]');
-        totalChecked += aiAudit.checkedCount;
-        allViolations.push(...aiAudit.violations);
-        await cdp.evalJs(`document.querySelector('[data-ai-assistant-drawer="true"] button[aria-label="关闭"], [data-ai-assistant-drawer="true"] button[aria-label="Close"]')?.click()`);
-        await cdp.waitFor(`!document.querySelector('[data-ai-assistant-drawer="true"]')`, 'AiAssistantDrawer closed');
       }
     }
 

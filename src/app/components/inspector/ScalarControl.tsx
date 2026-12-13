@@ -82,7 +82,7 @@ export function ScalarControl({
   disabled = false,
   mixed = false,
   formatValue,
-  inputScale = 1,
+  inputScale: inputScaleProp = 1,
   title,
   onChange,
   onReset,
@@ -90,11 +90,36 @@ export function ScalarControl({
   onGestureEnd,
 }: ScalarControlProps) {
   const { tt } = useT();
+  // 显示成百分比（如 55%）的数值，编辑时也按百分比输入（55），避免点开后变成 0.55
+  const isPercent =
+    inputScaleProp === 1 &&
+    typeof formatValue === 'function' &&
+    formatValue(0.5) === '50%' &&
+    formatValue(1) === '100%';
+  const inputScale = isPercent ? 100 : inputScaleProp;
+  const unitSuffix = (() => {
+    const sample =
+      typeof formatValue === 'function'
+        ? formatValue(value)
+        : typeof formatValue === 'string'
+          ? formatValue
+          : '';
+    if (!sample) return '';
+    const m = /[^\d.\s-]+$/.exec(sample);
+    return m ? m[0] : '';
+  })();
   const [editing, setEditing] = useState(false);
+  const [lockedWidth, setLockedWidth] = useState<number | null>(null);
   const [draft, setDraft] = useState(() => (mixed ? '' : displayNumber(value * inputScale)));
   const inputRef = useRef<HTMLInputElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const scrubRef = useRef<ScrubState | null>(null);
+
+  const enterEditing = () => {
+    const rect = buttonRef.current?.getBoundingClientRect();
+    setLockedWidth(rect && rect.width > 0 ? Math.ceil(rect.width) : null);
+    setEditing(true);
+  };
 
   const parsedDraft = Number(draft) / inputScale;
 
@@ -156,6 +181,7 @@ export function ScalarControl({
         onChange(next);
       }
     }
+    setLockedWidth(null);
     setEditing(false);
   };
 
@@ -184,57 +210,66 @@ export function ScalarControl({
       }}
     >
       {editing ? (
-        <input
-          ref={inputRef}
-          aria-label={ariaLabel}
-          autoFocus
-          className="zrjd-input zrjd-input-sm zrjd-scalar-input"
-          style={{
-            width: 72,
-            height: 22,
-            padding: '0 6px',
-            fontFamily: 'var(--font-mono)',
-            fontSize: 11,
-            textAlign: 'right',
-          }}
-          max={max * inputScale}
-          min={min * inputScale}
-          step={step * inputScale}
-          type="number"
-          value={draft}
-          onBlur={() => {
-            commit();
-            onGestureEnd?.();
-          }}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
+        <span
+          className="zrjd-scalar-edit"
+          style={lockedWidth ? { width: lockedWidth } : undefined}
+        >
+          <input
+            ref={inputRef}
+            aria-label={ariaLabel}
+            autoFocus
+            className="zrjd-scalar-input zrjd-no-spin"
+            max={max * inputScale}
+            min={min * inputScale}
+            step={step * inputScale}
+            type="number"
+            value={draft}
+            onBlur={() => {
+              commit();
               onGestureEnd?.();
-              setEditing(false);
-              return;
-            }
-            if (e.key === 'Enter') {
-              e.currentTarget.blur();
-              return;
-            }
-            if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
-            e.preventDefault();
-            const direction = e.key === 'ArrowUp' ? 1 : -1;
-            const current = Number(draft) / inputScale;
-            const next = clampScalar(
-              (Number.isFinite(current) ? current : value) +
-                direction * step * scalarModifier(e),
-              min,
-              max,
-            );
-            onGestureStart?.();
-            onChange(next);
-            setDraft(displayNumber(next * inputScale));
-          }}
-          onKeyUp={(e) => {
-            if (e.key === 'ArrowUp' || e.key === 'ArrowDown') onGestureEnd?.();
-          }}
-        />
+            }}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                onGestureEnd?.();
+                setLockedWidth(null);
+                setEditing(false);
+                return;
+              }
+              if (e.key === 'Enter') {
+                e.currentTarget.blur();
+                return;
+              }
+              if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+              e.preventDefault();
+              const direction = e.key === 'ArrowUp' ? 1 : -1;
+              const current = Number(draft) / inputScale;
+              const next = clampScalar(
+                (Number.isFinite(current) ? current : value) +
+                  direction * step * scalarModifier(e),
+                min,
+                max,
+              );
+              onGestureStart?.();
+              onChange(next);
+              setDraft(displayNumber(next * inputScale));
+            }}
+            onKeyUp={(e) => {
+              if (e.key === 'ArrowUp' || e.key === 'ArrowDown') onGestureEnd?.();
+            }}
+          />
+          {unitSuffix && (
+            <span
+              className="zrjd-scalar-unit"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                inputRef.current?.focus();
+              }}
+            >
+              {unitSuffix}
+            </span>
+          )}
+        </span>
       ) : (
         <button
           ref={buttonRef}
@@ -248,30 +283,11 @@ export function ScalarControl({
               'Click to type exact value, drag horizontally or scroll wheel to scrub',
             )
           }
-          className="zrjd-scalar-pill"
-          style={{
-            minWidth: 52,
-            height: 22,
-            padding: '0 7px',
-            borderRadius: 5,
-            border: '1px solid var(--cc-border, #2c2e36)',
-            background: mixed
-              ? 'color-mix(in srgb, var(--cc-gold, #e6b84c) 16%, var(--cc-inset, #141519))'
-              : 'var(--cc-inset, #141519)',
-            color: mixed ? 'var(--cc-gold, #e6b84c)' : 'var(--cc-text, #f2f2f7)',
-            fontFamily: mixed ? 'var(--font-ui)' : 'var(--font-mono)',
-            fontSize: 11,
-            fontVariantNumeric: 'tabular-nums',
-            cursor: disabled ? 'not-allowed' : 'ew-resize',
-            opacity: disabled ? 0.5 : 1,
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'flex-end',
-          }}
+          className={`zrjd-scalar-pill${mixed ? ' is-mixed' : ''}`}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              setEditing(true);
+              enterEditing();
             }
           }}
           onPointerCancel={() => {
@@ -308,7 +324,7 @@ export function ScalarControl({
             if (!active || active.pointerId !== e.pointerId) return;
             scrubRef.current = null;
             onGestureEnd?.();
-            if (!active.moved) setEditing(true);
+            if (!active.moved) enterEditing();
           }}
         >
           {formattedText}

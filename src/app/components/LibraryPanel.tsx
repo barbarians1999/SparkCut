@@ -1,30 +1,30 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AudioLines,
   Camera,
-  Captions,
   Cpu,
-  Film,
   FolderInput,
   FolderOpen,
   FolderPlus,
-  Globe,
-  Image as ImageIcon,
-  Layers,
   Mic,
-  Music,
   Palette,
   Pause,
   Play,
   Plus,
   RefreshCw,
-  Search,
   Shapes,
   Sparkles,
   Trash2,
   Type,
-  Wand2,
 } from 'lucide-react';
+import { PillSelect } from './ui/PillSelect';
+import { SegmentedTabsContainer, SlideTabPanel } from './ui/SegmentedTabs';
+import { MediaThumbCard } from './library/MediaThumbCard';
+import {
+  ExplainerMiniPreview,
+  FxMiniPreview,
+  LutMiniPreview,
+  TransitionMiniPreview,
+} from './library/LibraryLivePreviews';
 import {
   AUDIO_TRANSITION_ORDER,
   CAMERA_PRESET_ORDER,
@@ -32,15 +32,31 @@ import {
   CAPTION_STYLES,
   EXPLAINER_TEMPLATE_CATALOG,
   FX_CATALOG,
-  FX_ORDER,
+  FX_LIBRARY_VISIBLE,
   LUT_CATALOG,
   LUT_ORDER,
   PAPER_BACKGROUND_PRESETS,
-  TEXT_STYLE_PRESETS,
   TRANSITION_LABELS,
   TRANSITION_ORDER,
   VECTOR_SHAPE_KINDS,
 } from '../../core/catalogs';
+import {
+  DEFAULT_TEXT_STYLE_CARDS,
+  SAVED_TEXT_STYLES_EVENT,
+  deleteUserTextStyle,
+  extractTextStyleProps,
+  loadUserSavedTextStyles,
+  renameUserTextStyle,
+  saveUserTextStyle,
+  type SavedTextStyleItem,
+} from '../utils/savedTextStyles';
+import {
+  CameraSwatch,
+  MosaicSwatch,
+  PaperSwatch,
+  ShapeSwatch,
+  SolidSwatch,
+} from './library/LibraryStaticPreviews';
 import type { MediaAsset, TimelineDoc, TimelineItem, TrackId } from '../../core/types';
 import { tCatalog } from '../i18n/dict';
 import { useT } from '../i18n/locale';
@@ -49,14 +65,8 @@ import {
   TEXT_DESIGN_PX_DEFAULT,
   captionRatioToScale,
   formatFontSizeScale,
-  textPxToScale,
 } from '../utils/fontSizeScale';
-import { formatShortTime } from '../utils/format';
 import { MediaCleanupModal } from './MediaCleanupModal';
-import {
-  MediaSourceRangePanel,
-  type MediaSourceRange,
-} from './library/MediaSourceRangePanel';
 import { SubtitleListPanel } from './library/SubtitleListPanel';
 import {
   extractEditableCuesForTrack,
@@ -146,7 +156,6 @@ export interface LibraryPanelProps extends LibraryPanelWatchProps {
   onImportFolder?: () => Promise<void>;
   onOpenCleanup?: () => void;
   onAddAssetToTimeline: (asset: MediaAsset) => Promise<void>;
-  onAddAssetRange?: (asset: MediaAsset, range: MediaSourceRange) => Promise<void>;
   onForceProxy?: (asset: MediaAsset) => Promise<void>;
   onRemoveAsset?: (asset: MediaAsset) => Promise<void>;
   onRefreshProject?: () => Promise<void>;
@@ -154,6 +163,7 @@ export interface LibraryPanelProps extends LibraryPanelWatchProps {
   onApplyEffect: (assetId: string) => Promise<void>;
   onApplyTransition: (transitionType: string) => Promise<void>;
   onAddAuthoredItem: (entry: Record<string, unknown>) => Promise<void>;
+  onUpdateTextProps?: (itemId: string, propsPatch: Record<string, unknown>) => Promise<void>;
   onUpdateCaptions: (args: Record<string, unknown>) => Promise<void>;
   onOpenTranscriptWorkspace?: () => void;
   onSeekFrame?: (frame: number) => void;
@@ -162,6 +172,8 @@ export interface LibraryPanelProps extends LibraryPanelWatchProps {
   isPlaying?: boolean;
   selectedAssetId?: string | null;
   onSelectAsset?: (asset: MediaAsset) => void;
+  /** 点击素材卡片：在中间预览大框里临时展示该素材 */
+  onPreviewAsset?: (asset: MediaAsset) => void;
 }
 
 export function LibraryPanel({
@@ -178,7 +190,6 @@ export function LibraryPanel({
   onImportFolder,
   onOpenCleanup,
   onAddAssetToTimeline,
-  onAddAssetRange,
   onForceProxy,
   onRemoveAsset,
   onRefreshProject,
@@ -186,6 +197,7 @@ export function LibraryPanel({
   onApplyEffect,
   onApplyTransition,
   onAddAuthoredItem,
+  onUpdateTextProps,
   onUpdateCaptions,
   onOpenTranscriptWorkspace,
   onSeekFrame,
@@ -194,6 +206,7 @@ export function LibraryPanel({
   isPlaying = false,
   selectedAssetId,
   onSelectAsset,
+  onPreviewAsset,
   watchRules,
   onUpdateWatchRules,
   onReplaceClipInPlace,
@@ -207,35 +220,22 @@ export function LibraryPanel({
   const [audioCat, setAudioCat] = useState<AudioCategory>('all');
   const [bundledAudio, setBundledAudio] = useState<readonly BundledAudioEntry[]>(FALLBACK_BUNDLED_AUDIO);
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
-  const [rangeAssetId, setRangeAssetId] = useState<string | null>(null);
   const [internalCleanupOpen, setInternalCleanupOpen] = useState(false);
   const [localImporting, setLocalImporting] = useState(false);
   const [assetMenu, setAssetMenu] = useState<{ x: number; y: number; asset: MediaAsset } | null>(null);
+  const [userTextStyles, setUserTextStyles] = useState<SavedTextStyleItem[]>(() =>
+    loadUserSavedTextStyles(),
+  );
+  const [textStyleMenu, setTextStyleMenu] = useState<{
+    x: number;
+    y: number;
+    item: SavedTextStyleItem;
+  } | null>(null);
+  const [renamingStyleId, setRenamingStyleId] = useState<string | null>(null);
+  const [renamingStyleName, setRenamingStyleName] = useState('');
   const [watchDrawerOpen, setWatchDrawerOpen] = useState(false);
   const [localWatchRules, setLocalWatchRules] = useState<DirectoryWatchRule[]>([]);
   const [watchBusy, setWatchBusy] = useState(false);
-  const [mediaViewMode, setMediaViewMode] = useState<'local' | 'stock'>('local');
-  const [stockProvider, setStockProvider] = useState<'pexels' | 'pixabay' | 'freesound'>('pexels');
-  const [stockKind, setStockKind] = useState<'video' | 'image' | 'audio'>('video');
-  const [stockQuery, setStockQuery] = useState('');
-  const [stockItems, setStockItems] = useState<
-    Array<{
-      id: string;
-      provider: 'pexels' | 'pixabay' | 'freesound';
-      kind: 'video' | 'image' | 'audio';
-      title: string;
-      previewUrl?: string;
-      downloadUrl: string;
-      width?: number;
-      height?: number;
-      durationSec?: number;
-      author?: string;
-      license?: string;
-    }>
-  >([]);
-  const [stockLoading, setStockLoading] = useState(false);
-  const [stockImportingId, setStockImportingId] = useState<string | null>(null);
-  const [stockReason, setStockReason] = useState<string | null>(null);
   const isImporting = importing || localImporting;
 
   // Quick solid/gradient backdrop creator state
@@ -246,6 +246,27 @@ export function LibraryPanel({
   const [gradAngle, setGradAngle] = useState(135);
 
   const auditionAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    const syncStyles = () => setUserTextStyles(loadUserSavedTextStyles());
+    window.addEventListener(SAVED_TEXT_STYLES_EVENT, syncStyles);
+    window.addEventListener('storage', syncStyles);
+    return () => {
+      window.removeEventListener(SAVED_TEXT_STYLES_EVENT, syncStyles);
+      window.removeEventListener('storage', syncStyles);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!textStyleMenu) return;
+    const close = () => setTextStyleMenu(null);
+    window.addEventListener('click', close);
+    window.addEventListener('blur', close);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('blur', close);
+    };
+  }, [textStyleMenu]);
 
   useEffect(() => {
     const api = window.zrjdApi as unknown as Record<string, any>;
@@ -412,16 +433,15 @@ export function LibraryPanel({
     });
   }, [bundledAudio, audioCat, q]);
 
-  const rangeAsset = rangeAssetId ? mediaPool[rangeAssetId] ?? null : null;
 
-  const tabs: Array<{ id: LibraryTab; label: string; title: string; icon: typeof Film }> = [
-    { id: 'media', label: tt('素材', 'Media'), title: tt('我的素材', 'My Media'), icon: Film },
-    { id: 'fx', label: tt('特效', 'FX'), title: tt('特效与调色', 'Effects & Color'), icon: Wand2 },
-    { id: 'transitions', label: tt('转场', 'Trans'), title: tt('画面转场', 'Transitions'), icon: Layers },
-    { id: 'authoring', label: tt('文字', 'Text'), title: tt('文字与图形', 'Text & Shapes'), icon: Type },
-    { id: 'captions', label: tt('字幕', 'Subs'), title: tt('字幕与语音转写', 'Captions & ASR'), icon: Captions },
-    { id: 'sfx', label: tt('音效', 'Audio'), title: tt('音效与配乐', 'Audio & SFX'), icon: AudioLines },
-    { id: 'explainers', label: tt('图卡', 'Cards'), title: tt('科普图卡与模板', 'Explainer Cards'), icon: Sparkles },
+  const tabs: Array<{ id: LibraryTab; label: string; title: string }> = [
+    { id: 'media', label: tt('素材', 'Media'), title: tt('我的素材', 'My Media') },
+    { id: 'fx', label: tt('特效', 'FX'), title: tt('特效与调色', 'Effects & Color') },
+    { id: 'transitions', label: tt('转场', 'Trans'), title: tt('画面转场', 'Transitions') },
+    { id: 'authoring', label: tt('文字', 'Text'), title: tt('文字与图形', 'Text & Shapes') },
+    { id: 'captions', label: tt('字幕', 'Subs'), title: tt('字幕与语音转写', 'Captions & ASR') },
+    { id: 'sfx', label: tt('音效', 'Audio'), title: tt('音效与配乐', 'Audio & SFX') },
+    { id: 'explainers', label: tt('图卡', 'Cards'), title: tt('科普图卡与模板', 'Explainer Cards') },
   ];
 
   const handleImportFolderClick = async () => {
@@ -543,11 +563,20 @@ export function LibraryPanel({
       confirm: true,
       autoCommit: true,
     });
-    if (rangeAssetId === asset.id) setRangeAssetId(null);
     await onRefreshProject?.();
   };
 
   const activeWatchRules = watchRules ?? localWatchRules;
+  const { usedAssetIds, usedAssetSrcs } = useMemo(() => {
+    const ids = new Set<string>();
+    const srcs = new Set<string>();
+    for (const it of Object.values(timeline.items)) {
+      if (it.sourceAssetId) ids.add(it.sourceAssetId);
+      if (it.src) srcs.add(it.src);
+    }
+    return { usedAssetIds: ids, usedAssetSrcs: srcs };
+  }, [timeline.items]);
+
   const projectWatchRules = useMemo(
     () => (projectId ? activeWatchRules.filter((r) => r.projectId === projectId) : activeWatchRules),
     [activeWatchRules, projectId],
@@ -642,92 +671,6 @@ export function LibraryPanel({
     }
   };
 
-  const handleStockSearch = async () => {
-    if (stockLoading) return;
-    const api = window.zrjdApi as Record<string, any> | undefined;
-    if (typeof api?.stockSearch !== 'function') {
-      setStockItems([]);
-      setStockReason(
-        tt(
-          '免版权在线检索接口暂未启用，本地素材导入与剪辑不受任何影响。',
-          'Stock media search is unavailable right now; local media works normally.',
-        ),
-      );
-      return;
-    }
-    setStockLoading(true);
-    setStockReason(null);
-    try {
-      const res = (await api.stockSearch(stockQuery.trim(), stockProvider, stockKind)) as {
-        ok?: boolean;
-        available?: boolean;
-        items?: typeof stockItems;
-        reason?: string;
-      } | null;
-      if (!res || res.available === false || res.ok === false) {
-        setStockItems([]);
-        setStockReason(
-          res?.reason ||
-            tt(
-              '未配置对应免版权库密钥或当前处于离线状态（不影响本地素材）。',
-              'Provider key missing or offline (local media remains unaffected).',
-            ),
-        );
-      } else {
-        const list = Array.isArray(res.items) ? res.items : [];
-        setStockItems(list);
-        if (list.length === 0 && stockQuery.trim()) {
-          setStockReason(tt('没有找到匹配的免版权素材，请换个关键词试试。', 'No matching stock media found.'));
-        }
-      }
-    } catch (err) {
-      setStockItems([]);
-      setStockReason(err instanceof Error ? err.message : String(err));
-    } finally {
-      setStockLoading(false);
-    }
-  };
-
-  const handleStockImport = async (
-    item: (typeof stockItems)[number],
-    addToTimeline: boolean,
-  ) => {
-    if (!projectId || stockImportingId) return;
-    const api = window.zrjdApi as Record<string, any> | undefined;
-    if (typeof api?.stockImport !== 'function') {
-      onToast?.(tt('免版权素材导入服务暂不可用。', 'Stock import service is not connected.'));
-      return;
-    }
-    setStockImportingId(item.id);
-    try {
-      const res = (await api.stockImport(item.downloadUrl, projectId, {
-        provider: item.provider,
-        kind: item.kind,
-        title: item.title,
-        addToTimeline,
-        startFrame: playheadFrame,
-      })) as { ok?: boolean; reason?: string } | null;
-      if (res?.ok) {
-        await onRefreshProject?.();
-        onToast?.(
-          addToTimeline
-            ? tt('已下载并添加到时间线：{name}', 'Imported and added to timeline: {name}', {
-                name: item.title,
-              })
-            : tt('已下载到工程素材库：{name}', 'Imported to media pool: {name}', {
-                name: item.title,
-              }),
-        );
-      } else {
-        onToast?.(res?.reason || tt('导入失败', 'Import failed'));
-      }
-    } catch (err) {
-      onToast?.(err instanceof Error ? err.message : String(err));
-    } finally {
-      setStockImportingId(null);
-    }
-  };
-
   const captionTracks = useMemo(
     () => timeline.trackOrder.filter((id) => trackKindOfTimeline(timeline, id) === 'caption'),
     [timeline],
@@ -744,13 +687,16 @@ export function LibraryPanel({
   const caps =
     timeline.tracks[effectiveCaptionTrackId]?.captions ??
     (effectiveCaptionTrackId === captionTracks[0] ? timeline.captions : null);
-  const defaultTextSizeLabel = formatFontSizeScale(textPxToScale(TEXT_DESIGN_PX_DEFAULT));
 
   return (
     <aside className="zrjd-panel zrjd-library">
-      <div className="zrjd-library-rail" role="tablist" aria-label={tt('素材与工具分类', 'Library Categories')}>
+      <SegmentedTabsContainer
+        activeKey={tab}
+        className="zrjd-library-rail"
+        role="tablist"
+        aria-label={tt('素材与工具分类', 'Library Categories')}
+      >
         {tabs.map((t) => {
-          const Icon = t.icon;
           const selected = tab === t.id;
           return (
             <button
@@ -762,12 +708,11 @@ export function LibraryPanel({
               onClick={() => setTab(t.id)}
               title={t.title}
             >
-              <Icon size={16} />
               <span>{t.label}</span>
             </button>
           );
         })}
-      </div>
+      </SegmentedTabsContainer>
 
       <div className="zrjd-library-content">
         <div className="zrjd-library-header" style={{ flexDirection: 'column', gap: 6 }}>
@@ -839,167 +784,9 @@ export function LibraryPanel({
         </div>
 
         <div className="zrjd-library-scroll">
+          <SlideTabPanel tabKey={tab} tabOrder={tabs.map((t) => t.id)}>
           {tab === 'media' && (
             <div className="zrjd-lib-section">
-              <div className="zrjd-chip-group" style={{ marginBottom: 4 }}>
-                <button
-                  type="button"
-                  className={`zrjd-chip ${mediaViewMode === 'local' ? 'active' : ''}`}
-                  style={{ fontSize: 11, padding: '3px 9px' }}
-                  onClick={() => setMediaViewMode('local')}
-                >
-                  {tt('我的素材', 'My Media')}
-                </button>
-                <button
-                  type="button"
-                  className={`zrjd-chip ${mediaViewMode === 'stock' ? 'active' : ''}`}
-                  data-stock-media-tab="true"
-                  style={{ fontSize: 11, padding: '3px 9px', display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                  onClick={() => setMediaViewMode('stock')}
-                >
-                  <Globe size={11} />
-                  {tt('免版权库', 'Stock')}
-                </button>
-              </div>
-
-              {mediaViewMode === 'stock' ? (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div
-                    style={{
-                      padding: 10,
-                      borderRadius: 7,
-                      background: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-subtle)',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      {(
-                        [
-                          { id: 'pexels', label: 'Pexels' },
-                          { id: 'pixabay', label: 'Pixabay' },
-                          { id: 'freesound', label: 'Freesound' },
-                        ] as const
-                      ).map((p) => (
-                        <button
-                          key={p.id}
-                          type="button"
-                          className={`zrjd-chip ${stockProvider === p.id ? 'active' : ''}`}
-                          style={{ fontSize: 10.5, padding: '2px 8px' }}
-                          onClick={() => {
-                            setStockProvider(p.id);
-                            if (p.id === 'freesound') setStockKind('audio');
-                            else if (stockKind === 'audio') setStockKind('video');
-                          }}
-                        >
-                          {p.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <select
-                        className="zrjd-select zrjd-select-sm"
-                        style={{ width: 88, height: 28, fontSize: 11 }}
-                        value={stockKind}
-                        aria-label={tt('免版权素材类型', 'Stock media type')}
-                        onChange={(e) => setStockKind(e.target.value as 'video' | 'image' | 'audio')}
-                      >
-                        <option value="video">{tt('视频', 'Video')}</option>
-                        <option value="image">{tt('图片', 'Image')}</option>
-                        <option value="audio">{tt('音频', 'Audio')}</option>
-                      </select>
-                      <input
-                        type="text"
-                        className="zrjd-input zrjd-input-sm"
-                        placeholder={tt('输入英文或中文关键词搜索…', 'Search stock footage, photos, audio…')}
-                        value={stockQuery}
-                        onChange={(e) => setStockQuery(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') void handleStockSearch();
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
-                        style={{ height: 28 }}
-                        disabled={stockLoading}
-                        onClick={() => void handleStockSearch()}
-                      >
-                        <Search size={12} />
-                        {stockLoading ? tt('搜索中', 'Searching') : tt('检索', 'Search')}
-                      </button>
-                    </div>
-
-                    {stockReason && (
-                      <div className="zrjd-warn-hint" style={{ margin: 0 }}>
-                        {stockReason}
-                      </div>
-                    )}
-                  </div>
-
-                  {stockItems.length === 0 && !stockReason ? (
-                    <div className="zrjd-empty-hint">
-                      {tt(
-                        '免版权库为可选联网增强功能；在「偏好设置 → 内置 AI 助手」配置密钥后可在此检索免费素材。未配置或离线时，本地素材库完全不受影响。',
-                        'Optional online stock search (Pexels / Pixabay / Freesound). Configure a key in Settings → AI Assistant; local media always works offline.',
-                      )}
-                    </div>
-                  ) : (
-                    <div className="zrjd-asset-list">
-                      {stockItems.map((item) => {
-                        const busy = stockImportingId === item.id;
-                        return (
-                          <div key={item.id} className="zrjd-asset-card">
-                            <div className="zrjd-asset-icon">
-                              {item.kind === 'audio' ? (
-                                <Music size={16} />
-                              ) : item.kind === 'image' ? (
-                                <ImageIcon size={16} />
-                              ) : (
-                                <Film size={16} />
-                              )}
-                            </div>
-                            <div className="zrjd-asset-meta">
-                              <div className="zrjd-asset-name" title={item.title}>
-                                {item.title}
-                              </div>
-                              <div className="zrjd-asset-sub">
-                                {item.provider}
-                                {item.width && item.height ? ` · ${item.width}×${item.height}` : ''}
-                                {item.durationSec ? ` · ${Math.round(item.durationSec)}s` : ''}
-                                {item.author ? ` · ${item.author}` : ''}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              className="zrjd-btn zrjd-btn-sm"
-                              style={{ height: 24, padding: '0 7px', fontSize: 10.5 }}
-                              disabled={disabled || busy || !projectId}
-                              onClick={() => void handleStockImport(item, false)}
-                              title={tt('下载并加入素材库', 'Import to Media Pool')}
-                            >
-                              {busy ? tt('导入中', 'Importing') : tt('入库', 'Import')}
-                            </button>
-                            <button
-                              type="button"
-                              className="zrjd-icon-btn zrjd-add-btn"
-                              disabled={disabled || busy || !projectId}
-                              onClick={() => void handleStockImport(item, true)}
-                              title={tt('下载并添加到时间线', 'Import and Add to Timeline')}
-                            >
-                              <Plus size={14} />
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <>
               {watchDrawerOpen && (
                 <div
                   style={{
@@ -1115,31 +902,6 @@ export function LibraryPanel({
                 </div>
               )}
 
-              {rangeAsset && (rangeAsset.kind === 'video' || rangeAsset.kind === 'audio') && (
-                <MediaSourceRangePanel
-                  asset={rangeAsset}
-                  fps={timeline.fps}
-                  decodeBaseUrl={decodeBaseUrl}
-                  decodeToken={decodeToken}
-                  disabled={disabled}
-                  onAddRange={async (asset, range) => {
-                    if (onAddAssetRange) {
-                      await onAddAssetRange(asset, range);
-                    } else {
-                      const itemType = asset.kind === 'audio' ? 'audio' : asset.kind;
-                      await onAddAuthoredItem({
-                        type: itemType,
-                        assetId: asset.id,
-                        startFrame: playheadFrame,
-                        srcInFrame: range.srcInFrame,
-                        durationInFrames: range.durationInFrames,
-                      });
-                    }
-                  }}
-                  onClose={() => setRangeAssetId(null)}
-                />
-              )}
-
               {assets.length === 0 ? (
                 <div className="zrjd-empty-hint">
                   {tt(
@@ -1148,96 +910,32 @@ export function LibraryPanel({
                   )}
                 </div>
               ) : (
-                <div className="zrjd-asset-list">
+                <div className="zrjd-media-grid">
                   {assets.map((asset) => {
-                    const isRangeOpen = rangeAssetId === asset.id;
                     const isSelectedAsset = selectedAssetId === asset.id;
-                    const canPreTrim = asset.kind === 'video' || asset.kind === 'audio';
                     return (
-                      <div
+                      <MediaThumbCard
                         key={asset.id}
-                        className={`zrjd-asset-card${isSelectedAsset ? ' is-selected' : ''}`}
-                        style={{
-                          borderColor: isRangeOpen || isSelectedAsset ? 'var(--accent)' : undefined,
-                          cursor: 'pointer',
-                        }}
-                        draggable={!disabled}
+                        asset={asset}
+                        fps={timeline.fps}
+                        isSelected={isSelectedAsset}
+                        isUsed={usedAssetIds.has(asset.id) || usedAssetSrcs.has(asset.src)}
+                        canReplaceSelected={Boolean(selectedItem)}
+                        disabled={disabled}
+                        decodeBaseUrl={decodeBaseUrl}
+                        decodeToken={decodeToken}
                         onClick={() => {
                           onSelectAsset?.(asset);
-                          if (canPreTrim) {
-                            setRangeAssetId((prev) => (prev === asset.id ? null : asset.id));
-                          }
+                          onPreviewAsset?.(asset);
                         }}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           onSelectAsset?.(asset);
                           setAssetMenu({ x: e.clientX, y: e.clientY, asset });
                         }}
-                        onDragStart={(e) => {
-                          if (disabled) {
-                            e.preventDefault();
-                            return;
-                          }
-                          const payload = JSON.stringify({
-                            assetId: asset.id,
-                            kind: asset.kind,
-                            name: asset.name,
-                          });
-                          e.dataTransfer.effectAllowed = 'copy';
-                          e.dataTransfer.setData('application/x-zrjd-asset', payload);
-                          e.dataTransfer.setData('text/plain', payload);
-                        }}
-                      >
-                        <div className="zrjd-asset-icon">
-                          {asset.kind === 'audio' ? (
-                            <Music size={16} />
-                          ) : asset.kind === 'image' || asset.kind === 'svg' ? (
-                            <ImageIcon size={16} />
-                          ) : (
-                            <Film size={16} />
-                          )}
-                        </div>
-                        <div className="zrjd-asset-meta">
-                          <div className="zrjd-asset-name" title={asset.src}>
-                            {asset.name}
-                          </div>
-                          <div className="zrjd-asset-sub">
-                            {mediaKindLabel(asset.kind)}
-                            {asset.width && asset.height ? ` · ${asset.width}×${asset.height}` : ''}
-                            {asset.durationInFrames > 0
-                              ? ` · ${formatShortTime(asset.durationInFrames / (asset.fps || timeline.fps))}`
-                              : ''}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          className="zrjd-icon-btn"
-                          disabled={disabled || !selectedItem}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleReplaceInPlaceAction(asset);
-                          }}
-                          title={
-                            selectedItem
-                              ? tt('原地替换选中片段（保留位置与特效）', 'In-Place Replace Selected Clip')
-                              : tt('先在时间线选中片段后再原地替换', 'Select a timeline clip to replace in-place')
-                          }
-                          aria-label={tt('原地替换选中片段', 'In-Place Replace Selected Clip')}
-                        >
-                          <RefreshCw size={13} />
-                        </button>
-                        <button
-                          className="zrjd-icon-btn zrjd-add-btn"
-                          disabled={disabled}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void onAddAssetToTimeline(asset);
-                          }}
-                          title={tt('添加到时间线', 'Add to Timeline')}
-                        >
-                          <Plus size={14} />
-                        </button>
-                      </div>
+                        onAddToTimeline={() => void onAddAssetToTimeline(asset)}
+                        onReplaceInPlace={() => void handleReplaceInPlaceAction(asset)}
+                      />
                     );
                   })}
                 </div>
@@ -1321,19 +1019,20 @@ export function LibraryPanel({
                         onChange={(e) => setGradColorB(e.target.value)}
                         style={{ width: 28, height: 24, border: 'none', background: 'transparent', cursor: 'pointer' }}
                       />
-                      <select
-                        className="zrjd-select zrjd-select-sm"
-                        style={{ width: 62, height: 24, padding: '0 4px', fontSize: 11 }}
+                      <PillSelect
+                        size="sm"
+                        style={{ width: 66, height: 26, padding: '0 6px', fontSize: 11 }}
                         value={String(gradAngle)}
                         aria-label={tt('渐变角度', 'Gradient angle')}
-                        onChange={(e) => setGradAngle(Number(e.target.value))}
-                      >
-                        <option value="0">0°</option>
-                        <option value="45">45°</option>
-                        <option value="90">90°</option>
-                        <option value="135">135°</option>
-                        <option value="180">180°</option>
-                      </select>
+                        onChange={(val) => setGradAngle(Number(val))}
+                        options={[
+                          { value: '0', label: '0°' },
+                          { value: '45', label: '45°' },
+                          { value: '90', label: '90°' },
+                          { value: '135', label: '135°' },
+                          { value: '180', label: '180°' },
+                        ]}
+                      />
                       <div
                         style={{
                           flex: 1,
@@ -1357,8 +1056,6 @@ export function LibraryPanel({
                   </div>
                 )}
               </div>
-                </>
-              )}
             </div>
           )}
 
@@ -1453,23 +1150,16 @@ export function LibraryPanel({
 
           {tab === 'fx' && (
             <div className="zrjd-lib-section">
-              {!selectedItem && (
-                <div className="zrjd-warn-hint">
-                  {tt(
-                    '请先在时间线选中一个画面片段，再点击添加特效或调色风格',
-                    'Select a visual clip on the timeline first to apply an effect or color look',
-                  )}
-                </div>
-              )}
               <div className="zrjd-group-title">
                 <Sparkles size={13} />{' '}
-                {tt('内置特效 ({count})', 'Built-in Effects ({count})', {
-                  count: FX_ORDER.length,
+                {tt('核心实用特效 ({count})', 'Core Effects ({count})', {
+                  count: FX_LIBRARY_VISIBLE.length,
                 })}
               </div>
               <div className="zrjd-card-grid">
-                {FX_ORDER.map((id) => FX_CATALOG[id]!)
+                {FX_LIBRARY_VISIBLE.map((id) => FX_CATALOG[id]!)
                   .filter((fx) => {
+                    if (!fx) return false;
                     if (!q) return true;
                     const enName = tCatalog(fx.name, 'en').toLowerCase();
                     const enDesc = tCatalog(fx.desc, 'en').toLowerCase();
@@ -1487,11 +1177,25 @@ export function LibraryPanel({
                     return (
                       <button
                         key={fx.id}
-                        className="zrjd-lib-item-btn"
-                        disabled={disabled || !selectedItem}
+                        type="button"
+                        className="zrjd-lib-item-btn zrjd-lib-preview-card"
+                        disabled={disabled}
+                        draggable={!disabled}
+                        onDragStart={(e) => {
+                          if (disabled) {
+                            e.preventDefault();
+                            return;
+                          }
+                          e.dataTransfer.effectAllowed = 'copy';
+                          e.dataTransfer.setData(
+                            'application/x-zrjd-effect',
+                            JSON.stringify({ assetId: fx.id, name }),
+                          );
+                        }}
                         onClick={() => void onApplyEffect(fx.id)}
                         title={desc}
                       >
+                        <FxMiniPreview fxId={fx.id} />
                         <span className="zrjd-lib-item-name">{name}</span>
                         <span className="zrjd-lib-item-desc">{desc}</span>
                       </button>
@@ -1525,11 +1229,25 @@ export function LibraryPanel({
                     return (
                       <button
                         key={lut.id}
-                        className="zrjd-lib-item-btn"
-                        disabled={disabled || !selectedItem}
+                        type="button"
+                        className="zrjd-lib-item-btn zrjd-lib-preview-card"
+                        disabled={disabled}
+                        draggable={!disabled}
+                        onDragStart={(e) => {
+                          if (disabled) {
+                            e.preventDefault();
+                            return;
+                          }
+                          e.dataTransfer.effectAllowed = 'copy';
+                          e.dataTransfer.setData(
+                            'application/x-zrjd-effect',
+                            JSON.stringify({ assetId: lut.id, name }),
+                          );
+                        }}
                         onClick={() => void onApplyEffect(lut.id)}
                         title={desc}
                       >
+                        <LutMiniPreview lutId={lut.id} />
                         <span className="zrjd-lib-item-name">{name}</span>
                         <span className="zrjd-lib-item-desc">{desc}</span>
                       </button>
@@ -1541,12 +1259,6 @@ export function LibraryPanel({
 
           {tab === 'transitions' && (
             <div className="zrjd-lib-section">
-              <div className="zrjd-warn-hint">
-                {tt(
-                  '选中同轨道相邻的前一段画面后，点击转场即可自动添加到衔接处（默认约 0.5 秒）',
-                  'Select the preceding clip on the same track, then click a transition to connect adjacent clips (0.5s default)',
-                )}
-              </div>
               <div className="zrjd-group-title">
                 {tt('画面转场 ({count})', 'Visual Transitions ({count})', {
                   count: TRANSITION_ORDER.length,
@@ -1565,10 +1277,12 @@ export function LibraryPanel({
                 }).map((t) => (
                   <button
                     key={t}
-                    className="zrjd-lib-item-btn"
+                    type="button"
+                    className="zrjd-lib-item-btn zrjd-lib-preview-card"
                     disabled={disabled || !selectedItem}
                     onClick={() => void onApplyTransition(t)}
                   >
+                    <TransitionMiniPreview transitionType={t} />
                     <span className="zrjd-lib-item-name">
                       {tCatalog(TRANSITION_LABELS[t], locale)}
                     </span>
@@ -1583,10 +1297,12 @@ export function LibraryPanel({
                 {AUDIO_TRANSITION_ORDER.map((t) => (
                   <button
                     key={t}
-                    className="zrjd-lib-item-btn"
+                    type="button"
+                    className="zrjd-lib-item-btn zrjd-lib-preview-card"
                     disabled={disabled || !selectedItem}
                     onClick={() => void onApplyTransition(t)}
                   >
+                    <TransitionMiniPreview transitionType={t} />
                     <span className="zrjd-lib-item-name">
                       {tCatalog(TRANSITION_LABELS[t], locale)}
                     </span>
@@ -1601,48 +1317,216 @@ export function LibraryPanel({
 
           {tab === 'authoring' && (
             <div className="zrjd-lib-section">
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-primary"
+                style={{ width: '100%' }}
+                disabled={disabled}
+                onClick={() =>
+                  void onAddAuthoredItem({
+                    type: 'text',
+                    startFrame: playheadFrame,
+                    durationInFrames: timeline.fps * 4,
+                    text: tt('输入文字内容', 'Enter Text'),
+                    fontSize: TEXT_DESIGN_PX_DEFAULT,
+                    textStylePreset: 'clean',
+                  })
+                }
+              >
+                <Plus size={15} />
+                {tt('插入文字', 'Insert Text')}
+              </button>
+
               <div className="zrjd-group-title">
                 <Type size={13} />{' '}
-                {tt('文字样式预设 ({count})', 'Text Style Presets ({count})', {
-                  count: TEXT_STYLE_PRESETS.length,
+                {tt('我的文字样式 ({count})', 'My Text Styles ({count})', {
+                  count: userTextStyles.length + DEFAULT_TEXT_STYLE_CARDS.length,
                 })}
               </div>
+
+              <button
+                type="button"
+                className="zrjd-btn"
+                style={{ width: '100%' }}
+                disabled={disabled}
+                onClick={() => {
+                  const base =
+                    selectedItem?.kind === 'text'
+                      ? extractTextStyleProps({ ...(selectedItem as unknown as Record<string, unknown>) })
+                      : { ...DEFAULT_TEXT_STYLE_CARDS[0]!.style };
+                  const existing = userTextStyles.length + 1;
+                  const saved = saveUserTextStyle(tt('我的样式 {n}', 'My Style {n}', { n: existing }), base);
+                  setUserTextStyles(loadUserSavedTextStyles());
+                  setRenamingStyleName(saved.name);
+                  setRenamingStyleId(saved.id);
+                }}
+              >
+                <Plus size={15} />
+                {tt('新建样式', 'New Style')}
+              </button>
+
               <div className="zrjd-card-grid">
-                {TEXT_STYLE_PRESETS.filter((preset) => {
-                  if (!q) return true;
-                  const enLabel = tCatalog(preset.label, 'en').toLowerCase();
-                  return (
-                    preset.label.toLowerCase().includes(q) ||
-                    enLabel.includes(q) ||
-                    preset.id.includes(q)
-                  );
-                }).map((preset) => {
-                  const presetName = tCatalog(preset.label, locale);
-                  return (
-                    <button
-                      key={preset.id}
-                      className="zrjd-lib-item-btn"
-                      disabled={disabled}
-                      onClick={() =>
+                {[...userTextStyles, ...DEFAULT_TEXT_STYLE_CARDS]
+                  .filter((st) => (!q ? true : st.name.toLowerCase().includes(q)))
+                  .map((card) => {
+                    const st = card.style;
+                    const bgOp = Number(st.backgroundOpacity ?? 0);
+                    const hasStroke = Number(st.strokeWidth ?? 0) > 0;
+                    const bgCss =
+                      bgOp > 0
+                        ? String(st.backgroundColor ?? '#111111')
+                        : 'transparent';
+                    const applyCardStyle = () => {
+                      if (selectedItem?.kind === 'text' && onUpdateTextProps) {
+                        void onUpdateTextProps(selectedItem.id, { ...st });
+                        onToast?.(tt('已套用文字样式：{name}', 'Applied style: {name}', { name: card.name }));
+                      } else {
                         void onAddAuthoredItem({
                           type: 'text',
                           startFrame: playheadFrame,
                           durationInFrames: timeline.fps * 4,
-                          text: tt(`示例标题 (${presetName})`, `Sample Title (${presetName})`),
+                          text: card.name,
                           fontSize: TEXT_DESIGN_PX_DEFAULT,
-                          textStylePreset: preset.id,
-                        })
+                          ...st,
+                        });
                       }
-                    >
-                      <span className="zrjd-lib-item-name">{presetName}</span>
-                      <span className="zrjd-lib-item-desc">
-                        {tt('默认字号 {size} · 添加到播放头', 'Size {size} · Add at playhead', {
-                          size: defaultTextSizeLabel,
-                        })}
-                      </span>
-                    </button>
+                    };
+
+                    if (renamingStyleId === card.id) {
+                      return (
+                        <div
+                          key={card.id}
+                          className="zrjd-lib-item-btn"
+                          style={{ gap: 6, cursor: 'default' }}
+                        >
+                          <input
+                            type="text"
+                            className="zrjd-input zrjd-input-sm"
+                            value={renamingStyleName}
+                            autoFocus
+                            onChange={(e) => setRenamingStyleName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                renameUserTextStyle(card.id, renamingStyleName);
+                                setRenamingStyleId(null);
+                              } else if (e.key === 'Escape') {
+                                setRenamingStyleId(null);
+                              }
+                            }}
+                          />
+                          <div style={{ display: 'flex', gap: 4 }}>
+                            <button
+                              type="button"
+                              className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
+                              style={{ flex: 1, height: 24, fontSize: 11 }}
+                              onClick={() => {
+                                renameUserTextStyle(card.id, renamingStyleName);
+                                setRenamingStyleId(null);
+                              }}
+                            >
+                              {tt('确定', 'OK')}
+                            </button>
+                            <button
+                              type="button"
+                              className="zrjd-btn zrjd-btn-sm"
+                              style={{ flex: 1, height: 24, fontSize: 11 }}
+                              onClick={() => setRenamingStyleId(null)}
+                            >
+                              {tt('取消', 'Cancel')}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <button
+                        key={card.id}
+                        type="button"
+                        className="zrjd-lib-item-btn zrjd-text-style-card"
+                        disabled={disabled}
+                        onClick={applyCardStyle}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setTextStyleMenu({ x: e.clientX, y: e.clientY, item: card });
+                        }}
+                        title={tt(
+                          '点击套用或插入（右键可管理自定义样式）',
+                          'Click to apply/insert (right-click for options)',
+                        )}
+                      >
+                        <div className="zrjd-text-style-preview">
+                          <span
+                            style={{
+                              color: String(st.color ?? '#ffffff'),
+                              fontWeight: Number(st.fontWeight ?? 700),
+                              fontStyle: st.fontStyle === 'italic' ? 'italic' : 'normal',
+                              textDecoration: st.textDecoration === 'underline' ? 'underline' : 'none',
+                              backgroundColor: bgCss,
+                              padding: bgOp > 0 ? '2px 8px' : '0',
+                              borderRadius: bgOp > 0 ? 6 : 0,
+                              paintOrder: 'stroke fill',
+                              WebkitTextStroke: hasStroke
+                                ? `2.5px ${String(st.strokeColor ?? '#000000')}`
+                                : undefined,
+                              textShadow:
+                                st.shadowEnabled !== false && bgOp === 0
+                                  ? '0 1px 4px rgba(0,0,0,0.8)'
+                                  : undefined,
+                            }}
+                          >
+                            Aa {tt('标题', 'Title')}
+                          </span>
+                        </div>
+                        <span className="zrjd-lib-item-name">
+                          {card.name}
+                          {!card.builtin ? ` · ${tt('自存', 'Saved')}` : ''}
+                        </span>
+                      </button>
+                    );
+                  })}
+              </div>
+            </div>
+          )}
+
+          {tab === 'explainers' && (
+            <div className="zrjd-lib-section">
+              <div className="zrjd-group-title">
+                <Sparkles size={13} /> {tt('10 大科普动效套件', '10 Explainer Kits')}
+              </div>
+              <div className="zrjd-card-grid">
+                {EXPLAINER_TEMPLATE_CATALOG.filter((t) => {
+                  if (!q) return true;
+                  const enName = tCatalog(t.name, 'en').toLowerCase();
+                  const enDesc = tCatalog(t.description, 'en').toLowerCase();
+                  return (
+                    t.name.toLowerCase().includes(q) ||
+                    t.description.toLowerCase().includes(q) ||
+                    enName.includes(q) ||
+                    enDesc.includes(q) ||
+                    t.id.toLowerCase().includes(q)
                   );
-                })}
+                }).map((tpl) => (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    className="zrjd-lib-item-btn zrjd-lib-preview-card"
+                    disabled={disabled}
+                    title={tCatalog(tpl.description, locale)}
+                    onClick={() =>
+                      void onAddAuthoredItem({
+                        type: 'motion-graphic',
+                        templateId: tpl.id,
+                        startFrame: playheadFrame,
+                        durationInFrames: tpl.durationInFrames,
+                        name: tCatalog(tpl.name, locale),
+                      })
+                    }
+                  >
+                    <ExplainerMiniPreview templateId={tpl.id} />
+                    <span className="zrjd-lib-item-name">{tCatalog(tpl.name, locale)}</span>
+                  </button>
+                ))}
               </div>
 
               <div className="zrjd-group-title">
@@ -1655,7 +1539,9 @@ export function LibraryPanel({
                 {PAPER_BACKGROUND_PRESETS.map((p) => (
                   <button
                     key={p.id}
-                    className="zrjd-lib-item-btn"
+                    type="button"
+                    className="zrjd-lib-item-btn zrjd-lib-preview-card"
+                    title={paperPresetDesc(p.id)}
                     disabled={disabled}
                     onClick={() =>
                       void onAddAuthoredItem({
@@ -1668,12 +1554,13 @@ export function LibraryPanel({
                       })
                     }
                   >
+                    <PaperSwatch colors={p.colors} lineColor={p.lineColor} />
                     <span className="zrjd-lib-item-name">{tCatalog(p.label, locale)}</span>
-                    <span className="zrjd-lib-item-desc">{paperPresetDesc(p.id)}</span>
                   </button>
                 ))}
                 <button
-                  className="zrjd-lib-item-btn"
+                  type="button"
+                  className="zrjd-lib-item-btn zrjd-lib-preview-card"
                   disabled={disabled}
                   onClick={() =>
                     void onAddAuthoredItem({
@@ -1687,10 +1574,8 @@ export function LibraryPanel({
                     })
                   }
                 >
+                  <SolidSwatch />
                   <span className="zrjd-lib-item-name">{tt('纯色背景板', 'Solid Backdrop')}</span>
-                  <span className="zrjd-lib-item-desc">
-                    {tt('简洁纯色画面衬底', 'Clean solid-color backdrop')}
-                  </span>
                 </button>
               </div>
 
@@ -1704,7 +1589,9 @@ export function LibraryPanel({
                 {VECTOR_SHAPE_KINDS.map((s) => (
                   <button
                     key={s.id}
-                    className="zrjd-lib-item-btn"
+                    type="button"
+                    className="zrjd-lib-item-btn zrjd-lib-preview-card"
+                    title={vectorShapeDesc(s.id)}
                     disabled={disabled}
                     onClick={() =>
                       void onAddAuthoredItem({
@@ -1716,8 +1603,8 @@ export function LibraryPanel({
                       })
                     }
                   >
+                    <ShapeSwatch kind={s.id} />
                     <span className="zrjd-lib-item-name">{tCatalog(s.label, locale)}</span>
-                    <span className="zrjd-lib-item-desc">{vectorShapeDesc(s.id)}</span>
                   </button>
                 ))}
               </div>
@@ -1733,7 +1620,9 @@ export function LibraryPanel({
                   return (
                     <button
                       key={cid}
-                      className="zrjd-lib-item-btn"
+                      type="button"
+                      className="zrjd-lib-item-btn zrjd-lib-preview-card"
+                      title={desc}
                       disabled={disabled}
                       onClick={() =>
                         void onAddAuthoredItem({
@@ -1746,13 +1635,14 @@ export function LibraryPanel({
                         })
                       }
                     >
+                      <CameraSwatch presetId={cid} />
                       <span className="zrjd-lib-item-name">{label}</span>
-                      <span className="zrjd-lib-item-desc">{desc}</span>
                     </button>
                   );
                 })}
                 <button
-                  className="zrjd-lib-item-btn"
+                  type="button"
+                  className="zrjd-lib-item-btn zrjd-lib-preview-card"
                   disabled={disabled}
                   onClick={() =>
                     void onAddAuthoredItem({
@@ -1763,56 +1653,11 @@ export function LibraryPanel({
                     })
                   }
                 >
+                  <MosaicSwatch />
                   <span className="zrjd-lib-item-name">
                     {tt('局部马赛克遮挡', 'Local Mosaic Blur')}
                   </span>
-                  <span className="zrjd-lib-item-desc">
-                    {tt('为画面指定区域添加打码遮挡', 'Mask a selected region with mosaic blur')}
-                  </span>
                 </button>
-              </div>
-            </div>
-          )}
-
-          {tab === 'explainers' && (
-            <div className="zrjd-lib-section">
-              <div className="zrjd-group-title">
-                <Sparkles size={13} /> {tt('10 大科普动效套件', '10 Explainer Kits')}
-              </div>
-              <div className="zrjd-explainer-list">
-                {EXPLAINER_TEMPLATE_CATALOG.filter((t) => {
-                  if (!q) return true;
-                  const enName = tCatalog(t.name, 'en').toLowerCase();
-                  const enDesc = tCatalog(t.description, 'en').toLowerCase();
-                  return (
-                    t.name.toLowerCase().includes(q) ||
-                    t.description.toLowerCase().includes(q) ||
-                    enName.includes(q) ||
-                    enDesc.includes(q) ||
-                    t.id.toLowerCase().includes(q)
-                  );
-                }).map((tpl) => (
-                  <div key={tpl.id} className="zrjd-explainer-card">
-                    <div className="zrjd-explainer-title">{tCatalog(tpl.name, locale)}</div>
-                    <div className="zrjd-explainer-desc">{tCatalog(tpl.description, locale)}</div>
-                    <button
-                      className="zrjd-btn zrjd-btn-sm zrjd-btn-primary"
-                      disabled={disabled}
-                      onClick={() =>
-                        void onAddAuthoredItem({
-                          type: 'motion-graphic',
-                          templateId: tpl.id,
-                          startFrame: playheadFrame,
-                          durationInFrames: tpl.durationInFrames,
-                          name: tCatalog(tpl.name, locale),
-                        })
-                      }
-                    >
-                      <Plus size={13} />
-                      {tt('插入到播放头', 'Insert at Playhead')}
-                    </button>
-                  </div>
-                ))}
               </div>
             </div>
           )}
@@ -1962,8 +1807,93 @@ export function LibraryPanel({
               )}
             </div>
           )}
+          </SlideTabPanel>
         </div>
       </div>
+
+      {textStyleMenu && (
+        <div
+          className="zrjd-context-menu"
+          style={{
+            position: 'fixed',
+            left: Math.min(textStyleMenu.x, window.innerWidth - 200),
+            top: Math.min(textStyleMenu.y, window.innerHeight - 160),
+            zIndex: 2500,
+            minWidth: 180,
+            padding: 4,
+            borderRadius: 10,
+            border: '1px solid var(--border-strong)',
+            boxShadow: '0 12px 32px rgba(0,0,0,0.45)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 2,
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {selectedItem?.kind === 'text' && onUpdateTextProps && (
+            <button
+              type="button"
+              className="zrjd-ctx-item"
+              onClick={() => {
+                const target = textStyleMenu.item;
+                setTextStyleMenu(null);
+                void onUpdateTextProps(selectedItem.id, { ...target.style });
+              }}
+            >
+              <Sparkles size={13} />
+              <span>{tt('应用到选中文字', 'Apply to Selected Text')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="zrjd-ctx-item"
+            onClick={() => {
+              const target = textStyleMenu.item;
+              setTextStyleMenu(null);
+              void onAddAuthoredItem({
+                type: 'text',
+                startFrame: playheadFrame,
+                durationInFrames: timeline.fps * 4,
+                text: target.name,
+                fontSize: TEXT_DESIGN_PX_DEFAULT,
+                ...target.style,
+              });
+            }}
+          >
+            <Plus size={13} />
+            <span>{tt('插入新文字到播放头', 'Insert New Text at Playhead')}</span>
+          </button>
+          {!textStyleMenu.item.builtin && (
+            <>
+              <button
+                type="button"
+                className="zrjd-ctx-item"
+                onClick={() => {
+                  const target = textStyleMenu.item;
+                  setTextStyleMenu(null);
+                  setRenamingStyleId(target.id);
+                  setRenamingStyleName(target.name);
+                }}
+              >
+                <Type size={13} />
+                <span>{tt('重命名', 'Rename')}</span>
+              </button>
+              <button
+                type="button"
+                className="zrjd-ctx-item danger"
+                onClick={() => {
+                  const target = textStyleMenu.item;
+                  setTextStyleMenu(null);
+                  deleteUserTextStyle(target.id);
+                }}
+              >
+                <Trash2 size={13} />
+                <span>{tt('删除样式', 'Delete Style')}</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
 
       {/* Right-click context menu for media pool items */}
       {assetMenu && (
@@ -1985,19 +1915,6 @@ export function LibraryPanel({
           }}
           onClick={(e) => e.stopPropagation()}
         >
-          {(assetMenu.asset.kind === 'video' || assetMenu.asset.kind === 'audio') && (
-            <button
-              type="button"
-              className="zrjd-ctx-item"
-              onClick={() => {
-                setRangeAssetId(assetMenu.asset.id);
-                setAssetMenu(null);
-              }}
-            >
-              <Play size={13} />
-              <span>{tt('预剪选段 (I / O)', 'Pre-Trim Range (I / O)')}</span>
-            </button>
-          )}
           <button
             type="button"
             className="zrjd-ctx-item"

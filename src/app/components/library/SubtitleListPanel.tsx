@@ -23,6 +23,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
+import { PillSelect } from '../ui/PillSelect';
 import { formatSrt, parseSrt } from '../../../core/srt';
 import type { TimelineDoc, TrackId } from '../../../core/types';
 import { useT } from '../../i18n/locale';
@@ -735,22 +736,21 @@ export function SubtitleListPanel({
       {captionTracks.length > 1 && (
         <div className="zrjd-sublist-track-bar">
           <span>{tt('字幕轨', 'Track')}</span>
-          <select
-            className="zrjd-select zrjd-sublist-track-select"
+          <PillSelect
+            size="sm"
+            className="zrjd-sublist-track-select"
             value={activeTrackId}
-            onChange={(e) => onChangeTrackId(e.target.value)}
-          >
-            {captionTracks.map((tid) => {
+            aria-label={tt('字幕轨', 'Track')}
+            onChange={(val) => onChangeTrackId(val)}
+            options={captionTracks.map((tid) => {
               const name = timeline.tracks[tid]?.name || tid;
               const isLocked = timeline.tracks[tid]?.locked === true;
-              return (
-                <option key={tid} value={tid}>
-                  {name}
-                  {isLocked ? ` (${tt('已锁定', 'Locked')})` : ''}
-                </option>
-              );
+              return {
+                value: tid,
+                label: `${name}${isLocked ? ` (${tt('已锁定', 'Locked')})` : ''}`,
+              };
             })}
-          </select>
+          />
         </div>
       )}
 

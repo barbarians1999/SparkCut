@@ -12,6 +12,7 @@ export type PreviewQualityTier = 'smooth' | 'original';
 export interface DecodeFrameRequestOptions {
   quality?: PreviewQualityTier;
   acceptNv12?: boolean;
+  signal?: AbortSignal;
 }
 
 const STATIC_IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.avif', '.tif', '.tiff'];
@@ -25,6 +26,23 @@ interface CacheEntry {
   bytes: number;
 }
 
+interface InFlightEntry {
+  promise: Promise<DecodedFrameSurface>;
+  controller?: AbortController;
+  pinnedByRender: boolean;
+}
+
+export interface RendererVideoPoolCacheStats {
+  mode: 'preview' | 'export';
+  qualityMode: PreviewQualityTier;
+  staticCachedFrames: number;
+  staticCacheBytes: number;
+  videoCachedFrames: number;
+  videoCacheBytes: number;
+  maxVideoCacheBytes: number;
+  inFlightCount: number;
+}
+
 export class RendererVideoPool implements VideoDecodePool {
   readonly mode: 'preview' | 'export';
   private baseUrl: string;
@@ -34,7 +52,7 @@ export class RendererVideoPool implements VideoDecodePool {
   private staticCacheBytes = 0;
   private readonly videoCache = new Map<string, CacheEntry>();
   private videoCacheBytes = 0;
-  private readonly inFlight = new Map<string, Promise<DecodedFrameSurface>>();
+  private readonly inFlight = new Map<string, InFlightEntry>();
   private readonly assetGenerations = new Map<string, number>();
   private globalGeneration = 0;
   private disposed = false;
@@ -127,28 +145,102 @@ export class RendererVideoPool implements VideoDecodePool {
     this.videoCacheBytes += bytes;
   }
 
+  private getCacheKey(
+    assetId: string,
+    srcPath: string,
+    frameIndex: number,
+    effectiveQuality: PreviewQualityTier,
+    format: 'rgba' | 'nv12',
+    isStatic: boolean,
+  ): string {
+    return isStatic
+      ? `${assetId}::${srcPath}::static`
+      : `${assetId}::${effectiveQuality}::${srcPath}::${frameIndex}:${format}`;
+  }
+
+  hasCachedFrame(
+    assetId: string,
+    srcPath: string,
+    frameIndex: number,
+    preferredFormat: 'rgba' | 'nv12' = 'nv12',
+    opts?: DecodeFrameRequestOptions,
+  ): boolean {
+    if (!srcPath) return false;
+    const isStatic = this.isStaticImage(srcPath);
+    const effectiveQuality: PreviewQualityTier =
+      this.mode === 'export' ? 'original' : (opts?.quality ?? this.qualityMode);
+    const reqFormat: 'rgba' | 'nv12' = !isStatic && preferredFormat === 'nv12' ? 'nv12' : 'rgba';
+    const cacheKey = this.getCacheKey(
+      assetId,
+      srcPath,
+      frameIndex,
+      effectiveQuality,
+      reqFormat,
+      isStatic,
+    );
+    return isStatic ? this.staticCache.has(cacheKey) : this.videoCache.has(cacheKey);
+  }
+
+  getCacheStats(): RendererVideoPoolCacheStats {
+    return {
+      mode: this.mode,
+      qualityMode: this.getQualityMode(),
+      staticCachedFrames: this.staticCache.size,
+      staticCacheBytes: this.staticCacheBytes,
+      videoCachedFrames: this.videoCache.size,
+      videoCacheBytes: this.videoCacheBytes,
+      maxVideoCacheBytes: MAX_VIDEO_CACHE_BYTES,
+      inFlightCount: this.inFlight.size,
+    };
+  }
+
   prefetch(
     assetId: string,
     srcPath: string,
     frameIndex: number,
     fps: number,
     opts?: DecodeFrameRequestOptions,
-  ): void {
-    if (this.disposed || !srcPath) return;
+  ): Promise<void> {
+    if (this.disposed || !srcPath || opts?.signal?.aborted) {
+      return Promise.resolve();
+    }
     const isStatic = this.isStaticImage(srcPath);
     const effectiveQuality: PreviewQualityTier =
       this.mode === 'export' ? 'original' : (opts?.quality ?? this.qualityMode);
-    const preferredFormat: 'rgba' | 'nv12' = !isStatic && opts?.acceptNv12 ? 'nv12' : 'rgba';
-    const cacheKey = isStatic
-      ? `${assetId}::${srcPath}::static`
-      : `${assetId}::${effectiveQuality}::${srcPath}::${frameIndex}:${preferredFormat}`;
+    const acceptNv12 = opts?.acceptNv12 ?? (this.mode === 'preview');
+    const preferredFormat: 'rgba' | 'nv12' = !isStatic && acceptNv12 ? 'nv12' : 'rgba';
+    const cacheKey = this.getCacheKey(
+      assetId,
+      srcPath,
+      frameIndex,
+      effectiveQuality,
+      preferredFormat,
+      isStatic,
+    );
     if (isStatic) {
-      if (this.staticCache.has(cacheKey)) return;
-    } else if (this.mode === 'export' && this.videoCache.has(cacheKey)) {
-      return;
+      if (this.staticCache.has(cacheKey)) return Promise.resolve();
+    } else if (this.videoCache.has(cacheKey)) {
+      return Promise.resolve();
     }
-    if (this.inFlight.has(cacheKey)) return;
-    void this.fetchSurface(assetId, srcPath, frameIndex, fps, preferredFormat, opts).catch(() => {});
+    const existing = this.inFlight.get(cacheKey);
+    if (existing && !existing.controller?.signal.aborted) {
+      return existing.promise.then(
+        () => undefined,
+        () => undefined,
+      );
+    }
+    return this.fetchSurface(
+      assetId,
+      srcPath,
+      frameIndex,
+      fps,
+      preferredFormat,
+      { ...opts, acceptNv12: preferredFormat === 'nv12' },
+      true,
+    ).then(
+      () => undefined,
+      () => undefined,
+    );
   }
 
   async getFrame(
@@ -186,30 +278,63 @@ export class RendererVideoPool implements VideoDecodePool {
     fps: number,
     preferredFormat: 'rgba' | 'nv12',
     opts?: DecodeFrameRequestOptions,
+    isPrefetch = false,
   ): Promise<DecodedFrameSurface> {
     if (this.disposed) {
       throw new Error('RendererVideoPool has been disposed');
+    }
+    if (opts?.signal?.aborted) {
+      throw new Error('decode-frame aborted');
     }
     const isStatic = this.isStaticImage(srcPath);
     const effectiveQuality: PreviewQualityTier =
       this.mode === 'export' ? 'original' : (opts?.quality ?? this.qualityMode);
     const reqFormat: 'rgba' | 'nv12' = !isStatic && preferredFormat === 'nv12' ? 'nv12' : 'rgba';
-    const cacheKey = isStatic
-      ? `${assetId}::${srcPath}::static`
-      : `${assetId}::${effectiveQuality}::${srcPath}::${frameIndex}:${reqFormat}`;
+    const cacheKey = this.getCacheKey(
+      assetId,
+      srcPath,
+      frameIndex,
+      effectiveQuality,
+      reqFormat,
+      isStatic,
+    );
 
     if (isStatic) {
       const hit = this.getLruCached(this.staticCache, cacheKey);
       if (hit) return hit;
-    } else if (this.mode === 'export') {
+    } else {
       const hit = this.getLruCached(this.videoCache, cacheKey);
       if (hit) return hit;
     }
 
     const existing = this.inFlight.get(cacheKey);
-    if (existing) return existing;
+    if (existing && !existing.controller?.signal.aborted) {
+      if (!isPrefetch && !opts?.signal) {
+        existing.pinnedByRender = true;
+      }
+      return existing.promise;
+    }
 
     const genAtStart = this.getAssetGeneration(assetId);
+    const controller = opts?.signal ? new AbortController() : undefined;
+    const entry: InFlightEntry = {
+      promise: null as unknown as Promise<DecodedFrameSurface>,
+      controller,
+      pinnedByRender: !isPrefetch && !opts?.signal,
+    };
+
+    const onCallerAbort = () => {
+      if (!entry.pinnedByRender) {
+        controller?.abort();
+      }
+    };
+    if (controller && opts?.signal) {
+      if (opts.signal.aborted) {
+        if (!entry.pinnedByRender) controller.abort();
+      } else {
+        opts.signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
 
     const promise = (async (): Promise<DecodedFrameSurface> => {
       const acceptSuffix = reqFormat === 'nv12' ? '&accept=nv12' : '';
@@ -228,6 +353,7 @@ export class RendererVideoPool implements VideoDecodePool {
           mode: this.mode,
           quality: effectiveQuality,
         }),
+        ...(controller ? { signal: controller.signal } : {}),
       });
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
@@ -277,16 +403,20 @@ export class RendererVideoPool implements VideoDecodePool {
       if (!this.disposed && this.getAssetGeneration(assetId) === genAtStart) {
         if (isStatic) {
           this.putStaticCached(cacheKey, assetId, surface);
-        } else if (this.mode === 'export') {
+        } else {
           this.putVideoCached(cacheKey, assetId, surface);
         }
       }
       return surface;
     })().finally(() => {
-      this.inFlight.delete(cacheKey);
+      opts?.signal?.removeEventListener('abort', onCallerAbort);
+      if (this.inFlight.get(cacheKey) === entry) {
+        this.inFlight.delete(cacheKey);
+      }
     });
 
-    this.inFlight.set(cacheKey, promise);
+    entry.promise = promise;
+    this.inFlight.set(cacheKey, entry);
     return promise;
   }
 
@@ -324,6 +454,11 @@ export class RendererVideoPool implements VideoDecodePool {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    for (const entry of this.inFlight.values()) {
+      if (!entry.pinnedByRender) {
+        entry.controller?.abort();
+      }
+    }
     this.staticCache.clear();
     this.staticCacheBytes = 0;
     this.videoCache.clear();

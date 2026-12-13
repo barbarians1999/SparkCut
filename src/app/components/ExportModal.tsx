@@ -28,6 +28,8 @@ import type {
 } from '../../server/HeadlessExportRunner';
 import { useT } from '../i18n/locale';
 import type { VerifyExportResult } from '../types';
+import { PillSelect } from './ui/PillSelect';
+import { SegmentedTabsContainer, SlideTabPanel } from './ui/SegmentedTabs';
 import { formatExportFallbackReason } from '../utils/fallbackCopy';
 import { formatBytes } from '../utils/format';
 import { ExportHistoryModal } from './ExportHistoryModal';
@@ -721,7 +723,8 @@ export function ExportModal({
             </div>
           </div>
 
-          <div
+          <SegmentedTabsContainer
+            activeKey={tab}
             style={{
               display: 'flex',
               gap: 6,
@@ -758,9 +761,14 @@ export function ExportModal({
                 </button>
               );
             })}
-          </div>
+          </SegmentedTabsContainer>
 
           <div className="zrjd-modal-body">
+            <SlideTabPanel
+              tabKey={tab}
+              tabOrder={tabs.map((t) => t.id)}
+              style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+            >
             {tab === 'video' && (
               <>
                 <div className="zrjd-export-note">
@@ -773,79 +781,71 @@ export function ExportModal({
                 <div className="zrjd-two-col">
                   <label className="zrjd-field">
                     <span>{tt('视频格式', 'Format')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       disabled={isRunning}
                       value={videoCodec}
-                      onChange={(e) => setVideoCodec(e.target.value as typeof videoCodec)}
-                    >
-                      <option value="h264">
-                        {tt('通用高清 MP4 (H.264)', 'Standard MP4 (H.264)')}
-                      </option>
-                      <option value="hevc">
-                        {tt('高画质小体积 MP4 (H.265)', 'Compact High Quality MP4 (H.265)')}
-                      </option>
-                      <option value="vp8">
-                        {tt('网页视频 WebM (VP8)', 'Web Video WebM (VP8)')}
-                      </option>
-                      <option value="prores">
-                        {tt('专业母带 MOV (ProRes 422 HQ)', 'Master MOV (ProRes 422 HQ)')}
-                      </option>
-                    </select>
+                      aria-label={tt('视频格式', 'Format')}
+                      onChange={(val) => setVideoCodec(val as typeof videoCodec)}
+                      options={[
+                        { value: 'h264', label: tt('通用高清 MP4 (H.264)', 'Standard MP4 (H.264)') },
+                        { value: 'hevc', label: tt('高画质小体积 MP4 (H.265)', 'Compact High Quality MP4 (H.265)') },
+                        { value: 'vp8', label: tt('网页视频 WebM (VP8)', 'Web Video WebM (VP8)') },
+                        { value: 'prores', label: tt('专业母带 MOV (ProRes 422 HQ)', 'Master MOV (ProRes 422 HQ)') },
+                      ]}
+                    />
                   </label>
 
                   <label className="zrjd-field">
                     <span>{tt('画面清晰度', 'Resolution')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       disabled={isRunning}
                       value={resolution}
-                      onChange={(e) => setResolution(e.target.value as ExportResolution)}
-                    >
-                      <option value="4k">{tt('超高清 4K (2160p)', 'Ultra HD 4K (2160p)')}</option>
-                      <option value="1080p">{tt('超清 1080p（推荐）', 'Full HD (1080p)')}</option>
-                      <option value="720p">{tt('高清 720p（适合分享）', 'HD (720p)')}</option>
-                      <option value="480p">{tt('标清 480p（快速预览）', 'SD Preview (480p)')}</option>
-                    </select>
+                      aria-label={tt('画面清晰度', 'Resolution')}
+                      onChange={(val) => setResolution(val as ExportResolution)}
+                      options={[
+                        { value: '4k', label: tt('超高清 4K (2160p)', 'Ultra HD 4K (2160p)') },
+                        { value: '1080p', label: tt('超清 1080p（推荐）', 'Full HD (1080p)') },
+                        { value: '720p', label: tt('高清 720p（适合分享）', 'HD (720p)') },
+                        { value: '480p', label: tt('标清 480p（快速预览）', 'SD Preview (480p)') },
+                      ]}
+                    />
                   </label>
                 </div>
 
                 <div className="zrjd-two-col">
                   <label className="zrjd-field">
                     <span>{tt('导出帧率', 'Frame Rate')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       disabled={isRunning}
-                      value={fps}
-                      onChange={(e) => setFps(Number(e.target.value))}
-                    >
-                      {FPS_OPTIONS.map((v) => (
-                        <option key={v} value={v}>
-                          {v} fps
-                        </option>
-                      ))}
-                    </select>
+                      value={String(fps)}
+                      aria-label={tt('导出帧率', 'Frame Rate')}
+                      onChange={(val) => setFps(Number(val))}
+                      options={FPS_OPTIONS.map((v) => ({
+                        value: String(v),
+                        label: `${v} fps`,
+                      }))}
+                    />
                   </label>
 
                   <label className="zrjd-field">
                     <span>{tt('导出加速方式', 'Acceleration')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       disabled={isRunning || videoCodec === 'prores'}
                       value={hw}
-                      onChange={(e) => setHw(e.target.value as 'auto' | 'off')}
-                    >
-                      <option value="auto">
-                        {!hwPolicy
-                          ? tt('自动硬件加速（检测中）', 'Auto Hardware Acceleration (Detecting)')
-                          : hasHwEncode
-                            ? tt('自动硬件加速（显卡加速就绪）', 'Auto Hardware Acceleration (Ready)')
-                            : tt('自动（处理器兼容模式）', 'Auto (Compatibility Mode)')}
-                      </option>
-                      <option value="off">
-                        {tt('仅处理器兼容模式（最稳妥）', 'Compatibility Mode Only (Most Stable)')}
-                      </option>
-                    </select>
+                      aria-label={tt('导出加速方式', 'Acceleration')}
+                      onChange={(val) => setHw(val as 'auto' | 'off')}
+                      options={[
+                        {
+                          value: 'auto',
+                          label: !hwPolicy
+                            ? tt('自动硬件加速（检测中）', 'Auto Hardware Acceleration (Detecting)')
+                            : hasHwEncode
+                              ? tt('自动硬件加速（显卡加速就绪）', 'Auto Hardware Acceleration (Ready)')
+                              : tt('自动（处理器兼容模式）', 'Auto (Compatibility Mode)'),
+                        },
+                        { value: 'off', label: tt('仅处理器兼容模式（最稳妥）', 'Compatibility Mode Only (Most Stable)') },
+                      ]}
+                    />
                   </label>
                 </div>
 
@@ -853,15 +853,16 @@ export function ExportModal({
                   <div className="zrjd-two-col">
                     <label className="zrjd-field">
                       <span>{tt('码率设置', 'Bitrate Mode')}</span>
-                      <select
-                        className="zrjd-select"
+                      <PillSelect
                         disabled={isRunning}
                         value={bitrateMode}
-                        onChange={(e) => setBitrateMode(e.target.value as 'auto' | 'custom')}
-                      >
-                        <option value="auto">{tt('智能自动（推荐）', 'Auto (Recommended)')}</option>
-                        <option value="custom">{tt('自定义码率 (Mbps)', 'Custom (Mbps)')}</option>
-                      </select>
+                        aria-label={tt('码率设置', 'Bitrate Mode')}
+                        onChange={(val) => setBitrateMode(val as 'auto' | 'custom')}
+                        options={[
+                          { value: 'auto', label: tt('智能自动（推荐）', 'Auto (Recommended)') },
+                          { value: 'custom', label: tt('自定义码率 (Mbps)', 'Custom (Mbps)') },
+                        ]}
+                      />
                     </label>
 
                     {bitrateMode === 'custom' && (
@@ -959,32 +960,31 @@ export function ExportModal({
                 <div className="zrjd-two-col">
                   <label className="zrjd-field">
                     <span>{tt('画面清晰度', 'Resolution')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       disabled={isRunning}
                       value={resolution}
-                      onChange={(e) => setResolution(e.target.value as ExportResolution)}
-                    >
-                      <option value="4k">{tt('超高清 4K (2160p)', 'Ultra HD 4K (2160p)')}</option>
-                      <option value="1080p">{tt('超清 1080p（推荐）', 'Full HD (1080p)')}</option>
-                      <option value="720p">{tt('高清 720p', 'HD (720p)')}</option>
-                    </select>
+                      aria-label={tt('画面清晰度', 'Resolution')}
+                      onChange={(val) => setResolution(val as ExportResolution)}
+                      options={[
+                        { value: '4k', label: tt('超高清 4K (2160p)', 'Ultra HD 4K (2160p)') },
+                        { value: '1080p', label: tt('超清 1080p（推荐）', 'Full HD (1080p)') },
+                        { value: '720p', label: tt('高清 720p', 'HD (720p)') },
+                      ]}
+                    />
                   </label>
 
                   <label className="zrjd-field">
                     <span>{tt('导出帧率', 'Frame Rate')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       disabled={isRunning}
-                      value={fps}
-                      onChange={(e) => setFps(Number(e.target.value))}
-                    >
-                      {FPS_OPTIONS.map((v) => (
-                        <option key={v} value={v}>
-                          {v} fps
-                        </option>
-                      ))}
-                    </select>
+                      value={String(fps)}
+                      aria-label={tt('导出帧率', 'Frame Rate')}
+                      onChange={(val) => setFps(Number(val))}
+                      options={FPS_OPTIONS.map((v) => ({
+                        value: String(v),
+                        label: `${v} fps`,
+                      }))}
+                    />
                   </label>
                 </div>
 
@@ -1012,31 +1012,30 @@ export function ExportModal({
                 <div className="zrjd-two-col">
                   <label className="zrjd-field">
                     <span>{tt('选择字幕轨道', 'Caption Track')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       disabled={isRunning || captionTracks.length === 0}
                       value={subTrackId}
-                      onChange={(e) => setSubTrackId(e.target.value)}
-                    >
-                      {captionTracks.map((tid) => (
-                        <option key={tid} value={tid}>
-                          {timeline.tracks[tid]?.name || tid} ({tid})
-                        </option>
-                      ))}
-                    </select>
+                      aria-label={tt('选择字幕轨道', 'Caption Track')}
+                      onChange={(val) => setSubTrackId(val)}
+                      options={captionTracks.map((tid) => ({
+                        value: tid,
+                        label: `${timeline.tracks[tid]?.name || tid} (${tid})`,
+                      }))}
+                    />
                   </label>
 
                   <label className="zrjd-field">
                     <span>{tt('文件格式', 'File Format')}</span>
-                    <select
-                      className="zrjd-select"
+                    <PillSelect
                       disabled={isRunning}
                       value={subFormat}
-                      onChange={(e) => setSubFormat(e.target.value as 'srt' | 'txt')}
-                    >
-                      <option value="srt">{tt('标准字幕 (SubRip .srt)', 'SubRip (.srt)')}</option>
-                      <option value="txt">{tt('纯文本稿 (.txt)', 'Plain Text (.txt)')}</option>
-                    </select>
+                      aria-label={tt('文件格式', 'File Format')}
+                      onChange={(val) => setSubFormat(val as 'srt' | 'txt')}
+                      options={[
+                        { value: 'srt', label: tt('标准字幕 (SubRip .srt)', 'SubRip (.srt)') },
+                        { value: 'txt', label: tt('纯文本稿 (.txt)', 'Plain Text (.txt)') },
+                      ]}
+                    />
                   </label>
                 </div>
 
@@ -1122,22 +1121,23 @@ export function ExportModal({
 
                 <label className="zrjd-field">
                   <span>{tt('草稿库目录', 'Draft Library Location')}</span>
-                  <select
-                    className="zrjd-select"
+                  <PillSelect
                     disabled={isRunning}
                     value={jyRootChoice}
-                    onChange={(e) => setJyRootChoice(e.target.value)}
-                  >
-                    <option value="auto">
-                      {tt('自动选择本机检测到的草稿库', 'Auto-detect Local Draft Folder')}
-                    </option>
-                    {jyRoots.map((r) => (
-                      <option key={r.path} value={r.path}>
-                        {r.label} {r.exists ? tt('（已检测到）', '(Found)') : tt('（默认路径）', '(Default)')}
-                      </option>
-                    ))}
-                    <option value="custom">{tt('手动输入自定义目录…', 'Custom Folder Path…')}</option>
-                  </select>
+                    aria-label={tt('草稿库目录', 'Draft Library Location')}
+                    onChange={(val) => setJyRootChoice(val)}
+                    options={[
+                      {
+                        value: 'auto',
+                        label: tt('自动选择本机检测到的草稿库', 'Auto-detect Local Draft Folder'),
+                      },
+                      ...jyRoots.map((r) => ({
+                        value: r.path,
+                        label: `${r.label} ${r.exists ? tt('（已检测到）', '(Found)') : tt('（默认路径）', '(Default)')}`,
+                      })),
+                      { value: 'custom', label: tt('手动输入自定义目录…', 'Custom Folder Path…') },
+                    ]}
+                  />
                 </label>
 
                 {jyRootChoice === 'custom' && (
@@ -1196,48 +1196,67 @@ export function ExportModal({
                 </div>
               </label>
             )}
+            </SlideTabPanel>
 
             {(tab === 'video' || tab === 'audio' || tab === 'alpha' || tab === 'fcpxml') && (
               <div
                 style={{
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: 6,
-                  padding: '8px 10px',
+                  gap: 10,
+                  padding: '10px 12px',
                   borderRadius: 8,
                   background: 'var(--bg-elevated)',
                   border: '1px solid var(--border-subtle)',
                 }}
               >
-                <label className="zrjd-check-row">
+                <label className="zrjd-check-row" style={{ alignItems: 'flex-start' }}>
                   <input
                     type="checkbox"
                     disabled={isRunning}
                     checked={stripPrivacyMetadata}
                     onChange={(e) => persistPrivacy(e.target.checked)}
+                    style={{ marginTop: 3 }}
                   />
-                  <span>
-                    {tt(
-                      '导出时清除设备与位置等隐私信息',
-                      'Strip device & location privacy metadata on export',
-                    )}
-                  </span>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontWeight: 600 }}>
+                      {tt(
+                        '导出时清除隐私元数据',
+                        'Strip Privacy Metadata on Export',
+                      )}
+                    </span>
+                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                      {tt(
+                        '自动剔除拍摄设备型号、GPS 定位等隐私信息后再保存成片（自动记住为默认）。',
+                        'Automatically remove camera model, GPS location, and device info before saving (remembered as default).',
+                      )}
+                    </span>
+                  </div>
                 </label>
 
                 {(tab === 'video' || tab === 'audio' || tab === 'alpha') && (
-                  <label className="zrjd-check-row">
+                  <label className="zrjd-check-row" style={{ alignItems: 'flex-start' }}>
                     <input
                       type="checkbox"
                       disabled={isRunning}
                       checked={autoQaAfterExport}
                       onChange={(e) => persistAutoQa(e.target.checked)}
+                      style={{ marginTop: 3 }}
                     />
-                    <span>
-                      {tt(
-                        '导出完成后自动质量检查',
-                        'Run automatic quality check after export completes',
-                      )}
-                    </span>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <span style={{ fontWeight: 600 }}>
+                        {tt(
+                          '导出完成后自动运行成片体检',
+                          'Auto-Run Quality Check After Export',
+                        )}
+                      </span>
+                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        {tt(
+                          '自动检查成片是否存在意外黑屏、冻结帧或静音片段（自动记住为默认）。',
+                          'Automatically inspect exported files for unexpected black frames, freezes, or silent gaps (remembered as default).',
+                        )}
+                      </span>
+                    </div>
                   </label>
                 )}
               </div>

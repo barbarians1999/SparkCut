@@ -479,6 +479,27 @@ export const FX_ORDER = [
   'builtin:fx-motion-blur',
 ] as const;
 
+/** Pruned core 13 built-in effects displayed in the Library FX tab (catalog retains all 37 for project compatibility). */
+export const FX_LIBRARY_VISIBLE: readonly string[] = [
+  // 遮挡类
+  'builtin:fx-local-gaussian-blur',
+  'builtin:fx-local-mosaic',
+  'builtin:fx-rect-mask',
+  'builtin:fx-circle-mask',
+  // 抠像叠加
+  'builtin:fx-chroma-key',
+  'builtin:fx-luma-key',
+  // 档案质感
+  'builtin:fx-film-grain',
+  'builtin:fx-vignette',
+  'builtin:fx-archival-vignette',
+  'builtin:fx-halftone-print',
+  'builtin:fx-ink-roughen',
+  // 镜头运动
+  'builtin:fx-shake',
+  'builtin:fx-magnify',
+] as const;
+
 export const FX_IDS: readonly string[] = [...FX_ORDER];
 
 export const UNIVERSAL_TEXTURE_FX_IDS = new Set<string>([

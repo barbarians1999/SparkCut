@@ -591,7 +591,7 @@ export function authorizeExportRequest(
       allowed: false,
       code: EXPORT_REQUIRES_USER_CONFIRM,
       reason: 'cli-confirm-required',
-      message: `${EXPORT_REQUIRES_USER_CONFIRM}: CLI 正式导出需要显式传入 --confirm-export（或在交互终端确认）。若仅做画面验收，请改用 zrjd frames 抽帧命令。`,
+      message: `${EXPORT_REQUIRES_USER_CONFIRM}: CLI 正式导出需要显式传入 --confirm-export（或在交互终端确认）。若仅做画面验收，请改用 scut frames 抽帧命令。`,
     };
   }
 
@@ -726,7 +726,7 @@ export interface ScriptRoughCutPlan {
 
 // ── M5 Shared Contracts (GitHub Releases Self-Updater & CLI PATH Installer) ──
 
-export const DEFAULT_GITHUB_RELEASE_REPO = 'zuoren-jiandao/zuoren-jiandao-2' as const;
+export const DEFAULT_GITHUB_RELEASE_REPO = 'barbarians1999/SparkCut' as const;
 
 export function resolveGithubReleaseRepo(override?: string | null): string {
   const fromOverride = typeof override === 'string' ? override.trim() : '';

@@ -7,22 +7,30 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
+  ArrowLeftFromLine,
+  ArrowRightFromLine,
+  AudioLines,
+  Bookmark,
+  Camera,
   Check,
   ChevronFirst,
   ChevronLast,
-  ChevronLeft,
-  ChevronRight,
   Crop,
+  FastForward,
   Layers,
+  Maximize,
   Maximize2,
+  MoreHorizontal,
   Pause,
   Play,
+  Rewind,
   Volume2,
   VolumeX,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
 import type {
+  DecodedFrameSurface,
   LayerTextureProvider,
   PlannedCaptionOverlay,
   PlannedLayer,
@@ -31,18 +39,22 @@ import type {
   RgbaSurface,
   VideoDecodePool,
 } from '../../core/contracts';
+import { isNv12Surface } from '../../core/contracts';
 import { resolveMaskAt } from '../../core/keyframes';
-import type { ProjectDoc, TimelineDoc, TimelineItem } from '../../core/types';
+import type { MediaAsset, ProjectDoc, TimelineDoc, TimelineItem } from '../../core/types';
+import { SourcePreviewOverlay } from './preview/SourcePreviewOverlay';
 import { planFrame } from '../../renderer/planFrame';
 import { computeFitRect } from '../../renderer/transform25d';
 import { createUnifiedCompositor, type UnifiedCompositor } from '../../renderer/UnifiedCompositor';
+import { PillSelect } from './ui/PillSelect';
 import { AudioPlaybackEngine } from '../audio/AudioPlaybackEngine';
 import { useT } from '../i18n/locale';
 import { BrowserLayerTextureProvider } from '../renderer/BrowserLayerTextureProvider';
 import { isPlaybackBusy, setPlaybackActivity } from '../renderer/playbackActivity';
+import { PreviewPrefetchController } from '../renderer/PreviewPrefetchController';
 import { RendererVideoPool, type PreviewQualityTier } from '../renderer/RendererVideoPool';
 import { isEditableTarget } from '../shortcuts';
-import type { RuntimeConfig } from '../types';
+import type { ActiveSubSelection, RuntimeConfig } from '../types';
 import { formatTimecode } from '../utils/format';
 import { AudioLevelMeter } from './preview/AudioLevelMeter';
 import { MotionPathOverlay } from './preview/MotionPathOverlay';
@@ -112,6 +124,95 @@ function sampleSurfaceMaxAlpha(
   return maxA;
 }
 
+export const STARTUP_VIDEO_WARMUP_TIMEOUT_MS = 250;
+
+export function wrapHitVideoPool(
+  videoPool: VideoDecodePool,
+  assetSurfaceMap: Map<string, DecodedFrameSurface>,
+): VideoDecodePool {
+  const recordSurface = (assetId: string, srcPath: string, surf: DecodedFrameSurface) => {
+    if (assetSurfaceMap.size > 24) {
+      const firstKey = assetSurfaceMap.keys().next().value;
+      if (firstKey !== undefined) assetSurfaceMap.delete(firstKey);
+    }
+    if (assetId) assetSurfaceMap.set(assetId, surf);
+    if (srcPath) assetSurfaceMap.set(srcPath, surf);
+  };
+
+  return {
+    mode: videoPool.mode,
+    getFrame: async (assetId: string, srcPath: string, frameIndex: number, fps: number) => {
+      const surf = await videoPool.getFrame(assetId, srcPath, frameIndex, fps);
+      recordSurface(assetId, srcPath, surf);
+      return surf;
+    },
+    ...(videoPool.getFrameSurface
+      ? {
+          getFrameSurface: async (
+            assetId: string,
+            srcPath: string,
+            frameIndex: number,
+            fps: number,
+            preferredFormat?: 'rgba' | 'nv12',
+          ) => {
+            const surf = await videoPool.getFrameSurface!(
+              assetId,
+              srcPath,
+              frameIndex,
+              fps,
+              preferredFormat,
+            );
+            recordSurface(assetId, srcPath, surf);
+            return surf;
+          },
+        }
+      : {}),
+    evictAsset: (assetId: string) => videoPool.evictAsset(assetId),
+    dispose: () => videoPool.dispose(),
+  };
+}
+
+export function isSurfaceOpaqueAtLocalPoint(
+  surf: DecodedFrameSurface,
+  localX: number,
+  localY: number,
+  compWidth: number,
+  compHeight: number,
+  fit: TimelineDoc['fit'] = 'contain',
+): boolean {
+  const fitRect = computeFitRect(compWidth, compHeight, surf.width, surf.height, fit ?? 'contain');
+  const u = (localX - fitRect.x) / Math.max(1, fitRect.width);
+  const v = (localY - fitRect.y) / Math.max(1, fitRect.height);
+  if (u < 0 || u > 1 || v < 0 || v > 1) return false;
+  if (isNv12Surface(surf)) return true;
+  return sampleSurfaceMaxAlpha(surf, u * surf.width, v * surf.height, 2) >= 8;
+}
+
+export async function runTwoPhasePlayStartup(opts: {
+  awaitInitialFrame: () => Promise<void>;
+  startAudio: () => Promise<void>;
+  isCancelled: () => boolean;
+  timeoutMs?: number;
+}): Promise<boolean> {
+  const timeoutMs = opts.timeoutMs ?? STARTUP_VIDEO_WARMUP_TIMEOUT_MS;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+  try {
+    await Promise.race([
+      opts.awaitInitialFrame(),
+      new Promise<void>((resolve) => {
+        timerId = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } catch {
+    // Proceed cleanly to audio startup if initial video warm-up fails
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
+  }
+  if (opts.isCancelled()) return false;
+  await opts.startAudio();
+  return !opts.isCancelled();
+}
+
 export interface PreviewCanvasProps {
   project: ProjectDoc;
   timeline: TimelineDoc;
@@ -127,6 +228,10 @@ export interface PreviewCanvasProps {
   // Phase 2 direct-manipulation optional props (backward compatible)
   selectedItemId?: string | null;
   onSelectItem?: (itemId: string | null) => void;
+  selectedSubTarget?: ActiveSubSelection | null;
+  onSelectSubTarget?: (target: ActiveSubSelection | null) => void;
+  selectedCueId?: string | null;
+  onSelectCue?: (cueId: string | null) => void;
   onCommitItemPatch?: (itemId: string, patch: Record<string, unknown>) => Promise<void>;
   onCommitItemProps?: (itemId: string, propsPatch: Record<string, unknown>) => Promise<void>;
   onCommitEffectOverrides?: (
@@ -134,6 +239,7 @@ export interface PreviewCanvasProps {
     effectId: string,
     overrides: Record<string, unknown>,
   ) => Promise<void>;
+  onApplyEffect?: (assetId: string, targetItemId?: string) => Promise<void>;
   onCommitCaptionCueText?: (trackId: string, cueIndex: number, text: string) => Promise<void>;
   onSeekFrame?: (frame: number) => void;
   disabled?: boolean;
@@ -142,6 +248,14 @@ export interface PreviewCanvasProps {
   cropMode?: boolean;
   onToggleCropMode?: () => void;
   onSpacePanActivity?: (used: boolean) => void;
+  shuttleSpeed?: number;
+  onShuttleBack?: () => void;
+  onShuttleForward?: () => void;
+  onAddMarker?: () => void;
+  onTrimToPlayhead?: (side: 'left' | 'right') => void;
+  onToast?: (msg: string) => void;
+  /** 临时在预览框里展示的素材库原片（点时间轴后由外层清空） */
+  sourcePreviewAsset?: MediaAsset | null;
 }
 
 export function PreviewCanvas({
@@ -158,9 +272,14 @@ export function PreviewCanvas({
   onTelemetryChange,
   selectedItemId,
   onSelectItem,
+  selectedSubTarget,
+  onSelectSubTarget,
+  selectedCueId,
+  onSelectCue,
   onCommitItemPatch,
   onCommitItemProps,
   onCommitEffectOverrides,
+  onApplyEffect,
   onCommitCaptionCueText,
   onSeekFrame,
   disabled = false,
@@ -169,13 +288,22 @@ export function PreviewCanvas({
   cropMode = false,
   onToggleCropMode,
   onSpacePanActivity,
+  shuttleSpeed = 0,
+  onShuttleBack,
+  onShuttleForward,
+  onAddMarker,
+  onTrimToPlayhead,
+  onToast,
+  sourcePreviewAsset = null,
 }: PreviewCanvasProps) {
   const { tt } = useT();
+  const paneRef = useRef<HTMLElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const compositorRef = useRef<UnifiedCompositor | null>(null);
   const texturesRef = useRef<BrowserLayerTextureProvider | null>(null);
   const videoPoolRef = useRef<RendererVideoPool | null>(null);
+  const prefetchControllerRef = useRef<PreviewPrefetchController | null>(null);
   const audioRef = useRef<AudioPlaybackEngine | null>(null);
   const [audioEngine, setAudioEngine] = useState<AudioPlaybackEngine | null>(null);
 
@@ -183,6 +311,11 @@ export function PreviewCanvas({
   const [compositorReady, setCompositorReady] = useState(false);
   const [telemetry, setTelemetry] = useState<RenderTelemetry | null>(null);
   const [showSafeZones, setShowSafeZones] = useState(false);
+  const [meterPopoverOpen, setMeterPopoverOpen] = useState(false);
+  const [morePopoverOpen, setMorePopoverOpen] = useState(false);
+  const meterWrapRef = useRef<HTMLDivElement | null>(null);
+  const moreWrapRef = useRef<HTMLDivElement | null>(null);
+  const scrubTrackRef = useRef<HTMLDivElement | null>(null);
   const [internalQualityMode, setInternalQualityMode] = useState<PreviewQualityTier>('smooth');
   const [internalSelectedId, setInternalSelectedId] = useState<string | null>(null);
   const [inlineTarget, setInlineTarget] = useState<InlineTextTarget | null>(null);
@@ -202,7 +335,7 @@ export function PreviewCanvas({
 
   // Alpha hit-testing caches (bounded to current frame layers/assets)
   const layerSurfaceMapRef = useRef<Map<string, RgbaSurface>>(new Map());
-  const assetSurfaceMapRef = useRef<Map<string, RgbaSurface>>(new Map());
+  const assetSurfaceMapRef = useRef<Map<string, DecodedFrameSurface>>(new Map());
 
   // Overlapping Layer Picker Menu
   const [overlapMenu, setOverlapMenu] = useState<{
@@ -210,6 +343,7 @@ export function PreviewCanvas({
     y: number;
     items: Array<{ item: TimelineItem; trackName: string; isOpaqueAtPoint: boolean }>;
   } | null>(null);
+  const [fxDragOver, setFxDragOver] = useState(false);
 
   const effectiveQualityMode: PreviewQualityTier = previewQualityMode ?? internalQualityMode;
 
@@ -220,6 +354,15 @@ export function PreviewCanvas({
 
   const renderInFlightRef = useRef(false);
   const pendingRenderRef = useRef<{ project: ProjectDoc; timelineId: string; frame: number } | null>(null);
+  const activeRenderTargetRef = useRef<{ project: ProjectDoc; timelineId: string; frame: number } | null>(null);
+  const lastRenderedRef = useRef<{ project: ProjectDoc; timelineId: string; frame: number } | null>(null);
+  const renderDoneWaitersRef = useRef<Array<() => void>>([]);
+  const compositorReadyRef = useRef(false);
+  compositorReadyRef.current = compositorReady;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const shuttleSpeedRef = useRef(shuttleSpeed);
+  shuttleSpeedRef.current = shuttleSpeed;
   const smokeReportedRef = useRef(false);
   const playheadFrameRef = useRef(playheadFrame);
   playheadFrameRef.current = playheadFrame;
@@ -354,11 +497,16 @@ export function PreviewCanvas({
     const compositor = createUnifiedCompositor();
     const textures = new BrowserLayerTextureProvider(timeline.fps, baseUrl, token);
     const videoPool = new RendererVideoPool('preview', baseUrl, token, effectiveQualityMode);
+    const prefetchController = new PreviewPrefetchController({ videoPool });
     const audio = new AudioPlaybackEngine();
+    if (baseUrl) {
+      audio.updateEndpoint(baseUrl, token);
+    }
 
     compositorRef.current = compositor;
     texturesRef.current = textures;
     videoPoolRef.current = videoPool;
+    prefetchControllerRef.current = prefetchController;
     audioRef.current = audio;
     setAudioEngine(audio);
 
@@ -376,12 +524,14 @@ export function PreviewCanvas({
       disposed = true;
       setCompositorReady(false);
       setAudioEngine(null);
+      prefetchController.dispose();
       audio.dispose();
       compositor.dispose();
       void videoPool.dispose();
       compositorRef.current = null;
       texturesRef.current = null;
       videoPoolRef.current = null;
+      prefetchControllerRef.current = null;
       audioRef.current = null;
     };
   }, []);
@@ -391,18 +541,34 @@ export function PreviewCanvas({
     if (runtimeConfig) {
       videoPoolRef.current?.updateEndpoint(runtimeConfig.decodeBaseUrl, runtimeConfig.decodeToken);
       texturesRef.current?.updateEndpoint(runtimeConfig.decodeBaseUrl, runtimeConfig.decodeToken);
+      audioRef.current?.updateEndpoint(runtimeConfig.decodeBaseUrl, runtimeConfig.decodeToken);
     }
   }, [runtimeConfig]);
 
   useEffect(() => {
-    texturesRef.current?.setFps(timeline.fps);
-    const durSec = Math.max(0.1, totalFrames / Math.max(1, timeline.fps));
-    audioRef.current?.setTimeline(project.id, timeline.id, durSec);
-  }, [project.id, timeline.id, timeline.fps, totalFrames]);
+    texturesRef.current?.setFps(liveTimeline.fps);
+    const durSec = Math.max(0.1, totalFrames / Math.max(1, liveTimeline.fps));
+    audioRef.current?.setProjectContext(liveProject, liveTimeline.id, durSec);
+  }, [liveProject, liveTimeline.id, liveTimeline.fps, totalFrames]);
 
   useEffect(() => {
     audioRef.current?.setMuted(muted);
   }, [muted]);
+
+  // Keep paused AudioPlaybackEngine playhead synced for debounced pre-buffering
+  useEffect(() => {
+    if (isPlaying || shuttleSpeed !== 0 || audioRef.current?.isShuttlePlaying() || smokeMode) return;
+    audioRef.current?.seek(playheadFrame / Math.max(1, liveTimeline.fps));
+  }, [isPlaying, shuttleSpeed, smokeMode, playheadFrame, liveTimeline.fps]);
+
+  const resolveRenderWaiters = () => {
+    const waiters = renderDoneWaitersRef.current;
+    if (waiters.length === 0) return;
+    renderDoneWaitersRef.current = [];
+    for (const resolve of waiters) {
+      resolve();
+    }
+  };
 
   // Render function with single-slot coalescing for smooth scrubbing & 60fps drag preview
   const pumpRender = (doc: ProjectDoc, tlId: string, frame: number) => {
@@ -410,7 +576,10 @@ export function PreviewCanvas({
     const textures = texturesRef.current;
     const videoPool = videoPoolRef.current;
     const canvas = canvasRef.current;
-    if (!compositor || !textures || !videoPool || !canvas) return;
+    if (!compositor || !textures || !videoPool || !canvas) {
+      resolveRenderWaiters();
+      return;
+    }
 
     if (renderInFlightRef.current) {
       pendingRenderRef.current = { project: doc, timelineId: tlId, frame };
@@ -418,11 +587,15 @@ export function PreviewCanvas({
     }
 
     const tl = doc.timelines[tlId];
-    if (!tl) return;
+    if (!tl) {
+      resolveRenderWaiters();
+      return;
+    }
     if (canvas.width !== tl.width) canvas.width = tl.width;
     if (canvas.height !== tl.height) canvas.height = tl.height;
 
     renderInFlightRef.current = true;
+    activeRenderTargetRef.current = { project: doc, timelineId: tlId, frame };
     const run = async () => {
       try {
         const plan = planFrame(doc, tlId, frame);
@@ -445,37 +618,75 @@ export function PreviewCanvas({
             return surf;
           },
         };
-        const hitVideoPool: VideoDecodePool = {
-          mode: videoPool.mode,
-          getFrame: async (assetId: string, srcPath: string, frameIndex: number, fps: number) => {
-            const surf = await videoPool.getFrame(assetId, srcPath, frameIndex, fps);
-            if (assetSurfaceMapRef.current.size > 24) {
-              const firstKey = assetSurfaceMapRef.current.keys().next().value;
-              if (firstKey !== undefined) assetSurfaceMapRef.current.delete(firstKey);
-            }
-            if (assetId) assetSurfaceMapRef.current.set(assetId, surf);
-            if (srcPath) assetSurfaceMapRef.current.set(srcPath, surf);
-            return surf;
-          },
-          evictAsset: (assetId: string) => videoPool.evictAsset(assetId),
-          dispose: () => videoPool.dispose(),
-        };
+        const hitVideoPool = wrapHitVideoPool(videoPool, assetSurfaceMapRef.current);
         const tel = await compositor.renderFrame(plan, hitTextures, hitVideoPool);
+        lastRenderedRef.current = { project: doc, timelineId: tlId, frame };
         setTelemetry(tel);
         onTelemetryChange(tel);
+        if (!smokeMode) {
+          if (isPlayingRef.current || shuttleSpeedRef.current !== 0) {
+            prefetchControllerRef.current?.onPlaybackFrameRendered(doc, tlId, frame);
+          } else {
+            prefetchControllerRef.current?.onPausedFrame(doc, tlId, frame);
+          }
+        }
       } catch {
         // UnifiedCompositor handles internal fallback cleanly
       } finally {
         renderInFlightRef.current = false;
+        activeRenderTargetRef.current = null;
         const next = pendingRenderRef.current;
         if (next) {
           pendingRenderRef.current = null;
           pumpRender(next.project, next.timelineId, next.frame);
+        } else {
+          resolveRenderWaiters();
         }
       }
     };
     void run();
   };
+
+  const ensureInitialFrameReady = (doc: ProjectDoc, tlId: string, frame: number): Promise<void> => {
+    if (
+      !compositorReadyRef.current ||
+      !compositorRef.current ||
+      !texturesRef.current ||
+      !videoPoolRef.current ||
+      !canvasRef.current
+    ) {
+      return Promise.resolve();
+    }
+    const last = lastRenderedRef.current;
+    if (
+      !renderInFlightRef.current &&
+      !pendingRenderRef.current &&
+      last &&
+      last.project === doc &&
+      last.timelineId === tlId &&
+      last.frame === frame
+    ) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      renderDoneWaitersRef.current.push(resolve);
+      const active = activeRenderTargetRef.current;
+      const pending = pendingRenderRef.current;
+      const alreadyTargeting =
+        (active && active.project === doc && active.timelineId === tlId && active.frame === frame) ||
+        (pending && pending.project === doc && pending.timelineId === tlId && pending.frame === frame);
+      if (!alreadyTargeting) {
+        pumpRender(doc, tlId, frame);
+      }
+      if (!renderInFlightRef.current && !pendingRenderRef.current) {
+        resolveRenderWaiters();
+      }
+    });
+  };
+
+  useEffect(() => {
+    prefetchControllerRef.current?.onTimelineChanged();
+  }, [liveTimeline.id]);
 
   // Render whenever frame/liveProject/timeline updates
   useEffect(() => {
@@ -519,10 +730,14 @@ export function PreviewCanvas({
   // Sync external timeline ruler / keyboard seeks to AudioPlaybackEngine
   useEffect(() => {
     if (!seekEvent) return;
+    if (shuttleSpeed === 0) {
+      prefetchControllerRef.current?.onSeek();
+    }
     if (isPlaying) {
       audioRef.current?.seek(seekEvent.frame / Math.max(1, timeline.fps));
       return;
     }
+    if (shuttleSpeed !== 0 || audioRef.current?.isShuttlePlaying()) return;
     if (muted || smokeMode) return;
     const f = seekEvent.frame;
     let maxGain = 0;
@@ -541,30 +756,52 @@ export function PreviewCanvas({
       const db = Math.max(-42, Math.min(-2, -16 + 20 * Math.log10(maxGain)));
       audioRef.current?.triggerScrubBurstLevels(db, db, 160);
     }
-  }, [seekEvent?.seq, isPlaying, muted, smokeMode, timeline.fps, liveTimeline]);
+  }, [seekEvent?.seq, isPlaying, shuttleSpeed, muted, smokeMode, timeline.fps, liveTimeline]);
 
-  // Playback RAF loop synced to AudioPlaybackEngine master clock
+  // Playback RAF loop synced to AudioPlaybackEngine master clock (two-phase startup: <=250ms initial video warm-up before audio.play)
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
     if (!isPlaying) {
+      prefetchControllerRef.current?.onPause();
       audio.pause();
+      if (compositorReadyRef.current && !smokeMode) {
+        prefetchControllerRef.current?.onPausedFrame(
+          liveProjectRef.current,
+          liveTimelineIdRef.current,
+          playheadFrameRef.current,
+        );
+      }
       return;
     }
 
     const fps = Math.max(1, timeline.fps);
     const maxFrame = Math.max(0, totalFrames - 1);
-    const startSec = playheadFrameRef.current / fps;
+    const startFrame = playheadFrameRef.current;
+    const startSec = startFrame / fps;
     let rafId = 0;
     let cancelled = false;
 
-    void audio.play(startSec).then(() => {
-      if (cancelled) return;
+    void runTwoPhasePlayStartup({
+      awaitInitialFrame: () =>
+        ensureInitialFrameReady(liveProjectRef.current, liveTimelineIdRef.current, startFrame),
+      startAudio: () => audio.play(startSec),
+      isCancelled: () => cancelled,
+      timeoutMs: STARTUP_VIDEO_WARMUP_TIMEOUT_MS,
+    }).then((started) => {
+      if (!started || cancelled) return;
       const tick = () => {
         if (cancelled) return;
         audio.tick();
         if (!audio.isPlaying()) {
           onPlayingChange(false);
+          return;
+        }
+        if (!audio.isClockAnchored()) {
+          const sec = audio.getCurrentTimeSec();
+          const heldFrame = Math.min(maxFrame, Math.round(sec * fps));
+          onPlayheadChange(heldFrame);
+          rafId = requestAnimationFrame(tick);
           return;
         }
         const sec = audio.getCurrentTimeSec();
@@ -583,9 +820,10 @@ export function PreviewCanvas({
     return () => {
       cancelled = true;
       cancelAnimationFrame(rafId);
+      prefetchControllerRef.current?.onPause();
       audio.pause();
     };
-  }, [isPlaying, timeline.fps, totalFrames]);
+  }, [isPlaying, timeline.fps, totalFrames, smokeMode]);
 
   // ZRJD_SMOKE=1 automated graphics render + scrub check
   useEffect(() => {
@@ -668,6 +906,58 @@ export function PreviewCanvas({
     },
     [isPlaying, maxFrame, onPlayheadChange, onSeekFrame, timeline.fps],
   );
+
+  useEffect(() => {
+    if (!meterPopoverOpen && !morePopoverOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (meterPopoverOpen && !meterWrapRef.current?.contains(target)) {
+        setMeterPopoverOpen(false);
+      }
+      if (morePopoverOpen && !moreWrapRef.current?.contains(target)) {
+        setMorePopoverOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    return () => window.removeEventListener('pointerdown', onDown, true);
+  }, [meterPopoverOpen, morePopoverOpen]);
+
+  const handleCaptureSnapshot = useCallback(async () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    try {
+      const dataUrl = canvas.toDataURL('image/png');
+      const saveFn = window.zrjdApi.saveCanvasSnapshot;
+      if (typeof saveFn === 'function') {
+        const res = await saveFn({
+          projectId: project.id,
+          dataUrl,
+          frame: playheadFrame,
+        });
+        if (res?.ok) {
+          onToast?.(
+            tt('已保存当前画面截图：{path}', 'Saved snapshot: {path}', {
+              path: res.filePath ?? 'snapshots',
+            }),
+          );
+          return;
+        }
+      }
+      onToast?.(tt('当前环境不支持截图落盘', 'Snapshot saving unavailable'));
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : String(err));
+    }
+  }, [onToast, playheadFrame, project.id, tt]);
+
+  const handleToggleFullscreen = useCallback(() => {
+    const el = paneRef.current;
+    if (!el || typeof document === 'undefined') return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    } else {
+      void el.requestFullscreen?.().catch(() => {});
+    }
+  }, []);
 
   const handleOpenInlineTextEdit = useCallback(
     (
@@ -780,12 +1070,7 @@ export function PreviewCanvas({
           (item.sourceAssetId ? assetSurfaceMapRef.current.get(item.sourceAssetId) : undefined) ??
           (item.src ? assetSurfaceMapRef.current.get(item.src) : undefined);
         if (!surf) return true;
-        const fit = liveTimeline.fit ?? 'contain';
-        const fitRect = computeFitRect(W, H, surf.width, surf.height, fit);
-        const u = (local.x - fitRect.x) / Math.max(1, fitRect.width);
-        const v = (local.y - fitRect.y) / Math.max(1, fitRect.height);
-        if (u < 0 || u > 1 || v < 0 || v > 1) return false;
-        return sampleSurfaceMaxAlpha(surf, u * surf.width, v * surf.height, 2) >= 8;
+        return isSurfaceOpaqueAtLocalPoint(surf, local.x, local.y, W, H, liveTimeline.fit ?? 'contain');
       }
 
       return true;
@@ -870,11 +1155,18 @@ export function PreviewCanvas({
     return item;
   }, [effectiveSelectedId, liveTimeline]);
 
+  const hasActiveSubTargetForSelected = Boolean(
+    effectiveSelectedId &&
+      selectedSubTarget &&
+      selectedSubTarget.kind !== 'transition' &&
+      selectedSubTarget.itemId === effectiveSelectedId,
+  );
+
   const isHardwareGraphics = telemetry?.backend !== 'cpu-fallback';
   const isZoomModified = Math.abs(canvasZoom - 1) > 0.005 || Math.abs(canvasPan.x) > 1 || Math.abs(canvasPan.y) > 1;
 
   return (
-    <section className="zrjd-preview-pane">
+    <section ref={paneRef} className="zrjd-preview-pane">
       <div
         ref={stageRef}
         className={`zrjd-preview-stage${spaceHeld ? ' is-pan-ready' : ''}${isPanning ? ' is-panning' : ''}`}
@@ -894,9 +1186,71 @@ export function PreviewCanvas({
             position: 'relative',
             transform: `translate3d(${canvasPan.x}px, ${canvasPan.y}px, 0) scale(${canvasZoom})`,
             transformOrigin: 'center center',
+            ...(fxDragOver ? { boxShadow: '0 0 0 2px var(--accent)' } : {}),
+          }}
+          onDragOver={(e) => {
+            if (disabled || !onApplyEffect) return;
+            if (!Array.from(e.dataTransfer.types).includes('application/x-zrjd-effect')) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+            if (!fxDragOver) setFxDragOver(true);
+          }}
+          onDragLeave={() => {
+            if (fxDragOver) setFxDragOver(false);
+          }}
+          onDrop={(e) => {
+            if (!fxDragOver && !Array.from(e.dataTransfer.types).includes('application/x-zrjd-effect')) {
+              return;
+            }
+            setFxDragOver(false);
+            const rawFx = e.dataTransfer.getData('application/x-zrjd-effect');
+            if (!rawFx || disabled || !onApplyEffect) return;
+            e.preventDefault();
+            e.stopPropagation();
+            try {
+              const parsed = JSON.parse(rawFx) as { assetId?: string; name?: string };
+              if (!parsed?.assetId) return;
+              const visualKinds = new Set(['video', 'image', 'gif', 'svg', 'solid', 'text', 'shape', 'motion-graphic']);
+              let targetId = selectedLiveItem && visualKinds.has(selectedLiveItem.kind) ? selectedLiveItem.id : undefined;
+              if (!targetId) {
+                for (let ti = liveTimeline.trackOrder.length - 1; ti >= 0; ti -= 1) {
+                  const tid = liveTimeline.trackOrder[ti]!;
+                  if (liveTimeline.tracks[tid]?.hidden || liveTimeline.tracks[tid]?.locked) continue;
+                  const ids = liveTimeline.itemOrderByTrack[tid] ?? [];
+                  for (const id of ids) {
+                    const it = liveTimeline.items[id];
+                    if (
+                      it &&
+                      visualKinds.has(it.kind) &&
+                      playheadFrame >= it.startFrame &&
+                      playheadFrame < it.startFrame + it.durationInFrames
+                    ) {
+                      targetId = it.id;
+                      break;
+                    }
+                  }
+                  if (targetId) break;
+                }
+              }
+              if (!targetId) {
+                onToast?.(tt('当前播放头位置没有可添加特效的画面片段', 'No visible clip under playhead'));
+                return;
+              }
+              void onApplyEffect(parsed.assetId, targetId);
+            } catch {
+              // ignore
+            }
           }}
         >
           <canvas ref={canvasRef} className="zrjd-preview-canvas" />
+
+          {sourcePreviewAsset && (
+            <SourcePreviewOverlay
+              asset={sourcePreviewAsset}
+              decodeBaseUrl={runtimeConfig?.decodeBaseUrl}
+              decodeToken={runtimeConfig?.decodeToken}
+            />
+          )}
 
           {!smokeMode && (
             <>
@@ -908,6 +1262,10 @@ export function PreviewCanvas({
                 playheadFrame={playheadFrame}
                 isPlaying={isPlaying}
                 selectedItemId={effectiveSelectedId}
+                hasActiveSubTarget={hasActiveSubTargetForSelected}
+                onClearSubTarget={() => onSelectSubTarget?.(null)}
+                selectedCueId={selectedCueId}
+                onSelectCue={onSelectCue}
                 disabled={disabled}
                 cropMode={cropMode}
                 viewportScale={canvasZoom}
@@ -926,6 +1284,8 @@ export function PreviewCanvas({
                 playheadFrame={playheadFrame}
                 isPlaying={isPlaying}
                 selectedItemId={effectiveSelectedId}
+                selectedSubTarget={selectedSubTarget}
+                onSelectSubTarget={onSelectSubTarget}
                 disabled={disabled}
                 viewportScale={canvasZoom}
                 onPausePlayback={() => onPlayingChange(false)}
@@ -944,6 +1304,23 @@ export function PreviewCanvas({
                     playheadFrame={playheadFrame}
                     isPlaying={isPlaying}
                     disabled={disabled}
+                    selectedKeyframeFrame={
+                      selectedSubTarget?.kind === 'motion-keyframe' &&
+                      selectedSubTarget.itemId === selectedLiveItem.id
+                        ? selectedSubTarget.localFrame
+                        : null
+                    }
+                    onSelectKeyframe={(frame) =>
+                      onSelectSubTarget?.(
+                        frame === null
+                          ? null
+                          : {
+                              kind: 'motion-keyframe',
+                              itemId: selectedLiveItem.id,
+                              localFrame: frame,
+                            },
+                      )
+                    }
                     onLiveOverrideChange={handleLiveOverrideChange}
                     onCommitItemPatch={onCommitItemPatch}
                     onSeekFrame={jumpTo}
@@ -962,81 +1339,6 @@ export function PreviewCanvas({
           )}
         </div>
 
-        {/* Canvas Viewport Zoom (25%-400%), Pan Hint & Crop Toggle HUD */}
-        {!smokeMode && (
-          <div
-            className="zrjd-canvas-hud-bar"
-            data-canvas-zoom-controls="true"
-            onPointerDown={(e) => e.stopPropagation()}
-          >
-            {onToggleCropMode && (
-              <button
-                type="button"
-                className={`zrjd-canvas-hud-btn${cropMode ? ' is-active' : ''}`}
-                data-crop-mode-toggle="true"
-                aria-pressed={cropMode}
-                onClick={onToggleCropMode}
-                title={tt('裁剪模式 (Alt+C)', 'Crop Mode (Alt+C)')}
-              >
-                <Crop size={13} />
-                <span>{tt('裁剪', 'Crop')}</span>
-              </button>
-            )}
-            <span className="zrjd-canvas-hud-sep" aria-hidden="true" />
-            <button
-              type="button"
-              className="zrjd-canvas-hud-icon-btn"
-              data-canvas-zoom-out="true"
-              onClick={() => setCanvasZoom((z) => clampZoom(z / 1.25))}
-              disabled={canvasZoom <= MIN_CANVAS_ZOOM}
-              title={tt('缩小画布 (Ctrl+滚轮)', 'Zoom Out (Ctrl+Wheel)')}
-              aria-label={tt('缩小画布', 'Zoom Out Canvas')}
-            >
-              <ZoomOut size={13} />
-            </button>
-            <select
-              className="zrjd-canvas-zoom-select"
-              data-canvas-zoom-select="true"
-              aria-label={tt('画布缩放比例', 'Canvas Zoom')}
-              title={tt('画布缩放（按住空格+鼠标拖拽可平移画布）', 'Canvas zoom (Hold Space + drag to pan)')}
-              value={String(canvasZoom)}
-              onChange={(e) => {
-                const val = Number(e.target.value);
-                if (Number.isFinite(val)) setCanvasZoom(clampZoom(val));
-              }}
-            >
-              {!ZOOM_PRESETS.includes(canvasZoom as (typeof ZOOM_PRESETS)[number]) && (
-                <option value={String(canvasZoom)}>{Math.round(canvasZoom * 100)}%</option>
-              )}
-              {ZOOM_PRESETS.map((z) => (
-                <option key={z} value={String(z)}>
-                  {Math.round(z * 100)}%
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              className="zrjd-canvas-hud-icon-btn"
-              data-canvas-zoom-in="true"
-              onClick={() => setCanvasZoom((z) => clampZoom(z * 1.25))}
-              disabled={canvasZoom >= MAX_CANVAS_ZOOM}
-              title={tt('放大画布 (Ctrl+滚轮)', 'Zoom In (Ctrl+Wheel)')}
-              aria-label={tt('放大画布', 'Zoom In Canvas')}
-            >
-              <ZoomIn size={13} />
-            </button>
-            <button
-              type="button"
-              className={`zrjd-canvas-hud-btn${!isZoomModified ? ' is-muted' : ''}`}
-              data-canvas-zoom-fit="true"
-              onClick={resetZoomAndPan}
-              title={tt('恢复自适应窗口并重置平移', 'Fit canvas to window & reset pan')}
-            >
-              <Maximize2 size={12} />
-              <span>{tt('适配', 'Fit')}</span>
-            </button>
-          </div>
-        )}
 
         {/* Overlapping Layer Picker Menu */}
         {overlapMenu && (
@@ -1087,186 +1389,406 @@ export function PreviewCanvas({
           </div>
         )}
       </div>
-
-      <div className="zrjd-transport-bar">
-        <div className="zrjd-timecode-readout">
-          <span className="zrjd-tc-current">{formatTimecode(playheadFrame, timeline.fps)}</span>
-          <span className="zrjd-tc-sep">/</span>
-          <span className="zrjd-tc-total">{formatTimecode(totalFrames, timeline.fps)}</span>
-          <span className="zrjd-frame-idx">
-            {tt('第 {frame} 帧', 'F{frame}', { frame: playheadFrame })}
-          </span>
-        </div>
-
-        <div className="zrjd-transport-controls">
-          <button
-            className="zrjd-icon-btn"
-            onClick={() => jumpTo(0)}
-            title={tt('跳到开头 (Home)', 'Jump to Start (Home)')}
-          >
-            <ChevronFirst size={16} />
-          </button>
-          <button
-            className="zrjd-icon-btn"
-            onClick={() => jumpTo(playheadFrame - 1)}
-            title={tt('上一帧 (←)', 'Previous Frame (←)')}
-          >
-            <ChevronLeft size={16} />
-          </button>
-          <button
-            className="zrjd-play-btn"
-            onClick={() => onPlayingChange(!isPlaying)}
-            title={isPlaying ? tt('暂停 (Space)', 'Pause (Space)') : tt('播放 (Space)', 'Play (Space)')}
-          >
-            {isPlaying ? <Pause size={16} /> : <Play size={16} />}
-          </button>
-          <button
-            className="zrjd-icon-btn"
-            onClick={() => jumpTo(playheadFrame + 1)}
-            title={tt('下一帧 (→)', 'Next Frame (→)')}
-          >
-            <ChevronRight size={16} />
-          </button>
-          <button
-            className="zrjd-icon-btn"
-            onClick={() => jumpTo(maxFrame)}
-            title={tt('跳到末尾 (End)', 'Jump to End (End)')}
-          >
-            <ChevronLast size={16} />
-          </button>
-        </div>
-
-        <div className="zrjd-transport-right">
+        {/* Canvas Viewport Zoom (25%-400%), Pan Hint & Crop Toggle HUD */}
+        {!smokeMode && (
           <div
-            className="zrjd-btn-group"
-            role="group"
-            aria-label={tt('预览画质模式', 'Preview Quality')}
-            title={tt(
-              '只影响剪辑预览流畅度，导出成片永远使用原片画质',
-              'Affects editing preview only — exports always use original quality',
-            )}
+            className="zrjd-canvas-hud-bar"
+            data-canvas-zoom-controls="true"
+            onPointerDown={(e) => e.stopPropagation()}
           >
+            {onToggleCropMode && (
+              <button
+                type="button"
+                className={`zrjd-canvas-hud-btn${cropMode ? ' is-active' : ''}`}
+                data-crop-mode-toggle="true"
+                aria-pressed={cropMode}
+                onClick={onToggleCropMode}
+                title={tt('裁剪模式 (Alt+C)', 'Crop Mode (Alt+C)')}
+              >
+                <Crop size={13} />
+                <span>{tt('裁剪', 'Crop')}</span>
+              </button>
+            )}
+            <span className="zrjd-canvas-hud-sep" aria-hidden="true" />
             <button
               type="button"
-              className="zrjd-btn zrjd-btn-sm"
-              aria-pressed={effectiveQualityMode === 'smooth'}
-              onClick={() => {
-                setInternalQualityMode('smooth');
-                onTogglePreviewQualityMode?.('smooth');
-              }}
-              style={{
-                padding: '0 8px',
-                fontSize: 11,
-                borderRadius: 999,
-                background:
-                  effectiveQualityMode === 'smooth' ? 'var(--accent-soft)' : 'transparent',
-                color:
-                  effectiveQualityMode === 'smooth' ? 'var(--accent)' : 'var(--text-secondary)',
-              }}
+              className="zrjd-canvas-hud-icon-btn"
+              data-canvas-zoom-out="true"
+              onClick={() => setCanvasZoom((z) => clampZoom(z / 1.25))}
+              disabled={canvasZoom <= MIN_CANVAS_ZOOM}
+              title={tt('缩小画布 (Ctrl+滚轮)', 'Zoom Out (Ctrl+Wheel)')}
+              aria-label={tt('缩小画布', 'Zoom Out Canvas')}
             >
-              {tt('流畅模式', 'Smooth')}
+              <ZoomOut size={13} />
             </button>
-            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <PillSelect
+              size="sm"
+              className="zrjd-canvas-zoom-select"
+              aria-label={tt('画布缩放比例', 'Canvas Zoom')}
+              title={tt('画布缩放（按住空格+鼠标拖拽可平移画布）', 'Canvas zoom (Hold Space + drag to pan)')}
+              value={String(canvasZoom)}
+              onChange={(raw) => {
+                const val = Number(raw);
+                if (Number.isFinite(val)) setCanvasZoom(clampZoom(val));
+              }}
+              options={[
+                ...(!ZOOM_PRESETS.includes(canvasZoom as (typeof ZOOM_PRESETS)[number])
+                  ? [{ value: String(canvasZoom), label: `${Math.round(canvasZoom * 100)}%` }]
+                  : []),
+                ...ZOOM_PRESETS.map((z) => ({ value: String(z), label: `${Math.round(z * 100)}%` })),
+              ]}
+            />
             <button
               type="button"
-              className="zrjd-btn zrjd-btn-sm"
-              aria-pressed={effectiveQualityMode === 'original'}
-              onClick={() => {
-                setInternalQualityMode('original');
-                onTogglePreviewQualityMode?.('original');
-              }}
-              style={{
-                padding: '0 8px',
-                fontSize: 11,
-                borderRadius: 999,
-                background:
-                  effectiveQualityMode === 'original' ? 'var(--accent-soft)' : 'transparent',
-                color:
-                  effectiveQualityMode === 'original' ? 'var(--accent)' : 'var(--text-secondary)',
-              }}
+              className="zrjd-canvas-hud-icon-btn"
+              data-canvas-zoom-in="true"
+              onClick={() => setCanvasZoom((z) => clampZoom(z * 1.25))}
+              disabled={canvasZoom >= MAX_CANVAS_ZOOM}
+              title={tt('放大画布 (Ctrl+滚轮)', 'Zoom In (Ctrl+Wheel)')}
+              aria-label={tt('放大画布', 'Zoom In Canvas')}
             >
-              {tt('原片画质', 'Original')}
+              <ZoomIn size={13} />
+            </button>
+            <button
+              type="button"
+              className={`zrjd-canvas-hud-btn${!isZoomModified ? ' is-muted' : ''}`}
+              data-canvas-zoom-fit="true"
+              onClick={resetZoomAndPan}
+              title={tt('恢复自适应窗口并重置平移', 'Fit canvas to window & reset pan')}
+            >
+              <Maximize2 size={12} />
+              <span>{tt('适配', 'Fit')}</span>
             </button>
           </div>
-          {telemetry && (
-            <span
-              className={`zrjd-status-pill ${isHardwareGraphics ? 'gpu' : 'cpu'}`}
-              title={
-                isHardwareGraphics
-                  ? tt(
-                      '显卡实时合成预览已开启，画面流畅度高',
-                      'Graphics hardware acceleration is active for smooth preview',
-                    )
-                  : tt(
-                      '当前以处理器兼容模式合成预览，稳定性优先',
-                      'Running in processor compatibility mode for stability',
-                    )
-              }
+        )}
+
+      <div className="zrjd-transport-bar">
+        {/* Top Row: Current Timecode — Scrubbable Calibrated Bar — Total Duration */}
+        <div className="zrjd-transport-scrub-row">
+          <span className="zrjd-tc-current">{formatTimecode(playheadFrame, timeline.fps)}</span>
+          <div
+            ref={scrubTrackRef}
+            className="zrjd-transport-scrubber"
+            role="slider"
+            aria-label={tt('播放进度条', 'Playback Scrubber')}
+            aria-valuemin={0}
+            aria-valuemax={maxFrame}
+            aria-valuenow={playheadFrame}
+            onPointerDown={(e) => {
+              if (e.button !== 0 || !scrubTrackRef.current) return;
+              e.preventDefault();
+              onPlayingChange(false);
+              const el = scrubTrackRef.current;
+              el.setPointerCapture(e.pointerId);
+              const seekFromClient = (cx: number) => {
+                const rect = el.getBoundingClientRect();
+                const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (cx - rect.left) / rect.width)) : 0;
+                jumpTo(Math.round(ratio * maxFrame));
+              };
+              seekFromClient(e.clientX);
+              const onMove = (ev: PointerEvent) => seekFromClient(ev.clientX);
+              const onUp = (ev: PointerEvent) => {
+                if (el.hasPointerCapture(ev.pointerId)) el.releasePointerCapture(ev.pointerId);
+                window.removeEventListener('pointermove', onMove);
+                window.removeEventListener('pointerup', onUp);
+                window.removeEventListener('pointercancel', onUp);
+              };
+              window.addEventListener('pointermove', onMove);
+              window.addEventListener('pointerup', onUp);
+              window.addEventListener('pointercancel', onUp);
+            }}
+          >
+            <div className="zrjd-transport-scrub-ticks" aria-hidden="true" />
+            <div className="zrjd-transport-scrub-track">
+              <div
+                className="zrjd-transport-scrub-fill"
+                style={{ width: `${maxFrame > 0 ? (playheadFrame / maxFrame) * 100 : 0}%` }}
+              />
+              <div
+                className="zrjd-transport-scrub-thumb"
+                style={{ left: `${maxFrame > 0 ? (playheadFrame / maxFrame) * 100 : 0}%` }}
+              />
+            </div>
+          </div>
+          <span className="zrjd-tc-total">{formatTimecode(totalFrames, timeline.fps)}</span>
+        </div>
+
+        {/* Bottom Row: Left Edit Triggers | Center Playback | Right View/Quality */}
+        <div className="zrjd-transport-actions-row">
+          <div className="zrjd-transport-left">
+            <button
+              type="button"
+              className="zrjd-icon-btn"
+              disabled={disabled}
+              onClick={() => onAddMarker?.()}
+              title={tt('在当前帧添加标记 (M)', 'Add Marker at Playhead (M)')}
+              aria-label={tt('添加标记', 'Add Marker')}
             >
-              {isHardwareGraphics
-                ? tt('显卡加速就绪', 'Graphics Ready')
-                : tt('处理器兼容模式', 'Compatibility Mode')}
-            </span>
-          )}
-          <button
-            type="button"
-            className="zrjd-icon-btn"
-            data-safe-zone-toggle="true"
-            aria-pressed={showSafeZones}
-            onClick={() => setShowSafeZones((v) => !v)}
-            title={tt('安全区参考线', 'Safe Zones')}
-            style={
-              showSafeZones
-                ? {
-                    color: 'var(--accent)',
-                    background: 'var(--accent-soft)',
-                    borderColor: 'rgba(var(--cc-accent-rgb, 59, 158, 255), 0.45)',
-                  }
-                : undefined
-            }
-          >
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <rect
-                x="1.5"
-                y="2.5"
-                width="13"
-                height="11"
-                rx="1"
-                stroke="currentColor"
-                strokeWidth="1.2"
-                strokeDasharray="2 1.5"
-              />
-              <rect
-                x="3.75"
-                y="4.5"
-                width="8.5"
-                height="7"
-                rx="0.5"
-                stroke="currentColor"
-                strokeWidth="1"
-                opacity="0.75"
-              />
-              <path d="M8 6.8V9.2M6.8 8H9.2" stroke="currentColor" strokeWidth="1.1" />
-            </svg>
-          </button>
-          <AudioLevelMeter
-            audioEngine={audioEngine}
-            active={isPlaying}
-            orientation="horizontal"
-            compact
-            muted={muted}
-            seekSeq={seekEvent?.seq ?? 0}
-          />
-          <button
-            className="zrjd-icon-btn"
-            onClick={() => setMuted((m) => !m)}
-            title={muted ? tt('取消静音', 'Unmute Preview') : tt('静音预览', 'Mute Preview')}
-          >
-            {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-          </button>
-          <span className="zrjd-res-tag">
-            {timeline.width}×{timeline.height}
-          </span>
+              <Bookmark size={14} />
+            </button>
+            <button
+              type="button"
+              className="zrjd-icon-btn"
+              disabled={disabled}
+              onClick={() => onTrimToPlayhead?.('left')}
+              title={tt('删掉播放头左侧 (Q)', 'Trim Left to Playhead (Q)')}
+              aria-label={tt('删掉左侧', 'Trim Left')}
+            >
+              <ArrowLeftFromLine size={14} />
+            </button>
+            <button
+              type="button"
+              className="zrjd-icon-btn"
+              disabled={disabled}
+              onClick={() => onTrimToPlayhead?.('right')}
+              title={tt('删掉播放头右侧 (W)', 'Trim Right to Playhead (W)')}
+              aria-label={tt('删掉右侧', 'Trim Right')}
+            >
+              <ArrowRightFromLine size={14} />
+            </button>
+          </div>
+
+          <div className="zrjd-transport-controls">
+            <button
+              type="button"
+              className="zrjd-icon-btn"
+              onClick={() => onShuttleBack?.()}
+              title={tt('倍速快退 (J)', 'Shuttle Rewind (J)')}
+              aria-label={tt('快退', 'Rewind')}
+            >
+              <Rewind size={15} />
+            </button>
+            <button
+              type="button"
+              className="zrjd-icon-btn"
+              onClick={() => {
+                onPlayingChange(false);
+                jumpTo(playheadFrame - 1);
+              }}
+              title={tt('上一帧 (←)', 'Previous Frame (←)')}
+              aria-label={tt('上一帧', 'Previous Frame')}
+            >
+              <ChevronFirst size={15} />
+            </button>
+            <button
+              type="button"
+              className="zrjd-play-btn"
+              onClick={() => onPlayingChange(!isPlaying)}
+              title={isPlaying ? tt('暂停 (Space)', 'Pause (Space)') : tt('播放 (Space)', 'Play (Space)')}
+              aria-label={isPlaying ? tt('暂停', 'Pause') : tt('播放', 'Play')}
+            >
+              {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+            </button>
+            <button
+              type="button"
+              className="zrjd-icon-btn"
+              onClick={() => {
+                onPlayingChange(false);
+                jumpTo(playheadFrame + 1);
+              }}
+              title={tt('下一帧 (→)', 'Next Frame (→)')}
+              aria-label={tt('下一帧', 'Next Frame')}
+            >
+              <ChevronLast size={15} />
+            </button>
+            <button
+              type="button"
+              className="zrjd-icon-btn"
+              onClick={() => onShuttleForward?.()}
+              title={tt('倍速快进 (L)', 'Shuttle Forward (L)')}
+              aria-label={tt('快进', 'Fast Forward')}
+            >
+              <FastForward size={15} />
+            </button>
+            {shuttleSpeed !== 0 && shuttleSpeed !== 1 && (
+              <span className="zrjd-frame-idx">{shuttleSpeed}×</span>
+            )}
+          </div>
+
+          <div className="zrjd-transport-right">
+            <button
+              type="button"
+              className="zrjd-icon-btn"
+              onClick={() => void handleCaptureSnapshot()}
+              title={tt('截取当前画面（存为工程截图）', 'Capture Current Frame PNG')}
+              aria-label={tt('截取当前画面', 'Capture Frame')}
+            >
+              <Camera size={14} />
+            </button>
+
+            <div
+              className="zrjd-btn-group"
+              role="group"
+              aria-label={tt('预览画质模式', 'Preview Quality')}
+              title={tt(
+                '只影响剪辑预览流畅度，导出成片永远使用原片画质',
+                'Affects editing preview only — exports always use original quality',
+              )}
+            >
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-sm"
+                aria-pressed={effectiveQualityMode === 'smooth'}
+                onClick={() => {
+                  setInternalQualityMode('smooth');
+                  onTogglePreviewQualityMode?.('smooth');
+                }}
+                style={{
+                  padding: '0 8px',
+                  fontSize: 11,
+                  borderRadius: 999,
+                  height: 24,
+                  background:
+                    effectiveQualityMode === 'smooth' ? 'var(--accent-soft)' : 'transparent',
+                  color:
+                    effectiveQualityMode === 'smooth' ? 'var(--accent)' : 'var(--text-secondary)',
+                }}
+              >
+                {tt('流畅', 'Smooth')}
+              </button>
+              <span className="zrjd-btn-group-divider" aria-hidden="true" />
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-sm"
+                aria-pressed={effectiveQualityMode === 'original'}
+                onClick={() => {
+                  setInternalQualityMode('original');
+                  onTogglePreviewQualityMode?.('original');
+                }}
+                style={{
+                  padding: '0 8px',
+                  fontSize: 11,
+                  borderRadius: 999,
+                  height: 24,
+                  background:
+                    effectiveQualityMode === 'original' ? 'var(--accent-soft)' : 'transparent',
+                  color:
+                    effectiveQualityMode === 'original' ? 'var(--accent)' : 'var(--text-secondary)',
+                }}
+              >
+                {tt('原片', 'Original')}
+              </button>
+            </div>
+
+            <div ref={meterWrapRef} style={{ position: 'relative', display: 'inline-flex' }}>
+              <button
+                type="button"
+                className="zrjd-icon-btn"
+                aria-pressed={meterPopoverOpen}
+                onClick={() => setMeterPopoverOpen((v) => !v)}
+                title={tt('音量表与预览静音', 'Audio Level Meter & Mute')}
+                aria-label={tt('音量表', 'Audio Meter')}
+                style={
+                  muted
+                    ? { color: 'var(--danger)' }
+                    : meterPopoverOpen
+                      ? { color: 'var(--accent)', background: 'var(--accent-soft)' }
+                      : undefined
+                }
+              >
+                <AudioLines size={14} />
+              </button>
+              {meterPopoverOpen && (
+                <div
+                  className="zrjd-popover"
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    bottom: 'calc(100% + 6px)',
+                    padding: '8px 10px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    zIndex: 60,
+                  }}
+                >
+                  <AudioLevelMeter
+                    audioEngine={audioEngine}
+                    active={isPlaying}
+                    orientation="horizontal"
+                    compact
+                    muted={muted}
+                    seekSeq={seekEvent?.seq ?? 0}
+                  />
+                  <button
+                    type="button"
+                    className="zrjd-icon-btn"
+                    onClick={() => setMuted((m) => !m)}
+                    title={muted ? tt('取消静音', 'Unmute') : tt('静音预览', 'Mute')}
+                  >
+                    {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className="zrjd-icon-btn"
+              onClick={handleToggleFullscreen}
+              title={tt('全屏预览画面', 'Fullscreen Preview')}
+              aria-label={tt('全屏预览', 'Fullscreen')}
+            >
+              <Maximize size={14} />
+            </button>
+
+            <div ref={moreWrapRef} style={{ position: 'relative', display: 'inline-flex' }}>
+              <button
+                type="button"
+                className="zrjd-icon-btn"
+                aria-pressed={morePopoverOpen}
+                onClick={() => setMorePopoverOpen((v) => !v)}
+                title={tt('更多预览选项（安全区 / 帧号 / 状态）', 'More Preview Options')}
+                aria-label={tt('更多预览选项', 'More Options')}
+              >
+                <MoreHorizontal size={14} />
+              </button>
+              {morePopoverOpen && (
+                <div
+                  className="zrjd-popover"
+                  style={{
+                    position: 'absolute',
+                    right: 0,
+                    bottom: 'calc(100% + 6px)',
+                    minWidth: 200,
+                    padding: 8,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                    zIndex: 60,
+                    fontSize: 11.5,
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="zrjd-tl-menu-item"
+                    data-safe-zone-toggle="true"
+                    onClick={() => setShowSafeZones((v) => !v)}
+                  >
+                    <span>{tt('安全区参考线', 'Safe Zones')}</span>
+                    {showSafeZones && <Check size={13} style={{ marginLeft: 'auto', color: 'var(--accent)' }} />}
+                  </button>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 6px', color: 'var(--text-secondary)' }}>
+                    <span>{tt('当前帧', 'Frame')}</span>
+                    <span className="zrjd-tc-current">{playheadFrame}</span>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '2px 6px', color: 'var(--text-secondary)' }}>
+                    <span>{tt('画幅尺寸', 'Resolution')}</span>
+                    <span>{timeline.width}×{timeline.height}</span>
+                  </div>
+                  {telemetry && (
+                    <div style={{ padding: '2px 6px' }}>
+                      <span className={`zrjd-status-pill ${isHardwareGraphics ? 'gpu' : 'cpu'}`}>
+                        {isHardwareGraphics
+                          ? tt('显卡加速就绪', 'Graphics Ready')
+                          : tt('处理器兼容模式', 'Compatibility Mode')}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       </div>
     </section>
