@@ -4,6 +4,7 @@ import {
   Check,
   Cpu,
   Download,
+  ExternalLink,
   Film,
   FolderPlus,
   HardDrive,
@@ -22,6 +23,7 @@ import {
 } from 'lucide-react';
 import type {
   CapabilityStatus,
+  CloseBehaviorPref,
   DownloadUpdateResult,
   LocalAiCapability,
   ReleaseUpdateInfo,
@@ -58,12 +60,16 @@ export interface AppSettingsState {
   proxyTtlDays: number;
   disabledAiCapabilities?: LocalAiCapability[];
   updateRepoOverride?: string;
+  closeBehavior?: CloseBehaviorPref;
+  autoCheckUpdate?: boolean;
 }
 
 export interface SettingsModalProps {
   open: boolean;
   initialTab?: SettingsTab;
   projectId?: string;
+  initialUpdateInfo?: ReleaseUpdateInfo | null;
+  onUpdateInfoChange?: (info: ReleaseUpdateInfo | null) => void;
   onClose: () => void;
   onOpenShortcuts?: () => void;
   onOpenMcpGuide?: () => void;
@@ -117,6 +123,8 @@ function normalizeProxyStats(raw: Record<string, any> | null | undefined): Norma
 export function SettingsModal({
   open,
   initialTab = 'appearance',
+  initialUpdateInfo = null,
+  onUpdateInfoChange,
   onClose,
   onOpenShortcuts,
   onToast,
@@ -134,6 +142,8 @@ export function SettingsModal({
     proxyResolution: '720p',
     proxyMaxGb: 10,
     proxyTtlDays: 30,
+    closeBehavior: 'ask',
+    autoCheckUpdate: true,
   });
   const settingsRef = useRef<AppSettingsState>(settings);
   settingsRef.current = settings;
@@ -148,7 +158,7 @@ export function SettingsModal({
   >({});
   const [aiLoading, setAiLoading] = useState(false);
 
-  const [appVersion, setAppVersion] = useState('0.1.5');
+  const [appVersion, setAppVersion] = useState('0.1.7');
   const [repoOverrideInput, setRepoOverrideInput] = useState('');
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateDownloading, setUpdateDownloading] = useState(false);
@@ -161,6 +171,24 @@ export function SettingsModal({
   useEffect(() => {
     if (open) setTab(initialTab);
   }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open || !initialUpdateInfo?.ok || !initialUpdateInfo.hasUpdate) return;
+    setUpdateInfo((prev) => {
+      if (prev?.ok && prev.hasUpdate && prev.latestVersion === initialUpdateInfo.latestVersion) {
+        return prev;
+      }
+      return initialUpdateInfo;
+    });
+    setUpdateNotice((prev) =>
+      prev ?? {
+        ok: true,
+        text: tt('发现新版本 v{ver}，可下载或前往 GitHub 查看。', 'New version v{ver} is available.', {
+          ver: initialUpdateInfo.latestVersion,
+        }),
+      },
+    );
+  }, [open, initialUpdateInfo, tt]);
 
   const loadProxyStats = useCallback(async () => {
     const api = window.zrjdApi as unknown as Record<string, any>;
@@ -228,6 +256,10 @@ export function SettingsModal({
                 : {}),
               ...(typeof res.updateRepoOverride === 'string'
                 ? { updateRepoOverride: res.updateRepoOverride }
+                : {}),
+              ...(res.closeBehavior ? { closeBehavior: res.closeBehavior } : {}),
+              ...(typeof res.autoCheckUpdate === 'boolean'
+                ? { autoCheckUpdate: res.autoCheckUpdate }
                 : {}),
             };
             settingsRef.current = next;
@@ -434,6 +466,7 @@ export function SettingsModal({
       const repoOverride = repoOverrideInput.trim() || undefined;
       const res = (await api.checkUpdate({ repoOverride })) as ReleaseUpdateInfo;
       setUpdateInfo(res);
+      onUpdateInfoChange?.(res);
       if (!res.ok) {
         setUpdateNotice({
           ok: false,
@@ -684,6 +717,28 @@ export function SettingsModal({
                     >
                       English
                     </button>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>{tt('关闭主窗口时', 'When Closing Window')}</span>
+                  <div className="zrjd-chip-group">
+                    {(
+                      [
+                        { id: 'ask', label: tt('每次询问', 'Always Ask') },
+                        { id: 'hide', label: tt('隐藏到后台', 'Hide to Background') },
+                        { id: 'quit', label: tt('彻底关闭', 'Quit Completely') },
+                      ] as Array<{ id: CloseBehaviorPref; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`zrjd-chip ${(settings.closeBehavior ?? 'ask') === opt.id ? 'active' : ''}`}
+                        onClick={() => void persistAppSettings({ closeBehavior: opt.id })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
                   </div>
                 </div>
               </div>
@@ -1102,6 +1157,25 @@ export function SettingsModal({
                     </span>
                   </div>
 
+                  <label
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 7,
+                      fontSize: 12,
+                      color: 'var(--text-primary)',
+                      cursor: 'pointer',
+                      width: 'fit-content',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={settings.autoCheckUpdate !== false}
+                      onChange={(e) => void persistAppSettings({ autoCheckUpdate: e.target.checked })}
+                    />
+                    <span>{tt('打开软件时自动检查 GitHub 更新', 'Check GitHub for updates on startup')}</span>
+                  </label>
+
                   <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end', flexWrap: 'wrap' }}>
                     <label className="zrjd-field" style={{ flex: 1, minWidth: 220 }}>
                       <span>{tt('更新仓库地址（留空使用官方默认仓库）', 'Update Repository (Optional Override)')}</span>
@@ -1191,29 +1265,56 @@ export function SettingsModal({
                       )}
 
                       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        {!downloadedUpdate?.sha512Verified ? (
-                          <button
-                            type="button"
-                            className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
-                            disabled={updateDownloading}
-                            onClick={() => void handleDownloadUpdate()}
-                          >
-                            <Download size={13} />
-                            {updateDownloading
-                              ? tt('正在下载并校验…', 'Downloading & Verifying…')
-                              : tt('下载并校验更新', 'Download & Verify Update')}
-                          </button>
+                        {updateInfo.downloadUrl && updateInfo.sha512 ? (
+                          !downloadedUpdate?.sha512Verified ? (
+                            <button
+                              type="button"
+                              className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
+                              disabled={updateDownloading}
+                              onClick={() => void handleDownloadUpdate()}
+                            >
+                              <Download size={13} />
+                              {updateDownloading
+                                ? tt('正在下载并校验…', 'Downloading & Verifying…')
+                                : tt('下载并校验更新', 'Download & Verify Update')}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
+                              disabled={updateApplying}
+                              onClick={() => void handleApplyUpdate()}
+                            >
+                              <ArrowUpCircle size={13} />
+                              {updateApplying
+                                ? tt('正在启动安装…', 'Installing…')
+                                : tt('立即安装并重启', 'Install Update & Restart')}
+                            </button>
+                          )
                         ) : (
+                          updateInfo.releasePageUrl && (
+                            <button
+                              type="button"
+                              className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
+                              onClick={() =>
+                                void window.zrjdApi?.openExternalUrl?.(updateInfo.releasePageUrl!)
+                              }
+                            >
+                              <ExternalLink size={13} />
+                              {tt('前往 GitHub 下载', 'Open GitHub Release')}
+                            </button>
+                          )
+                        )}
+                        {updateInfo.downloadUrl && updateInfo.sha512 && updateInfo.releasePageUrl && (
                           <button
                             type="button"
-                            className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
-                            disabled={updateApplying}
-                            onClick={() => void handleApplyUpdate()}
+                            className="zrjd-btn zrjd-btn-sm"
+                            onClick={() =>
+                              void window.zrjdApi?.openExternalUrl?.(updateInfo.releasePageUrl!)
+                            }
                           >
-                            <ArrowUpCircle size={13} />
-                            {updateApplying
-                              ? tt('正在启动安装…', 'Installing…')
-                              : tt('立即安装并重启', 'Install Update & Restart')}
+                            <ExternalLink size={13} />
+                            {tt('查看 GitHub 发布页', 'View on GitHub')}
                           </button>
                         )}
                       </div>

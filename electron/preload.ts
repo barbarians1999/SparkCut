@@ -128,11 +128,11 @@ contextBridge.exposeInMainWorld('zrjdApi', {
   // Phase 3 Window Close Confirmation
   setRendererBusy: (busy: boolean) => ipcRenderer.invoke('zrjd:set-renderer-busy', busy),
   onClosePrompt: (
-    callback: (req: { requestId: string; reason: 'saving' | 'exporting' | 'both' }) => void,
+    callback: (req: { requestId: string; reason: 'idle' | 'saving' | 'exporting' | 'both' }) => void,
   ) => {
     const listener = (
       _ev: Electron.IpcRendererEvent,
-      payload: { requestId: string; reason: 'saving' | 'exporting' | 'both' },
+      payload: { requestId: string; reason: 'idle' | 'saving' | 'exporting' | 'both' },
     ) => {
       if (payload?.requestId) {
         ipcRenderer.send('zrjd:close-prompt-ack', payload.requestId);
@@ -144,8 +144,21 @@ contextBridge.exposeInMainWorld('zrjdApi', {
       ipcRenderer.removeListener('zrjd:close-prompt', listener);
     };
   },
-  respondClosePrompt: (resp: { requestId: string; action: 'cancel' | 'quit' }) =>
-    ipcRenderer.invoke('zrjd:respond-close-prompt', resp),
+  respondClosePrompt: (resp: {
+    requestId: string;
+    action: 'cancel' | 'hide' | 'quit';
+    remember?: boolean;
+  }) => ipcRenderer.invoke('zrjd:respond-close-prompt', resp),
+  onWindowHidden: (callback: () => void) => {
+    const listener = () => {
+      callback();
+    };
+    ipcRenderer.on('zrjd:window-hidden', listener);
+    return () => {
+      ipcRenderer.removeListener('zrjd:window-hidden', listener);
+    };
+  },
+  openExternalUrl: (url: string) => ipcRenderer.invoke('zrjd:open-external-url', url),
 
   // Phase 4 Sidecar Exports
   exportSubtitles: (params: Record<string, unknown>) =>
@@ -227,7 +240,7 @@ contextBridge.exposeInMainWorld('zrjdApi', {
   },
 
   // M5 Self-Updater & CLI PATH Installer
-  checkUpdate: (opts?: { repoOverride?: string; baseUrl?: string }) =>
+  checkUpdate: (opts?: { repoOverride?: string; baseUrl?: string; auto?: boolean }) =>
     ipcRenderer.invoke('zrjd:check-update', opts),
   downloadUpdate: (opts?: { repoOverride?: string; baseUrl?: string }) =>
     ipcRenderer.invoke('zrjd:download-update', opts),

@@ -45,6 +45,7 @@ import { parseSrt } from '../core/srt';
 import type {
   CaptionLayout,
   CaptionMotionPreset,
+  CaptionsData,
   CaptionStyleOverride,
   CaptionTemplate,
   ClipEffect,
@@ -519,6 +520,12 @@ export function buildInspectDigest(
             itemCount: Object.keys(t.items).length,
           }));
 
+  const rawFontSize = caps?.styleOverride?.fontSize ?? null;
+  const fontSizePx =
+    typeof rawFontSize === 'number' && Number.isFinite(rawFontSize) && rawFontSize > 0
+      ? Math.round((rawFontSize > 2 ? rawFontSize : rawFontSize * timeline.height) * 100) / 100
+      : null;
+
   return {
     view: 'inspect',
     projectId: doc.id,
@@ -548,8 +555,8 @@ export function buildInspectDigest(
       trackId: capTrackId,
       trackAlias: capTrackId,
       template: caps?.template ?? null,
-      fontSize: caps?.styleOverride?.fontSize ?? null,
-      fontSizePx: caps?.styleOverride?.fontSize && caps.styleOverride.fontSize > 2 ? caps.styleOverride.fontSize : null,
+      fontSize: rawFontSize,
+      fontSizePx,
       strokeWidth: caps?.styleOverride?.strokeWidth ?? null,
       fontFamily: caps?.styleOverride?.fontFamily ?? null,
       layout: caps?.layout ?? null,
@@ -1215,6 +1222,25 @@ export function applyCaptionsAction(
   }
 
   const caps = ensureTrack(timeline, capTrackId);
+  const rawPacing = payload.pacing ?? args.pacing;
+  const requestedPacing: 'word' | 'phrase' | undefined =
+    rawPacing === 'word' || rawPacing === 'phrase' ? rawPacing : undefined;
+  const rawMaxLines = payload.maxLines ?? args.maxLines;
+  const requestedMaxLines =
+    typeof rawMaxLines === 'number' && Number.isFinite(rawMaxLines) && rawMaxLines >= 1
+      ? Math.round(rawMaxLines)
+      : undefined;
+  const applyCommonCaptionPolicy = (targetCaps: CaptionsData): void => {
+    if (requestedPacing) {
+      targetCaps.pacing = requestedPacing;
+    }
+    if (requestedMaxLines !== undefined) {
+      targetCaps.styleOverride = {
+        ...(targetCaps.styleOverride ?? {}),
+        maxLines: requestedMaxLines,
+      };
+    }
+  };
 
   switch (action) {
     case 'enable': {
@@ -1226,6 +1252,7 @@ export function applyCaptionsAction(
       if (!caps.sourceMode && !caps.sourceItemId && !caps.words?.length) {
         caps.sourceMode = 'timeline';
       }
+      applyCommonCaptionPolicy(caps);
       if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
       return { timeline, result: { ok: true, captionTrackId: capTrackId, captions: caps } };
     }
@@ -1240,8 +1267,9 @@ export function applyCaptionsAction(
         throw new Error(`未知字幕模板 "${preset}"。`);
       }
       caps.template = preset as CaptionTemplate;
+      applyCommonCaptionPolicy(caps);
       if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
-      return { timeline, result: { ok: true, template: caps.template } };
+      return { timeline, result: { ok: true, template: caps.template, pacing: caps.pacing } };
     }
     case 'animation': {
       const motion = String(args.motionPreset ?? payload.motionPreset ?? 'none') as CaptionMotionPreset;
@@ -1249,8 +1277,9 @@ export function applyCaptionsAction(
         throw new Error(`未知字幕动效 "${motion}"。`);
       }
       caps.motionPreset = motion;
+      applyCommonCaptionPolicy(caps);
       if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
-      return { timeline, result: { ok: true, motionPreset: motion } };
+      return { timeline, result: { ok: true, motionPreset: motion, pacing: caps.pacing } };
     }
     case 'style': {
       const override: CaptionStyleOverride = { ...(caps.styleOverride ?? {}) };
@@ -1281,6 +1310,7 @@ export function applyCaptionsAction(
         ['textTransform', 'textTransform'],
         ['displayMode', 'displayMode'],
         ['wordsPerPage', 'wordsPerPage'],
+        ['maxLines', 'maxLines'],
         ['wholeLine', 'wholeLine'],
       ];
       for (const [srcK, dstK] of mapFields) {
@@ -1292,28 +1322,83 @@ export function applyCaptionsAction(
       if (typeof rawSize === 'number' && Number.isFinite(rawSize)) {
         override.fontSize = rawSize > 2 ? rawSize / Math.max(1, timeline.height) : rawSize;
       }
-      if (payload.pacing === 'word' || payload.pacing === 'phrase') {
-        caps.pacing = payload.pacing;
-      }
       caps.styleOverride = override;
+      applyCommonCaptionPolicy(caps);
       if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
-      return { timeline, result: { ok: true, styleOverride: override, pacing: caps.pacing } };
+      return { timeline, result: { ok: true, styleOverride: caps.styleOverride, pacing: caps.pacing } };
     }
     case 'layout': {
       const layout: CaptionLayout = { ...(caps.layout ?? {}) };
       if (typeof payload.preset === 'string') layout.anchor = payload.preset as CaptionLayout['anchor'];
       if (typeof payload.anchor === 'string') layout.anchor = payload.anchor as CaptionLayout['anchor'];
-      for (const k of ['offsetXRatio', 'offsetYRatio', 'widthRatio', 'scale', 'rotation', 'opacity'] as const) {
+      for (const k of ['offsetXRatio', 'offsetYRatio', 'widthRatio', 'scale', 'scaleX', 'scaleY', 'rotation', 'opacity'] as const) {
         if (typeof payload[k] === 'number') layout[k] = payload[k] as number;
       }
       if (isRecord(payload.transforms)) {
-        for (const k of ['scale', 'rotation', 'opacity'] as const) {
+        for (const k of ['scale', 'scaleX', 'scaleY', 'rotation', 'opacity'] as const) {
           if (typeof payload.transforms[k] === 'number') layout[k] = payload.transforms[k] as number;
         }
       }
       caps.layout = layout;
+      applyCommonCaptionPolicy(caps);
       if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
-      return { timeline, result: { ok: true, layout } };
+      return { timeline, result: { ok: true, layout, pacing: caps.pacing } };
+    }
+    case 'layout_policy': {
+      const rawMode = payload.mode ?? args.mode;
+      const rawPolicy = isRecord(payload.layoutPolicy) ? payload.layoutPolicy : payload;
+      if (rawMode === null) {
+        caps.layoutPolicy = null;
+      } else if (rawPolicy.mode === 'single-lane' || rawPolicy.mode === 'auto-stack') {
+        const maxVisible =
+          typeof rawPolicy.maxVisibleSources === 'number' &&
+          Number.isFinite(rawPolicy.maxVisibleSources) &&
+          rawPolicy.maxVisibleSources >= 1
+            ? Math.round(rawPolicy.maxVisibleSources)
+            : undefined;
+        caps.layoutPolicy = {
+          mode: rawPolicy.mode,
+          ...(maxVisible !== undefined ? { maxVisibleSources: maxVisible } : {}),
+        };
+      } else if (rawPolicy.mode === 'manual-slots' && Array.isArray(rawPolicy.slots)) {
+        caps.layoutPolicy = {
+          mode: 'manual-slots',
+          slots: rawPolicy.slots as NonNullable<Extract<CaptionsData['layoutPolicy'], { mode: 'manual-slots' }>>['slots'],
+        };
+      }
+      const override: CaptionStyleOverride = { ...(caps.styleOverride ?? {}) };
+      if (typeof payload.wordsPerPage === 'number' && Number.isFinite(payload.wordsPerPage) && payload.wordsPerPage >= 1) {
+        override.wordsPerPage = Math.round(payload.wordsPerPage);
+      }
+      if (typeof payload.wholeLine === 'boolean') {
+        override.wholeLine = payload.wholeLine;
+      }
+      if (Object.keys(override).length > 0) {
+        caps.styleOverride = override;
+      }
+      applyCommonCaptionPolicy(caps);
+      const sourceId = typeof (payload.sourceId ?? args.sourceId) === 'string'
+        ? String(payload.sourceId ?? args.sourceId).trim()
+        : '';
+      if (sourceId && requestedMaxLines !== undefined) {
+        caps.perSource = {
+          ...(caps.perSource ?? {}),
+          [sourceId]: {
+            ...(caps.perSource?.[sourceId] ?? {}),
+            maxLines: requestedMaxLines,
+          },
+        };
+      }
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return {
+        timeline,
+        result: {
+          ok: true,
+          layoutPolicy: caps.layoutPolicy ?? null,
+          pacing: caps.pacing,
+          styleOverride: caps.styleOverride,
+        },
+      };
     }
     case 'cue_add': {
       caps.enabled = true;
@@ -1532,6 +1617,7 @@ export function applyCaptionsAction(
       const srtText = String(payload.srt ?? payload.content ?? args.srtContent ?? args.srt ?? args.content ?? '');
       const cues = parseSrt(srtText).map((c) => ({ ...c, id: `cue-${randomUUID().slice(0, 8)}` }));
       const mode = String(payload.mode ?? (payload.createTrack ? 'create_track' : 'replace'));
+      const srtPacing: 'word' | 'phrase' = requestedPacing === 'phrase' ? 'phrase' : 'word';
       let targetTrack = capTrackId;
       if (mode === 'create_track') {
         let num = timeline.trackOrder.filter((id) => trackKindOf(timeline, id) === 'caption').length + 1;
@@ -1539,20 +1625,28 @@ export function applyCaptionsAction(
         targetTrack = `C${num}`;
         timeline.trackOrder.unshift(targetTrack);
         timeline.itemOrderByTrack[targetTrack] = [];
+        const newCaps: CaptionsData = { ...DEFAULT_CAPTIONS_DATA, enabled: true, pacing: srtPacing, words: cues };
+        if (requestedMaxLines !== undefined) {
+          newCaps.styleOverride = { maxLines: requestedMaxLines };
+        }
         timeline.tracks[targetTrack] = {
           kind: 'caption',
           name: String(payload.name ?? targetTrack),
-          captions: { ...DEFAULT_CAPTIONS_DATA, enabled: true, words: cues },
+          captions: newCaps,
         };
       } else {
         const targetCaps = ensureTrack(timeline, targetTrack);
         targetCaps.enabled = true;
+        targetCaps.pacing = srtPacing;
+        if (requestedMaxLines !== undefined) {
+          targetCaps.styleOverride = { ...(targetCaps.styleOverride ?? {}), maxLines: requestedMaxLines };
+        }
         targetCaps.words = mode === 'append_lane' ? [...(targetCaps.words ?? []), ...cues] : cues;
         if (targetTrack === 'C1' || !timeline.tracks['C1']) {
           timeline.captions = structuredClone(targetCaps);
         }
       }
-      return { timeline, result: { ok: true, captionTrackId: targetTrack, importedCues: cues.length } };
+      return { timeline, result: { ok: true, captionTrackId: targetTrack, importedCues: cues.length, pacing: srtPacing } };
     }
     case 'paste_transcript': {
       const script = String(payload.script ?? payload.text ?? '').trim();
@@ -1569,9 +1663,13 @@ export function applyCaptionsAction(
         end: Math.round((idx + 0.92) * stepMs),
       }));
       caps.enabled = true;
+      caps.pacing = requestedPacing === 'phrase' ? 'phrase' : 'word';
       caps.words = cues;
+      if (requestedMaxLines !== undefined) {
+        caps.styleOverride = { ...(caps.styleOverride ?? {}), maxLines: requestedMaxLines };
+      }
       if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
-      return { timeline, result: { ok: true, captionTrackId: capTrackId, cueCount: cues.length } };
+      return { timeline, result: { ok: true, captionTrackId: capTrackId, cueCount: cues.length, pacing: caps.pacing } };
     }
     case 'source_set':
     case 'source_add':

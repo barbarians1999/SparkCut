@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
+  ArrowUpCircle,
   Bot,
   Cpu,
   Download,
@@ -8,6 +9,7 @@ import {
   Keyboard,
   Mic,
   Redo2,
+  RefreshCw,
   ScanLine,
   Settings,
   ShieldAlert,
@@ -19,7 +21,7 @@ import type { ProjectDoc, TimelineDoc } from '../../core/types';
 import type { HwPolicy } from '../../platform/types';
 import { useT } from '../i18n/locale';
 import { useShortcuts, type ShortcutPreset } from '../shortcuts';
-import type { ProjectLockStatus } from '../types';
+import type { ProjectLockStatus, ReleaseUpdateInfo } from '../types';
 import { formatAspectLabel } from '../utils/format';
 import { SkinPicker } from './SkinPicker';
 import { PillSelect } from './ui/PillSelect';
@@ -39,7 +41,9 @@ interface TopBarProps {
   lockStatus: ProjectLockStatus;
   platform: string;
   saveState?: 'saved' | 'saving' | 'error';
+  refreshing?: boolean;
   onRetrySave?: () => void;
+  onRefreshProject?: () => Promise<void> | void;
   onBackToDashboard: () => void;
   onSwitchTimeline: (timelineId: string) => void;
   onUndo: () => void;
@@ -50,6 +54,8 @@ interface TopBarProps {
   onOpenVersionHistory?: () => void;
   onOpenMcpGuide?: () => void;
   onOpenSettings?: () => void;
+  onOpenUpdates?: () => void;
+  availableUpdate?: ReleaseUpdateInfo | null;
   onOpenTranscriptWorkspace?: () => void;
   onOpenSceneDetect?: () => void;
   onWindowControl: (action: 'minimize' | 'maximize' | 'close') => void;
@@ -63,7 +69,9 @@ export function TopBar({
   lockStatus,
   platform,
   saveState = 'saved',
+  refreshing = false,
   onRetrySave,
+  onRefreshProject,
   onBackToDashboard,
   onSwitchTimeline,
   onUndo,
@@ -74,6 +82,8 @@ export function TopBar({
   onOpenVersionHistory,
   onOpenMcpGuide,
   onOpenSettings,
+  onOpenUpdates,
+  availableUpdate = null,
   onOpenTranscriptWorkspace,
   onOpenSceneDetect,
   onWindowControl,
@@ -208,6 +218,23 @@ export function TopBar({
             <Redo2 size={15} />
           </button>
         </div>
+
+        {onRefreshProject && (
+          <button
+            type="button"
+            className="zrjd-icon-btn"
+            data-refresh-project="true"
+            disabled={refreshing}
+            onClick={() => {
+              void refreshStaleSessions();
+              void onRefreshProject();
+            }}
+            title={tt('刷新当前工程（同步外部 AI 修改）', 'Refresh project (sync external AI edits)')}
+            aria-label={tt('刷新工程', 'Refresh Project')}
+          >
+            <RefreshCw size={15} className={refreshing ? 'zrjd-icon-spin' : undefined} />
+          </button>
+        )}
       </div>
 
       <div className="zrjd-topbar-center">
@@ -419,6 +446,20 @@ export function TopBar({
             aria-label={tt('智能助手连接', 'Assistant Connection')}
           >
             <Bot size={15} />
+          </button>
+        )}
+
+        {availableUpdate?.ok && availableUpdate.hasUpdate && onOpenUpdates && (
+          <button
+            type="button"
+            className="zrjd-btn zrjd-btn-sm zrjd-update-pill"
+            onClick={onOpenUpdates}
+            title={tt('发现新版本 v{ver}，点击查看更新', 'New version v{ver} available', {
+              ver: availableUpdate.latestVersion,
+            })}
+          >
+            <ArrowUpCircle size={13} />
+            {tt('新版本 v{ver}', 'v{ver}', { ver: availableUpdate.latestVersion })}
           </button>
         )}
 

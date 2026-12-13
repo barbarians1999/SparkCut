@@ -590,6 +590,24 @@ export async function checkForReleaseUpdate(
     throw formatNetworkError(err, '下载更新清单');
   }
   if (!ymlRes.ok) {
+    if (ymlRes.status === 404 && parseSemver(tagName)) {
+      const latestVersion = normalizeSemver(tagName);
+      const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+      return {
+        ok: true,
+        currentVersion,
+        latestVersion,
+        hasUpdate,
+        releaseDate: releaseJson.published_at,
+        releasePageUrl:
+          releaseJson.html_url ??
+          `https://github.com/${repo}/releases/tag/${encodeURIComponent(tagName)}`,
+        notes: typeof releaseJson.body === 'string' ? releaseJson.body : undefined,
+        repo,
+        platform,
+        arch,
+      };
+    }
     throw new Error(`下载更新清单失败 (HTTP ${ymlRes.status})`);
   }
 

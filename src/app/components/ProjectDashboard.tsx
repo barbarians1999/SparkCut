@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Bot,
   Copy,
   Film,
   FolderOpen,
   Globe,
   Plus,
+  RefreshCw,
   RotateCcw,
   Settings,
   Sparkles,
@@ -17,7 +19,7 @@ import { ASPECT_PRESETS } from '../../core/catalogs';
 import type { ProjectSummary } from '../../core/projectStore';
 import type { HwPolicy } from '../../platform/types';
 import { useT } from '../i18n/locale';
-import type { RuntimeConfig } from '../types';
+import type { ReleaseUpdateInfo, RuntimeConfig } from '../types';
 
 interface ProjectDashboardProps {
   projects: ProjectSummary[];
@@ -25,6 +27,9 @@ interface ProjectDashboardProps {
   hwPolicy: HwPolicy | null;
   runtimeConfig: RuntimeConfig | null;
   loading: boolean;
+  refreshing?: boolean;
+  availableUpdate?: ReleaseUpdateInfo | null;
+  onRefreshProjects?: () => Promise<void> | void;
   onOpenProject: (projectId: string) => void;
   onCreateProject: (opts: { name: string; width: number; height: number; fps: number }) => Promise<void>;
   onDuplicateProject: (projectId: string) => Promise<void>;
@@ -32,6 +37,7 @@ interface ProjectDashboardProps {
   onRestoreProject: (projectId: string) => Promise<void>;
   onOpenMcpGuide?: () => void;
   onOpenSettings?: () => void;
+  onOpenUpdates?: () => void;
   onWindowControl: (action: 'minimize' | 'maximize' | 'close') => void;
 }
 
@@ -41,6 +47,9 @@ export function ProjectDashboard({
   hwPolicy,
   runtimeConfig,
   loading,
+  refreshing = false,
+  availableUpdate = null,
+  onRefreshProjects,
   onOpenProject,
   onCreateProject,
   onDuplicateProject,
@@ -48,6 +57,7 @@ export function ProjectDashboard({
   onRestoreProject,
   onOpenMcpGuide,
   onOpenSettings,
+  onOpenUpdates,
   onWindowControl,
 }: ProjectDashboardProps) {
   const { locale, setLocale, tt } = useT();
@@ -187,6 +197,19 @@ export function ProjectDashboard({
               {tt('智能助手', 'Assistant')}
             </button>
           )}
+          {availableUpdate?.ok && availableUpdate.hasUpdate && onOpenUpdates && (
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm zrjd-update-pill"
+              onClick={onOpenUpdates}
+              title={tt('发现新版本 v{ver}，点击查看更新', 'New version v{ver} available', {
+                ver: availableUpdate.latestVersion,
+              })}
+            >
+              <ArrowUpCircle size={13} />
+              {tt('新版本 v{ver}', 'v{ver}', { ver: availableUpdate.latestVersion })}
+            </button>
+          )}
           {onOpenSettings && (
             <button
               type="button"
@@ -251,13 +274,29 @@ export function ProjectDashboard({
               {tt('回收站 ({count})', 'Trash ({count})', { count: deletedProjects.length })}
             </button>
           </div>
-          <button
-            className="zrjd-btn zrjd-btn-primary zrjd-btn-capsule"
-            onClick={() => setShowCreate(true)}
-          >
-            <Plus size={16} />
-            {tt('新建作品', 'New Project')}
-          </button>
+          <div className="zrjd-dash-actions">
+            {onRefreshProjects && (
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-capsule"
+                data-refresh-projects="true"
+                disabled={refreshing}
+                onClick={() => void onRefreshProjects()}
+                title={tt('刷新工程列表（同步外部 AI 修改）', 'Refresh projects (sync external AI edits)')}
+                aria-label={tt('刷新工程列表', 'Refresh Projects')}
+              >
+                <RefreshCw size={15} className={refreshing ? 'zrjd-icon-spin' : undefined} />
+                {tt('刷新', 'Refresh')}
+              </button>
+            )}
+            <button
+              className="zrjd-btn zrjd-btn-primary zrjd-btn-capsule"
+              onClick={() => setShowCreate(true)}
+            >
+              <Plus size={16} />
+              {tt('新建作品', 'New Project')}
+            </button>
+          </div>
         </div>
 
         {loading ? (

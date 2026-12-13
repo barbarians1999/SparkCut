@@ -114,6 +114,7 @@ export type LocalePref = 'zh' | 'en';
 export type ShortcutPresetPref = 'jianying' | 'premiere' | 'custom';
 export type PreviewQualityPref = 'smooth' | 'original';
 export type ProxyResolutionPref = '720p' | '540p';
+export type CloseBehaviorPref = 'ask' | 'hide' | 'quit';
 
 export interface AppSettings {
   skinFamily: SkinFamilyPref;
@@ -131,6 +132,8 @@ export interface AppSettings {
   autoAsrOnImport?: boolean;
   disabledAiCapabilities?: LocalAiCapability[];
   updateRepoOverride?: string;
+  closeBehavior?: CloseBehaviorPref;
+  autoCheckUpdate?: boolean;
 }
 
 export interface BundledAudioItem {
@@ -162,12 +165,13 @@ export interface McpConfigInfo {
 
 export interface ClosePromptRequest {
   requestId: string;
-  reason: 'saving' | 'exporting' | 'both';
+  reason: 'idle' | 'saving' | 'exporting' | 'both';
 }
 
 export interface ClosePromptResponse {
   requestId: string;
-  action: 'cancel' | 'quit';
+  action: 'cancel' | 'hide' | 'quit';
+  remember?: boolean;
 }
 
 export interface RuntimeConfig {
@@ -294,6 +298,8 @@ export interface ZrjdApi {
   setRendererBusy: (busy: boolean) => Promise<{ ok: boolean }>;
   onClosePrompt: (callback: (req: ClosePromptRequest) => void) => () => void;
   respondClosePrompt: (resp: ClosePromptResponse) => Promise<{ ok: boolean }>;
+  onWindowHidden?: (callback: () => void) => () => void;
+  openExternalUrl?: (url: string) => Promise<{ ok: boolean; error?: string }>;
 
   // Phase 4 Sidecar Exports (Subtitles, FCPXML, Jianying Draft)
   exportSubtitles: (params: {
@@ -402,7 +408,7 @@ export interface ZrjdApi {
   onExportProgress: (callback: (event: ExportProgressEvent) => void) => () => void;
 
   // M5 Self-Updater & CLI PATH Installer
-  checkUpdate: (opts?: { repoOverride?: string; baseUrl?: string }) => Promise<ReleaseUpdateInfo>;
+  checkUpdate: (opts?: { repoOverride?: string; baseUrl?: string; auto?: boolean }) => Promise<ReleaseUpdateInfo>;
   downloadUpdate: (opts?: { repoOverride?: string; baseUrl?: string }) => Promise<DownloadUpdateResult>;
   applyUpdate: () => Promise<ApplyUpdateResult>;
   installCliPath: () => Promise<CliInstallResult>;

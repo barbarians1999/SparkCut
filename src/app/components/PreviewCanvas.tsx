@@ -41,7 +41,13 @@ import type {
 } from '../../core/contracts';
 import { isNv12Surface } from '../../core/contracts';
 import { resolveMaskAt } from '../../core/keyframes';
-import type { MediaAsset, ProjectDoc, TimelineDoc, TimelineItem } from '../../core/types';
+import type {
+  CaptionLayout,
+  MediaAsset,
+  ProjectDoc,
+  TimelineDoc,
+  TimelineItem,
+} from '../../core/types';
 import { SourcePreviewOverlay } from './preview/SourcePreviewOverlay';
 import { planFrame } from '../../renderer/planFrame';
 import { computeFitRect } from '../../renderer/transform25d';
@@ -71,6 +77,7 @@ import {
   inverseMatrixPoint,
   type ActiveCaptionHit,
   type ItemScreenGeometry,
+  type LiveCaptionLayoutsMap,
   type LiveItemOverride,
   type LiveOverridesMap,
   type PreviewPoint,
@@ -79,6 +86,13 @@ import {
 const ZOOM_PRESETS = [0.25, 0.5, 0.75, 1, 1.5, 2, 3, 4] as const;
 const MIN_CANVAS_ZOOM = 0.25;
 const MAX_CANVAS_ZOOM = 4.0;
+const REGION_EFFECT_ASSET_IDS = new Set<string>([
+  'builtin:fx-local-gaussian-blur',
+  'builtin:fx-local-mosaic',
+  'builtin:fx-rect-mask',
+  'builtin:fx-circle-mask',
+  'builtin:fx-magnify',
+]);
 
 function clampZoom(z: number): number {
   return Math.max(MIN_CANVAS_ZOOM, Math.min(MAX_CANVAS_ZOOM, Math.round(z * 100) / 100));
@@ -241,6 +255,7 @@ export interface PreviewCanvasProps {
   ) => Promise<void>;
   onApplyEffect?: (assetId: string, targetItemId?: string) => Promise<void>;
   onCommitCaptionCueText?: (trackId: string, cueIndex: number, text: string) => Promise<void>;
+  onCommitCaptionLayout?: (trackId: string, layoutPatch: Partial<CaptionLayout>) => Promise<void>;
   onSeekFrame?: (frame: number) => void;
   disabled?: boolean;
   previewQualityMode?: PreviewQualityTier;
@@ -281,6 +296,7 @@ export function PreviewCanvas({
   onCommitEffectOverrides,
   onApplyEffect,
   onCommitCaptionCueText,
+  onCommitCaptionLayout,
   onSeekFrame,
   disabled = false,
   previewQualityMode,
@@ -351,6 +367,9 @@ export function PreviewCanvas({
   const liveOverridesRef = useRef<LiveOverridesMap>(new Map());
   const liveRafRef = useRef(0);
   const [liveOverrides, setLiveOverrides] = useState<LiveOverridesMap>(() => new Map());
+  const liveCaptionLayoutsRef = useRef<LiveCaptionLayoutsMap>(new Map());
+  const liveCaptionRafRef = useRef(0);
+  const [liveCaptionLayouts, setLiveCaptionLayouts] = useState<LiveCaptionLayoutsMap>(() => new Map());
 
   const renderInFlightRef = useRef(false);
   const pendingRenderRef = useRef<{ project: ProjectDoc; timelineId: string; frame: number } | null>(null);
@@ -395,19 +414,40 @@ export function PreviewCanvas({
     [],
   );
 
+  const handleLiveCaptionLayoutChange = useCallback(
+    (trackId: string, layout: CaptionLayout | null) => {
+      if (layout === null) {
+        if (!liveCaptionLayoutsRef.current.has(trackId)) return;
+        liveCaptionLayoutsRef.current.delete(trackId);
+      } else {
+        liveCaptionLayoutsRef.current.set(trackId, layout);
+      }
+      if (liveCaptionRafRef.current) return;
+      liveCaptionRafRef.current = requestAnimationFrame(() => {
+        liveCaptionRafRef.current = 0;
+        setLiveCaptionLayouts(new Map(liveCaptionLayoutsRef.current));
+      });
+    },
+    [],
+  );
+
   useEffect(() => {
     return () => {
       if (liveRafRef.current) {
         cancelAnimationFrame(liveRafRef.current);
         liveRafRef.current = 0;
       }
+      if (liveCaptionRafRef.current) {
+        cancelAnimationFrame(liveCaptionRafRef.current);
+        liveCaptionRafRef.current = 0;
+      }
     };
   }, []);
 
   // Merge transient liveOverrides into shallow-cloned ProjectDoc for 60fps rAF compositing
   const liveProject = useMemo(
-    () => buildLiveProjectDoc(project, timeline.id, liveOverrides),
-    [liveOverrides, project, timeline.id],
+    () => buildLiveProjectDoc(project, timeline.id, liveOverrides, liveCaptionLayouts),
+    [liveCaptionLayouts, liveOverrides, project, timeline.id],
   );
   const liveTimeline = liveProject.timelines[timeline.id] ?? timeline;
   const liveProjectRef = useRef(liveProject);
@@ -1155,12 +1195,17 @@ export function PreviewCanvas({
     return item;
   }, [effectiveSelectedId, liveTimeline]);
 
-  const hasActiveSubTargetForSelected = Boolean(
-    effectiveSelectedId &&
-      selectedSubTarget &&
-      selectedSubTarget.kind !== 'transition' &&
-      selectedSubTarget.itemId === effectiveSelectedId,
-  );
+  const hasActiveSubTargetForSelected = (() => {
+    if (!effectiveSelectedId || !selectedSubTarget || selectedSubTarget.kind === 'transition') {
+      return false;
+    }
+    if (selectedSubTarget.itemId !== effectiveSelectedId) return false;
+    if (selectedSubTarget.kind === 'effect') {
+      const fx = selectedLiveItem?.effects?.find((e) => e.id === selectedSubTarget.effectId);
+      return Boolean(fx && REGION_EFFECT_ASSET_IDS.has(fx.assetId));
+    }
+    return true;
+  })();
 
   const isHardwareGraphics = telemetry?.backend !== 'cpu-fallback';
   const isZoomModified = Math.abs(canvasZoom - 1) > 0.005 || Math.abs(canvasPan.x) > 1 || Math.abs(canvasPan.y) > 1;
@@ -1273,6 +1318,8 @@ export function PreviewCanvas({
                 onPausePlayback={() => onPlayingChange(false)}
                 onLiveOverrideChange={handleLiveOverrideChange}
                 onCommitItemPatch={onCommitItemPatch}
+                onLiveCaptionLayoutChange={handleLiveCaptionLayoutChange}
+                onCommitCaptionLayout={onCommitCaptionLayout}
                 onOpenInlineTextEdit={handleOpenInlineTextEdit}
                 onRequestAlphaHitTest={filterAlphaHitsAtPoint}
                 onRequestOverlapMenu={handleRequestOverlapMenu}

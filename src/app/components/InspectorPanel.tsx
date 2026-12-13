@@ -1,7 +1,8 @@
-import { useEffect, useId, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { ChevronDown, ChevronRight, Sparkles, Trash2, Type, Volume2, X } from 'lucide-react';
+import { useEffect, useId, useMemo, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { ChevronDown, ChevronRight, RotateCcw, Sparkles, Trash2, Type, Volume2, X } from 'lucide-react';
 import {
   ASPECT_PRESETS,
+  CAPTION_STYLES,
   CLIP_BLEND_MODES,
   CLIP_MASK_PRESETS,
   EXPLAINER_CARD_STYLE_OPTIONS,
@@ -20,16 +21,19 @@ import type {
   CaptionsData,
   ClipBlendMode,
   ClipEffect,
+  ClipEffectValue,
   ClipMask,
   KeyframeEasing,
   KeyframeProp,
   MaskPresetId,
   TimelineDoc,
   TimelineItem,
+  TrackId,
   TransitionItem,
   WatermarkPosition,
   ZoomShape,
 } from '../../core/types';
+import { timelineTrackIds } from '../../core/schema';
 import {
   TORN_PAPER_MASK_DATA_URL,
   TV_WINDOW_MASK_DATA_URL,
@@ -63,6 +67,8 @@ import { KeyframeCurveEditor } from './inspector/KeyframeCurveEditor';
 import { KeyframeRowControls, findAdjacentKeyframes } from './inspector/KeyframeRowControls';
 import { PictureAnimationControl } from './inspector/PictureAnimationControl';
 import { ScalarControl } from './inspector/ScalarControl';
+import { SubtitleListPanel } from './library/SubtitleListPanel';
+import { extractEditableCuesForTrack, trackKindOfTimeline } from './timeline/timelineUtils';
 
 type InspectorTab = 'basic' | 'audio' | 'speed' | 'animation' | 'mask' | 'effects' | 'adjust';
 
@@ -106,6 +112,23 @@ function toHexColor(raw: unknown, fallback = '#000000'): string {
     return `#${r}${r}${g}${g}${b}${b}`;
   }
   return fallback;
+}
+
+function rgbArrayToHex(raw: unknown, fallbackRgb: readonly number[]): string {
+  const arr =
+    Array.isArray(raw) && raw.length >= 3 && raw.slice(0, 3).every((n) => typeof n === 'number' && Number.isFinite(n))
+      ? raw
+      : fallbackRgb;
+  const toByte = (v: number) => Math.max(0, Math.min(255, Math.round(v * 255)));
+  const hex = (b: number) => b.toString(16).padStart(2, '0');
+  return `#${hex(toByte(Number(arr[0] ?? 0)))}${hex(toByte(Number(arr[1] ?? 0)))}${hex(toByte(Number(arr[2] ?? 0)))}`;
+}
+
+function hexToRgbArray(hex: string): [number, number, number] | null {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex.trim());
+  if (!m) return null;
+  const r4 = (v: number) => Math.round((v / 255) * 10000) / 10000;
+  return [r4(parseInt(m[1]!, 16)), r4(parseInt(m[2]!, 16)), r4(parseInt(m[3]!, 16))];
 }
 
 function detectMaskPresetValue(mask?: ClipMask): string {
@@ -194,7 +217,7 @@ export interface InspectorPanelProps {
   onUpdateItem: (itemId: string, patch: Record<string, unknown>) => Promise<void>;
   onUpdateItemsBatch?: (updates: Array<Record<string, unknown>>) => Promise<void>;
   onUpdateItemProps: (itemId: string, propsPatch: Record<string, unknown>) => Promise<void>;
-  onUpdateEffect: (itemId: string, effectId: string, overrides: Record<string, number>) => Promise<void>;
+  onUpdateEffect: (itemId: string, effectId: string, overrides: Record<string, ClipEffectValue>) => Promise<void>;
   onRemoveEffect: (itemId: string, effectId: string) => Promise<void>;
   onApplyQuickEffect?: (itemId: string, assetId: string) => Promise<void>;
   onSetZoom?: (
@@ -226,6 +249,11 @@ export interface InspectorPanelProps {
   onToast?: (msg: string) => void;
   selectedSubTarget?: ActiveSubSelection | null;
   onSelectSubTarget?: (target: ActiveSubSelection | null) => void;
+  selectedCueId?: string | null;
+  onSelectCue?: (cueId: string | null) => void;
+  isPlaying?: boolean;
+  onUpdateCaptions?: (args: Record<string, unknown>) => Promise<void>;
+  onOpenTranscriptWorkspace?: () => void;
   drawerMode?: boolean;
   drawerOpen?: boolean;
   onCloseDrawer?: () => void;
@@ -256,6 +284,11 @@ export function InspectorPanel({
   onToast,
   selectedSubTarget,
   onSelectSubTarget,
+  selectedCueId = null,
+  onSelectCue,
+  isPlaying = false,
+  onUpdateCaptions,
+  onOpenTranscriptWorkspace,
   drawerMode = false,
   drawerOpen = true,
   onCloseDrawer,
@@ -263,6 +296,10 @@ export function InspectorPanel({
   const { locale, tt } = useT();
   const tabGroupId = useId();
   const [activeTab, setActiveTab] = useState<InspectorTab>('basic');
+  const [captionInspectorTab, setCaptionInspectorTab] = useState<'list' | 'style'>('list');
+  const [captionSearch, setCaptionSearch] = useState('');
+  const [captionTrackOverride, setCaptionTrackOverride] = useState<TrackId | null>(null);
+  const [captionFontPickerOpen, setCaptionFontPickerOpen] = useState(false);
   const [draftDuration, setDraftDuration] = useState('');
   const [saveStyleOpen, setSaveStyleOpen] = useState(false);
   const [saveStyleName, setSaveStyleName] = useState('');
@@ -272,6 +309,30 @@ export function InspectorPanel({
   >(null);
   const [openCurveProp, setOpenCurveProp] = useState<KeyframeProp | null>(null);
   const [normalizingLoudness, setNormalizingLoudness] = useState(false);
+
+  const captionTracks = useMemo(() => {
+    const ids = timelineTrackIds(timeline).filter(
+      (tid) => trackKindOfTimeline(timeline, tid) === 'caption',
+    );
+    return ids.length > 0 ? ids : ['C1'];
+  }, [timeline]);
+
+  useEffect(() => {
+    setCaptionTrackOverride(null);
+  }, [selectedCueId]);
+
+  const activeCaptionTrackId = useMemo(() => {
+    if (captionTrackOverride && captionTracks.includes(captionTrackOverride)) {
+      return captionTrackOverride;
+    }
+    if (selectedCueId) {
+      for (const tid of captionTracks) {
+        const cues = extractEditableCuesForTrack(timeline, tid);
+        if (cues.some((c) => c.id === selectedCueId)) return tid;
+      }
+    }
+    return captionTracks[0] ?? 'C1';
+  }, [captionTrackOverride, captionTracks, selectedCueId, timeline]);
 
   const activeItems: TimelineItem[] =
     selectedItems && selectedItems.length > 0
@@ -334,6 +395,20 @@ export function InspectorPanel({
       setActiveTab(fallbackTab);
     }
   }, [activeTab, fallbackTab, availableTabs.basic, availableTabs.audio, availableTabs.speed, availableTabs.animation, availableTabs.mask, availableTabs.effects, availableTabs.adjust]);
+
+  useEffect(() => {
+    if (!selectedSubTarget || !primaryItem) return;
+    if (selectedSubTarget.kind === 'transition') {
+      if (availableTabs.animation) setActiveTab('animation');
+      return;
+    }
+    if (selectedSubTarget.itemId !== primaryItem.id) return;
+    if (selectedSubTarget.kind === 'effect' && availableTabs.effects) {
+      setActiveTab('effects');
+    } else if (selectedSubTarget.kind === 'mask' && availableTabs.mask) {
+      setActiveTab('mask');
+    }
+  }, [selectedSubTarget, primaryItem?.id, availableTabs.effects, availableTabs.mask, availableTabs.animation]);
 
   const resolveSharedNumber = (
     getter: (it: TimelineItem) => number | undefined,
@@ -489,6 +564,387 @@ export function InspectorPanel({
     };
     return locale === 'en' ? (enMap[value] ?? fallbackZh) : fallbackZh;
   };
+
+  if (!primaryItem && selectedCueId && onUpdateCaptions) {
+    const capTrackCfg = timeline.tracks[activeCaptionTrackId];
+    const capTrackLocked = capTrackCfg?.locked === true;
+    const capControlsDisabled = disabled || capTrackLocked;
+    const activeCaps =
+      capTrackCfg?.captions ??
+      (activeCaptionTrackId === 'C1' || activeCaptionTrackId === captionTracks[0]
+        ? timeline.captions
+        : undefined);
+    const baseCapStyle = captionStyleFor(activeCaps?.template);
+    const capOverride = activeCaps?.styleOverride ?? {};
+    const capLayout = activeCaps?.layout ?? {};
+    const capFontFamily = capOverride.fontFamily || baseCapStyle.fontFamily;
+    const rawCapFontSize = capOverride.fontSize ?? baseCapStyle.fontSize ?? 0.04;
+    const capFontRatio =
+      rawCapFontSize > 2 ? rawCapFontSize / Math.max(1, timeline.height || 1080) : rawCapFontSize;
+    const capFontScale = captionRatioToScale(capFontRatio);
+    const capColor = toHexColor(capOverride.color ?? baseCapStyle.color, '#ffffff');
+    const capStrokeColor = toHexColor(capOverride.strokeColor ?? baseCapStyle.strokeColor, '#000000');
+    const capStrokeWidth = Number(capOverride.strokeWidth ?? baseCapStyle.strokeWidth ?? 0);
+    const capAlign = capOverride.textAlign ?? baseCapStyle.textAlign ?? 'center';
+    const capScaleX = Number(capLayout.scaleX ?? capLayout.scale ?? 1);
+    const capScaleY = Number(capLayout.scaleY ?? capLayout.scale ?? 1);
+    const capOffsetXPct = Number(((capLayout.offsetXRatio ?? 0) * 100).toFixed(1));
+    const capOffsetYPct = Number(((capLayout.offsetYRatio ?? 0) * 100).toFixed(1));
+    const capWidthPct = Math.round((capLayout.widthRatio ?? 0.8) * 100);
+    const capRotation = Number((capLayout.rotation ?? 0).toFixed(1));
+    const capOpacityPct = Math.round((capLayout.opacity ?? 1) * 100);
+
+    const commitCaptionStyle = (patch: Record<string, unknown>) => {
+      void onUpdateCaptions({
+        action: 'style',
+        captionTrackId: activeCaptionTrackId,
+        trackId: activeCaptionTrackId,
+        json: patch,
+      });
+    };
+
+    const commitCaptionLayout = (patch: Record<string, unknown>) => {
+      void onUpdateCaptions({
+        action: 'layout',
+        captionTrackId: activeCaptionTrackId,
+        trackId: activeCaptionTrackId,
+        json: patch,
+      });
+    };
+
+    const captionScalarRow = (
+      label: string,
+      val: number,
+      min: number,
+      max: number,
+      step: number,
+      onCommit: (next: number) => void,
+      opts?: { defaultValue?: number; formatVal?: (next: number) => string },
+    ) => (
+      <div className="zrjd-slider-row">
+        <div className="zrjd-slider-head" style={{ alignItems: 'center' }}>
+          <span>{label}</span>
+          <ScalarControl
+            ariaLabel={label}
+            value={val}
+            min={min}
+            max={max}
+            step={step}
+            defaultValue={opts?.defaultValue}
+            disabled={capControlsDisabled}
+            formatValue={opts?.formatVal}
+            onChange={onCommit}
+          />
+        </div>
+        <input
+          type="range"
+          min={min}
+          max={max}
+          step={step}
+          disabled={capControlsDisabled}
+          value={val}
+          onChange={(e) => onCommit(Number(e.target.value))}
+        />
+      </div>
+    );
+
+    const hasCapLayoutChange =
+      Math.abs(capLayout.offsetXRatio ?? 0) > 1e-4 ||
+      Math.abs(capLayout.offsetYRatio ?? 0) > 1e-4 ||
+      Math.abs(capScaleX - 1) > 1e-3 ||
+      Math.abs(capScaleY - 1) > 1e-3 ||
+      Math.abs(capRotation) > 1e-3 ||
+      Math.abs((capLayout.widthRatio ?? 0.8) - 0.8) > 1e-3 ||
+      Math.abs((capLayout.opacity ?? 1) - 1) > 1e-3;
+
+    return (
+      <>
+        <aside
+          className="zrjd-panel zrjd-inspector"
+          data-inspector-drawer={drawerMode ? 'true' : 'false'}
+          data-drawer-open={drawerMode ? (drawerOpen ? 'true' : 'false') : 'true'}
+          aria-hidden={drawerMode && !drawerOpen ? true : undefined}
+        >
+          <div className="zrjd-inspector-header">
+            <div className="zrjd-inspector-header-top">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span className="zrjd-inspector-heading">{tt('字幕', 'Subtitles')}</span>
+                <span className="zrjd-badge" style={{ fontSize: 10.5 }}>
+                  {activeCaptionTrackId}
+                </span>
+              </div>
+              <div className="zrjd-inspector-header-actions">
+                <button
+                  type="button"
+                  className="zrjd-icon-btn zrjd-btn-sm"
+                  onClick={() => onSelectCue?.(null)}
+                  aria-label={tt('取消选中字幕', 'Deselect Subtitle')}
+                  title={tt('取消选中字幕（返回工程属性）', 'Deselect Subtitle')}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <SegmentedTabsContainer
+            activeKey={captionInspectorTab}
+            className="zrjd-insp-tabs"
+            role="tablist"
+            aria-label={tt('字幕编辑分类', 'Subtitle Inspector Tabs')}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={captionInspectorTab === 'list'}
+              className={`zrjd-insp-tab${captionInspectorTab === 'list' ? ' active' : ''}`}
+              onClick={() => setCaptionInspectorTab('list')}
+            >
+              <span>{tt('字幕列表', 'Subtitle List')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={captionInspectorTab === 'style'}
+              className={`zrjd-insp-tab${captionInspectorTab === 'style' ? ' active' : ''}`}
+              onClick={() => setCaptionInspectorTab('style')}
+            >
+              <span>{tt('样式与位置', 'Style & Layout')}</span>
+            </button>
+          </SegmentedTabsContainer>
+
+          <div className="zrjd-inspector-scroll">
+            {captionInspectorTab === 'list' ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <input
+                  type="text"
+                  className="zrjd-input zrjd-input-sm"
+                  value={captionSearch}
+                  onChange={(e) => setCaptionSearch(e.target.value)}
+                  placeholder={tt('搜索字幕内容…', 'Search subtitles…')}
+                  aria-label={tt('搜索字幕内容', 'Search subtitles')}
+                />
+                <SubtitleListPanel
+                  timeline={timeline}
+                  activeTrackId={activeCaptionTrackId}
+                  captionTracks={captionTracks}
+                  onChangeTrackId={setCaptionTrackOverride}
+                  searchQuery={captionSearch}
+                  playheadFrame={playheadFrame ?? 0}
+                  isPlaying={isPlaying}
+                  disabled={disabled}
+                  selectedCueId={selectedCueId}
+                  onSelectCue={onSelectCue}
+                  onSeekFrame={onSeekFrame}
+                  onUpdateCaptions={onUpdateCaptions}
+                  onOpenTranscriptWorkspace={onOpenTranscriptWorkspace}
+                  onToast={onToast}
+                />
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                <InspectorSection title={tt('样式与字体', 'Style & Font')}>
+                  <label className="zrjd-field">
+                    <span>{tt('字幕样式模板', 'Style Preset')}</span>
+                    <PillSelect
+                      disabled={capControlsDisabled}
+                      value={activeCaps?.template ?? 'plain'}
+                      aria-label={tt('字幕样式模板', 'Style Preset')}
+                      onChange={(val) =>
+                        void onUpdateCaptions({
+                          action: activeCaps?.enabled ? 'template' : 'enable',
+                          captionTrackId: activeCaptionTrackId,
+                          trackId: activeCaptionTrackId,
+                          templatePreset: val,
+                        })
+                      }
+                      options={CAPTION_STYLES.map((st) => ({
+                        value: st.id,
+                        label: locale === 'en' ? st.label : st.labelZh,
+                      }))}
+                    />
+                  </label>
+                  <div className="zrjd-field">
+                    <span>{tt('字幕字体', 'Caption Font')}</span>
+                    <button
+                      type="button"
+                      className="zrjd-btn zrjd-btn-sm"
+                      style={{ justifyContent: 'space-between', width: '100%' }}
+                      disabled={capControlsDisabled}
+                      onClick={() => setCaptionFontPickerOpen(true)}
+                    >
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {capFontFamily || tt('选择字幕字体', 'Choose Caption Font')}
+                      </span>
+                      <Type size={13} />
+                    </button>
+                  </div>
+                  {captionScalarRow(
+                    tt('字号', 'Font Size'),
+                    capFontScale,
+                    CAPTION_SCALE_MIN,
+                    CAPTION_SCALE_MAX,
+                    CAPTION_SCALE_STEP,
+                    (scale) => commitCaptionStyle({ fontSize: captionScaleToRatio(scale) }),
+                    { defaultValue: 8, formatVal: formatFontSizeScale },
+                  )}
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                    <label className="zrjd-field">
+                      <span>{tt('文字颜色', 'Text Color')}</span>
+                      <input
+                        type="color"
+                        disabled={capControlsDisabled}
+                        value={capColor}
+                        onChange={(e) => commitCaptionStyle({ color: e.target.value })}
+                      />
+                    </label>
+                    <label className="zrjd-field">
+                      <span>{tt('描边颜色', 'Stroke Color')}</span>
+                      <input
+                        type="color"
+                        disabled={capControlsDisabled}
+                        value={capStrokeColor}
+                        onChange={(e) => commitCaptionStyle({ strokeColor: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                  {captionScalarRow(
+                    tt('描边粗细', 'Stroke Width'),
+                    capStrokeWidth,
+                    0,
+                    16,
+                    0.5,
+                    (v) => commitCaptionStyle({ strokeWidth: v }),
+                    { defaultValue: baseCapStyle.strokeWidth ?? 0 },
+                  )}
+                  <div className="zrjd-field">
+                    <span>{tt('对齐方式', 'Alignment')}</span>
+                    <div className="zrjd-chip-group">
+                      {(
+                        [
+                          { id: 'left', label: tt('左对齐', 'Left') },
+                          { id: 'center', label: tt('居中', 'Center') },
+                          { id: 'right', label: tt('右对齐', 'Right') },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`zrjd-chip ${capAlign === opt.id ? 'active' : ''}`}
+                          disabled={capControlsDisabled}
+                          onClick={() => commitCaptionStyle({ textAlign: opt.id })}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </InspectorSection>
+
+                <InspectorSection
+                  title={tt('位置与拉伸', 'Position & Scale')}
+                  resetLabel={tt('重置', 'Reset')}
+                  resetDisabled={capControlsDisabled || !hasCapLayoutChange}
+                  onReset={() =>
+                    commitCaptionLayout({
+                      offsetXRatio: 0,
+                      offsetYRatio: 0,
+                      widthRatio: 0.8,
+                      scale: 1,
+                      scaleX: 1,
+                      scaleY: 1,
+                      rotation: 0,
+                      opacity: 1,
+                    })
+                  }
+                >
+                  {captionScalarRow(
+                    tt('水平位置 (%)', 'Horizontal (%)'),
+                    capOffsetXPct,
+                    -100,
+                    100,
+                    0.5,
+                    (v) => commitCaptionLayout({ offsetXRatio: Number((v / 100).toFixed(4)) }),
+                    { defaultValue: 0, formatVal: (v) => `${v.toFixed(1)}%` },
+                  )}
+                  {captionScalarRow(
+                    tt('垂直位置 (%)', 'Vertical (%)'),
+                    capOffsetYPct,
+                    -100,
+                    100,
+                    0.5,
+                    (v) => commitCaptionLayout({ offsetYRatio: Number((v / 100).toFixed(4)) }),
+                    { defaultValue: 0, formatVal: (v) => `${v.toFixed(1)}%` },
+                  )}
+                  {captionScalarRow(
+                    tt('水平拉伸 (%)', 'Width Scale (%)'),
+                    Math.round(capScaleX * 100),
+                    20,
+                    400,
+                    1,
+                    (v) => commitCaptionLayout({ scaleX: Number((v / 100).toFixed(4)) }),
+                    { defaultValue: 100, formatVal: (v) => `${Math.round(v)}%` },
+                  )}
+                  {captionScalarRow(
+                    tt('垂直拉伸 (%)', 'Height Scale (%)'),
+                    Math.round(capScaleY * 100),
+                    20,
+                    400,
+                    1,
+                    (v) => commitCaptionLayout({ scaleY: Number((v / 100).toFixed(4)) }),
+                    { defaultValue: 100, formatVal: (v) => `${Math.round(v)}%` },
+                  )}
+                  {captionScalarRow(
+                    tt('旋转 (°)', 'Rotation (°)'),
+                    capRotation,
+                    -180,
+                    180,
+                    0.5,
+                    (v) => commitCaptionLayout({ rotation: v }),
+                    { defaultValue: 0, formatVal: (v) => `${v.toFixed(1)}°` },
+                  )}
+                  {captionScalarRow(
+                    tt('最大行宽 (%)', 'Max Width (%)'),
+                    capWidthPct,
+                    20,
+                    98,
+                    1,
+                    (v) => commitCaptionLayout({ widthRatio: Number((v / 100).toFixed(4)) }),
+                    { defaultValue: 80, formatVal: (v) => `${Math.round(v)}%` },
+                  )}
+                  {captionScalarRow(
+                    tt('不透明度 (%)', 'Opacity (%)'),
+                    capOpacityPct,
+                    0,
+                    100,
+                    1,
+                    (v) => commitCaptionLayout({ opacity: Number((v / 100).toFixed(4)) }),
+                    { defaultValue: 100, formatVal: (v) => `${Math.round(v)}%` },
+                  )}
+                </InspectorSection>
+              </div>
+            )}
+          </div>
+        </aside>
+
+        <FontPickerModal
+          open={captionFontPickerOpen}
+          value={capFontFamily}
+          fontAssetId={capOverride.fontAssetId ?? null}
+          decodeBaseUrl={decodeBaseUrl}
+          decodeToken={decodeToken}
+          onSelect={(choice) => {
+            commitCaptionStyle({
+              fontFamily: choice.fontFamily,
+              fontAssetId: choice.fontAssetId ?? null,
+            });
+            setCaptionFontPickerOpen(false);
+          }}
+          onClose={() => setCaptionFontPickerOpen(false)}
+        />
+      </>
+    );
+  }
 
   if (!primaryItem) {
     const curRatio = formatAspectLabel(timeline.width, timeline.height);
@@ -2852,26 +3308,73 @@ export function InspectorPanel({
                   <Trash2 size={12} />
                 </button>
               </div>
-              {def?.props
-                .filter((p) => p.kind !== 'color')
-                .map((prop) => {
-                  const rawVal = fx.overrides?.[prop.key];
-                  const curVal = typeof rawVal === 'number' ? rawVal : prop.default;
+              {def?.props.map((prop) => {
+                if (prop.kind === 'color') {
+                  const defaultHex = rgbArrayToHex(prop.default, [1, 1, 1]);
+                  const curHex = rgbArrayToHex(fx.overrides?.[prop.key], prop.default);
+                  const isDefault = curHex.toLowerCase() === defaultHex.toLowerCase();
                   return (
-                    <div key={prop.key}>
-                      {scalarRow(
-                        tCatalog(prop.label, locale),
-                        curVal,
-                        prop.min,
-                        prop.max,
-                        prop.step ?? 0.01,
-                        (nextVal) =>
-                          void onUpdateEffect(primaryItem.id, fx.id, { [prop.key]: nextVal }),
-                        { defaultValue: prop.default },
-                      )}
+                    <div
+                      key={prop.key}
+                      className="zrjd-slider-head"
+                      style={{ alignItems: 'center', marginTop: 4 }}
+                    >
+                      <span>{tCatalog(prop.label, locale)}</span>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                        <label
+                          className="zrjd-insp-color-chip"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="color"
+                            aria-label={tCatalog(prop.label, locale)}
+                            disabled={controlsDisabled}
+                            value={curHex}
+                            onChange={(e) => {
+                              const rgb = hexToRgbArray(e.target.value);
+                              if (rgb) void onUpdateEffect(primaryItem.id, fx.id, { [prop.key]: rgb });
+                            }}
+                          />
+                          <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
+                            {curHex.toUpperCase()}
+                          </span>
+                        </label>
+                        <button
+                          type="button"
+                          className="zrjd-mini-btn"
+                          disabled={controlsDisabled || isDefault}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void onUpdateEffect(primaryItem.id, fx.id, {
+                              [prop.key]: [...prop.default],
+                            });
+                          }}
+                          title={tt('恢复默认颜色', 'Reset Color')}
+                          aria-label={tt('恢复默认颜色', 'Reset Color')}
+                        >
+                          <RotateCcw size={11} />
+                        </button>
+                      </div>
                     </div>
                   );
-                })}
+                }
+                const rawVal = fx.overrides?.[prop.key];
+                const curVal = typeof rawVal === 'number' ? rawVal : prop.default;
+                return (
+                  <div key={prop.key}>
+                    {scalarRow(
+                      tCatalog(prop.label, locale),
+                      curVal,
+                      prop.min,
+                      prop.max,
+                      prop.step ?? 0.01,
+                      (nextVal) =>
+                        void onUpdateEffect(primaryItem.id, fx.id, { [prop.key]: nextVal }),
+                      { defaultValue: prop.default },
+                    )}
+                  </div>
+                );
+              })}
             </div>
           );
         })

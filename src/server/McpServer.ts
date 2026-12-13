@@ -23,6 +23,7 @@ export interface DiscoveryInfo {
   readonly endpoint: string;
   readonly token: string;
   readonly startedAt: string;
+  readonly editorBaseUrl?: string;
 }
 
 export interface HttpMcpServerOptions {
@@ -33,6 +34,7 @@ export interface HttpMcpServerOptions {
   readonly appVersion?: string;
   readonly owner?: SessionOwner;
   readonly role?: 'desktop-primary' | 'headless';
+  readonly editorBaseUrl?: string;
 }
 
 export interface HttpMcpServerHandle {
@@ -64,7 +66,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.1.5';
+  return '0.1.7';
 }
 
 function toStructuredObject(value: unknown): Record<string, unknown> {
@@ -395,6 +397,7 @@ export async function startHttpMcpServer(
         endpoint,
         token,
         startedAt: new Date().toISOString(),
+        ...(options.editorBaseUrl ? { editorBaseUrl: options.editorBaseUrl } : {}),
       };
       await atomicWriteFile(discoveryPath, JSON.stringify(discovery, null, 2));
       wroteDiscovery = true;

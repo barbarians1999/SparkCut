@@ -429,11 +429,21 @@ function paginateWords(
   return pages;
 }
 
-function activePageAtMs(pages: readonly CaptionPage[], ms: number): CaptionPage | null {
+function activePageAtMs(
+  pages: readonly CaptionPage[],
+  ms: number,
+  pacing: 'word' | 'phrase' = 'phrase',
+): CaptionPage | null {
   for (let i = pages.length - 1; i >= 0; i -= 1) {
     const p = pages[i]!;
     if (ms >= p.start) {
-      const until = pages[i + 1]?.start ?? p.end + LINGER_MS;
+      if (pacing === 'word' && p.end > p.start) {
+        const until = pages[i + 1] ? Math.min(pages[i + 1]!.start, p.end) : p.end;
+        return ms < until ? p : null;
+      }
+      const until = pages[i + 1]
+        ? Math.min(pages[i + 1]!.start, p.end + LINGER_MS)
+        : p.end + LINGER_MS;
       return ms < until ? p : null;
     }
   }
@@ -493,7 +503,7 @@ function buildPlannedCaptionOverlay(
       if (entry.visible === false) continue;
       const words = resolveLaneWords(captions, items, timeline.fps, entry);
       const pages = paginateWords(words, captions.pacing, maxPerPage);
-      const hit = activePageAtMs(pages, timelineMs);
+      const hit = activePageAtMs(pages, timelineMs, captions.pacing);
       if (hit) activePages.push(hit);
     }
   } else {
@@ -518,7 +528,7 @@ function buildPlannedCaptionOverlay(
       );
     }
     const pages = paginateWords(words, captions.pacing, maxPerPage, breakBefore);
-    const hit = activePageAtMs(pages, timelineMs);
+    const hit = activePageAtMs(pages, timelineMs, captions.pacing);
     if (hit) activePages.push(hit);
   }
 

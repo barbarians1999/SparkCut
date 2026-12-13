@@ -989,10 +989,15 @@ export class HeadlessExportRunner {
       childEnv.ZRJD_SIMULATE_GPU_FAILURE = '1';
     }
 
+    const profileDir = path.join(path.dirname(jobPath), 'electron-profile');
+    const userDataArg = `--user-data-dir=${profileDir}`;
     const args = packaged
-      ? ['--headless-export', '--job', jobPath]
-      : [findElectronMainEntry(), '--headless-export', '--job', jobPath];
+      ? [userDataArg, '--headless-export', '--job', jobPath]
+      : [findElectronMainEntry(), userDataArg, '--headless-export', '--job', jobPath];
     const spawnCwd = packaged ? path.dirname(electronBin) : resolveAppRoot();
+    const cleanupProfile = () => {
+      void rm(profileDir, { recursive: true, force: true }).catch(() => {});
+    };
 
     return new Promise<HeadlessExportResult>((resolve, reject) => {
       const startedMs = Date.now();
@@ -1033,6 +1038,7 @@ export class HeadlessExportRunner {
         if (pollTimer) clearInterval(pollTimer);
         killProcessTree(child);
         this.activeProcs.delete(job.jobId);
+        cleanupProfile();
         reject(new Error(`离线渲染任务 ${job.jobId} 超时 (${Math.round(timeoutMs / 1000)}s)。\n${stderr.slice(-1000)}`));
       }, timeoutMs);
       timer.unref?.();
@@ -1041,6 +1047,7 @@ export class HeadlessExportRunner {
         clearTimeout(timer);
         if (pollTimer) clearInterval(pollTimer);
         this.activeProcs.delete(job.jobId);
+        cleanupProfile();
         reject(err);
       });
 
@@ -1048,6 +1055,7 @@ export class HeadlessExportRunner {
         clearTimeout(timer);
         if (pollTimer) clearInterval(pollTimer);
         this.activeProcs.delete(job.jobId);
+        cleanupProfile();
         try {
           if (existsSync(job.resultPath)) {
             const raw = await readFile(job.resultPath, 'utf8');

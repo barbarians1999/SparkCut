@@ -50,6 +50,7 @@ import {
   trackKindOf,
 } from '../core/schema';
 import type {
+  CaptionsData,
   ClipEffect,
   Marker,
   MediaAsset,
@@ -110,7 +111,19 @@ import {
   type ExportHwPolicy,
   type ExportResolution,
 } from './HeadlessExportRunner';
-import { searchToolCatalog } from './toolCatalog';
+import { ALL_MCP_TOOLS, searchToolCatalog } from './toolCatalog';
+
+const KNOWN_TOOL_NAMES = new Set<string>([
+  ...ALL_MCP_TOOLS.map((t) => t.name),
+  'openchatcut_status',
+  'manage_captions',
+]);
+
+const LEGACY_TOOL_HINTS: Record<string, string> = {
+  list_library_assets: 'browse_library',
+  list_audio_assets: 'browse_library',
+  search_assets: 'browse_library',
+};
 
 function readPackageVersion(): string {
   const candidates = [
@@ -127,7 +140,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.1.5';
+  return '0.1.7';
 }
 
 export interface ProjectCommittedEvent {
@@ -231,7 +244,8 @@ export class SessionEngine {
   readonly exportRunner: HeadlessExportRunner;
   private readonly onProjectCommitted?: (event: ProjectCommittedEvent) => void;
   private readonly onAssetsImported?: (event: AssetsImportedEvent) => void;
-  private readonly editorBaseUrl: string;
+  private editorBaseUrl: string;
+  private editorBaseUrlExplicit: boolean;
   private readonly allowUnattendedExport: boolean;
   private readonly sessionHeartbeatTimeoutMs: number;
   private activeProjectId: string | null = null;
@@ -248,7 +262,8 @@ export class SessionEngine {
     this.cacheDir = resolveRebuildableCacheRoot(options.cacheDir, this.dataDir);
     this.onProjectCommitted = options.onProjectCommitted;
     this.onAssetsImported = options.onAssetsImported;
-    this.editorBaseUrl = options.editorBaseUrl ?? 'http://127.0.0.1:5199';
+    this.editorBaseUrlExplicit = typeof options.editorBaseUrl === 'string' && options.editorBaseUrl.trim().length > 0;
+    this.editorBaseUrl = (options.editorBaseUrl ?? 'http://127.0.0.1:5199').replace(/\/+$/, '');
     this.allowUnattendedExport =
       options.allowUnattendedExport ?? process.env.ZRJD_ALLOW_MCP_EXPORT === '1';
     const envTimeout = Number(process.env.ZRJD_SESSION_HEARTBEAT_TIMEOUT_MS);
@@ -349,9 +364,45 @@ export class SessionEngine {
     return this.activeProjectId;
   }
 
+  setEditorBaseUrl(baseUrl: string): void {
+    const trimmed = baseUrl.trim().replace(/\/+$/, '');
+    if (!trimmed) return;
+    this.editorBaseUrl = trimmed;
+    this.editorBaseUrlExplicit = true;
+  }
+
+  private resolveEffectiveEditorBaseUrl(explicitOverride?: string): string {
+    if (explicitOverride && explicitOverride.trim()) {
+      return explicitOverride.trim().replace(/\/+$/, '');
+    }
+    if (this.editorBaseUrlExplicit) {
+      return this.editorBaseUrl;
+    }
+    try {
+      const discoveryPath = path.join(this.dataDir, 'discovery.json');
+      if (existsSync(discoveryPath)) {
+        const parsed = JSON.parse(readFileSync(discoveryPath, 'utf8')) as {
+          pid?: number;
+          editorBaseUrl?: string;
+        };
+        if (
+          typeof parsed.pid === 'number' &&
+          isPidAlive(parsed.pid) &&
+          typeof parsed.editorBaseUrl === 'string' &&
+          parsed.editorBaseUrl.trim()
+        ) {
+          return parsed.editorBaseUrl.trim().replace(/\/+$/, '');
+        }
+      }
+    } catch {
+      // ignore invalid/unreadable discovery.json and fall back to default
+    }
+    return this.editorBaseUrl;
+  }
+
   getEditorUrl(projectId?: string, baseUrl?: string): string {
     const pid = projectId ?? this.activeProjectId ?? '';
-    const base = (baseUrl ?? this.editorBaseUrl).replace(/\/+$/, '');
+    const base = this.resolveEffectiveEditorBaseUrl(baseUrl);
     return pid ? `${base}/#/editor/${encodeURIComponent(pid)}` : `${base}/`;
   }
 
@@ -1957,26 +2008,47 @@ export class SessionEngine {
       const pid = await this.resolveProjectIdByRef(typeof args.projectId === 'string' ? args.projectId : undefined);
       const doc = await this.loadWorkingOrDiskDoc(pid, typeof args.editSessionId === 'string' ? args.editSessionId : undefined);
       const timeline = resolveTimelineByIdOrPrefix(doc, typeof args.timelineId === 'string' ? args.timelineId : undefined);
+      const enrichCaptionsForRead = (caps: CaptionsData | null, timelineHeight: number) => {
+        if (!caps) return null;
+        const rawSize = caps.styleOverride?.fontSize;
+        const computedPx =
+          typeof rawSize === 'number' && Number.isFinite(rawSize) && rawSize > 0
+            ? Math.round((rawSize > 2 ? rawSize : rawSize * Math.max(1, timelineHeight)) * 100) / 100
+            : null;
+        const style: Record<string, unknown> = {
+          ...(caps.styleOverride ?? {}),
+          ...(computedPx !== null ? { fontSizePx: computedPx, sizePx: computedPx } : {}),
+        };
+        return {
+          ...caps,
+          style,
+        };
+      };
       if (args.list === true) {
         const capTracks = timeline.trackOrder
           .filter((id) => trackKindOf(timeline, id) === 'caption')
           .map((id) => ({
             id,
             name: timeline.tracks[id]?.name ?? id,
-            captions: timeline.tracks[id]?.captions ?? timeline.captions ?? null,
+            captions: enrichCaptionsForRead(timeline.tracks[id]?.captions ?? timeline.captions ?? null, timeline.height),
           }));
         return { ok: true, captionsHidden: timeline.captionsHidden === true, tracks: capTracks };
       }
       const capTrackId = typeof args.captionTrackId === 'string'
         ? resolveTrackId(timeline, args.captionTrackId, 'caption')
         : timeline.trackOrder.find((id) => trackKindOf(timeline, id) === 'caption');
-      const caps = capTrackId ? (timeline.tracks[capTrackId]?.captions ?? timeline.captions ?? null) : null;
+      const rawCaps = capTrackId ? (timeline.tracks[capTrackId]?.captions ?? timeline.captions ?? null) : null;
+      const enriched = enrichCaptionsForRead(rawCaps, timeline.height);
+      const fontSizePx =
+        enriched && typeof enriched.style?.fontSizePx === 'number' ? enriched.style.fontSizePx : null;
       const words = capTrackId ? collectCaptionWords(timeline, capTrackId) : [];
       return {
         ok: true,
         captionTrackId: capTrackId,
         captionsHidden: timeline.captionsHidden === true,
-        captions: caps,
+        captions: enriched,
+        style: enriched?.style ?? {},
+        fontSizePx,
         cues: words.map((w, index) => ({
           cueId: w.id ?? `cue-${index}`,
           index,
@@ -2383,6 +2455,16 @@ export class SessionEngine {
       const doc = await this.loadWorkingOrDiskDoc(pid, typeof args.editSessionId === 'string' ? args.editSessionId : undefined);
       const timeline = resolveTimelineByIdOrPrefix(doc, typeof args.timelineId === 'string' ? args.timelineId : undefined);
       return this.handleApplyScriptRoughCut(doc, timeline, args, false);
+    }
+
+    if (!KNOWN_TOOL_NAMES.has(name)) {
+      const hinted = LEGACY_TOOL_HINTS[name];
+      if (hinted) {
+        throw new Error(
+          `未知或未注册的工具 "${name}"（2.0 已更名为 "${hinted}"，可使用 ToolSearch 或 scut tools 查询可用工具）。`,
+        );
+      }
+      throw new Error(`未知或未注册的工具 "${name}"。请使用 ToolSearch 或 scut tools 查看可用工具列表。`);
     }
 
     // 5. Mutations (must hold editSessionId or autoCommit: true)
@@ -4045,13 +4127,18 @@ export class SessionEngine {
       case 'list': {
         return {
           ok: true,
-          tracks: timeline.trackOrder.map((id, order) => ({
-            id,
-            order,
-            kind: trackKindOf(timeline, id),
-            ...timeline.tracks[id],
-            itemCount: Object.values(timeline.items).filter((it) => it.track === id).length,
-          })),
+          tracks: timeline.trackOrder.map((id, order) => {
+            const kind = trackKindOf(timeline, id);
+            return {
+              id,
+              alias: id,
+              order,
+              kind,
+              type: kind,
+              ...timeline.tracks[id],
+              itemCount: Object.values(timeline.items).filter((it) => it.track === id).length,
+            };
+          }),
         };
       }
       case 'create': {
@@ -4086,10 +4173,22 @@ export class SessionEngine {
             timeline.interaction = { ...(timeline.interaction ?? {}), mainTrackId: id };
           }
           if (kind === 'video') {
-            const firstAudioIdx = timeline.trackOrder.findIndex((tid) => trackKindOf(timeline, tid) === 'audio');
-            const firstCapIdx = timeline.trackOrder.findIndex((tid) => trackKindOf(timeline, tid) === 'caption');
-            if (firstAudioIdx >= 0) timeline.trackOrder.splice(firstAudioIdx, 0, id);
-            else timeline.trackOrder.splice(firstCapIdx >= 0 ? firstCapIdx + 1 : 0, 0, id);
+            const firstVideoIdx = timeline.trackOrder.findIndex((tid) => trackKindOf(timeline, tid) === 'video');
+            if (firstVideoIdx >= 0) {
+              timeline.trackOrder.splice(firstVideoIdx, 0, id);
+            } else {
+              let lastCapIdx = -1;
+              for (let idx = timeline.trackOrder.length - 1; idx >= 0; idx -= 1) {
+                if (trackKindOf(timeline, timeline.trackOrder[idx]!) === 'caption') {
+                  lastCapIdx = idx;
+                  break;
+                }
+              }
+              const firstAudioIdx = timeline.trackOrder.findIndex((tid) => trackKindOf(timeline, tid) === 'audio');
+              if (lastCapIdx >= 0) timeline.trackOrder.splice(lastCapIdx + 1, 0, id);
+              else if (firstAudioIdx >= 0) timeline.trackOrder.splice(firstAudioIdx, 0, id);
+              else timeline.trackOrder.unshift(id);
+            }
           } else if (kind === 'caption') {
             timeline.trackOrder.unshift(id);
           } else {
@@ -5201,12 +5300,19 @@ export class SessionEngine {
       deleted.push({ type: target.kind, itemId: target.id });
     }
 
+    const addedItemIds = added.map((entry) => {
+      if (isRecord(entry.item) && typeof entry.item.id === 'string') return entry.item.id;
+      if (isRecord(entry.transition) && typeof entry.transition.id === 'string') return entry.transition.id;
+      if (isRecord(entry.effect) && typeof entry.effect.id === 'string') return entry.effect.id;
+      if (typeof entry.targetItemId === 'string') return entry.targetItemId;
+      return '';
+    });
     const normalized = normalizeTimelineDoc(draftTl);
     if (args.validateOnly === true) {
-      return { ok: true, validateOnly: true, added, updated, deleted };
+      return { ok: true, validateOnly: true, added, addedItemIds, updated, deleted };
     }
     doc.timelines[timeline.id] = normalized;
-    return { ok: true, added, updated, deleted };
+    return { ok: true, added, addedItemIds, updated, deleted };
   }
 
   private buildAddedTimelineItem(

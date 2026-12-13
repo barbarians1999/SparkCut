@@ -9,6 +9,7 @@ import {
 } from 'react';
 import { coerceKeyframeValue, upsertKeyframe } from '../../../core/keyframes';
 import type {
+  CaptionLayout,
   ClipTransform,
   FlexCrop,
   ItemKeyframes,
@@ -25,6 +26,7 @@ import {
   hitTestCompositionItems,
   inverseMatrixPoint,
   measureItemBaseRect,
+  pointInQuad,
   projectMatrixPoint,
   visibleSelectableItems,
   type ActiveCaptionHit,
@@ -80,6 +82,27 @@ interface GestureState {
   latestPatch: Record<string, unknown> | null;
 }
 
+interface CaptionGestureState {
+  pointerId: number;
+  mode: 'move' | 'scale' | 'rotate';
+  handle?: ScaleHandleId;
+  trackId: string;
+  startClient: PreviewPoint;
+  startComp: PreviewPoint;
+  startCenter: PreviewPoint;
+  startCorners: readonly [PreviewPoint, PreviewPoint, PreviewPoint, PreviewPoint];
+  verticalAnchor: 'top' | 'middle' | 'bottom';
+  startLayout: CaptionLayout;
+  startOffsetXRatio: number;
+  startOffsetYRatio: number;
+  startScaleX: number;
+  startScaleY: number;
+  startRotation: number;
+  otherLayerBoxes: PreviewRect[];
+  moved: boolean;
+  latestLayout: CaptionLayout | null;
+}
+
 export interface PreviewTransformOverlayProps {
   project: ProjectDoc;
   timeline: TimelineDoc;
@@ -97,6 +120,8 @@ export interface PreviewTransformOverlayProps {
   onPausePlayback: () => void;
   onLiveOverrideChange: (itemId: string, override: LiveItemOverride | null) => void;
   onCommitItemPatch?: (itemId: string, patch: Record<string, unknown>) => Promise<void>;
+  onLiveCaptionLayoutChange?: (trackId: string, layout: CaptionLayout | null) => void;
+  onCommitCaptionLayout?: (trackId: string, layoutPatch: Partial<CaptionLayout>) => Promise<void>;
   onOpenInlineTextEdit?: (
     target:
       | { kind: 'text'; itemId: string }
@@ -130,15 +155,6 @@ const HANDLE_KEYS: readonly ScaleHandleId[] = ['nw', 'n', 'ne', 'e', 'se', 's', 
 const DRAG_THRESHOLD_PX = 3;
 const SNAP_THRESHOLD_CSS_PX = 8;
 const DOUBLE_CLICK_MS = 340;
-
-function pointInRect(pt: PreviewPoint, rect: PreviewRect): boolean {
-  return (
-    pt.x >= rect.x &&
-    pt.x <= rect.x + rect.width &&
-    pt.y >= rect.y &&
-    pt.y <= rect.y + rect.height
-  );
-}
 
 function buildTransformOrKeyframeOverride(
   item: TimelineItem,
@@ -191,6 +207,8 @@ export function PreviewTransformOverlay({
   onPausePlayback,
   onLiveOverrideChange,
   onCommitItemPatch,
+  onLiveCaptionLayoutChange,
+  onCommitCaptionLayout,
   onOpenInlineTextEdit,
   onRequestAlphaHitTest,
   onRequestOverlapMenu,
@@ -198,6 +216,7 @@ export function PreviewTransformOverlay({
   const { tt } = useT();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const gestureRef = useRef<GestureState | null>(null);
+  const captionGestureRef = useRef<CaptionGestureState | null>(null);
   const cycleRef = useRef<{ point: PreviewPoint; ids: string[]; index: number } | null>(null);
   const lastClickRef = useRef<{ targetKey: string; at: number } | null>(null);
 
@@ -242,15 +261,36 @@ export function PreviewTransformOverlay({
     return computeItemGeometry(project, timeline, item, playheadFrame, false);
   }, [isPlaying, playheadFrame, project, selectedItemId, timeline]);
 
-  const selectedCaptionGeom = useMemo(() => {
+  const selectedCaptionHit: ActiveCaptionHit | null = useMemo(() => {
     if (isPlaying || !selectedCueId) return null;
     const hit = findActiveCaptionAtFrame(project, timeline, playheadFrame);
     if (!hit) return null;
     const cue = hit.captions.words?.[hit.cueIndex];
     const cueId = cue?.id ?? `cue-idx-${hit.cueIndex}`;
-    if (cueId !== selectedCueId) return null;
-    return hit.rect;
+    if (cueId !== selectedCueId && !hit.pageCueIds.includes(selectedCueId)) return null;
+    return hit;
   }, [isPlaying, playheadFrame, project, selectedCueId, timeline]);
+
+  const captionRotateHandle = useMemo(() => {
+    if (!selectedCaptionHit || cropMode) return null;
+    const topMid = selectedCaptionHit.handles.n;
+    const dx = topMid.x - selectedCaptionHit.center.x;
+    const dy = topMid.y - selectedCaptionHit.center.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const scale =
+      displaySize.width > 0 && displaySize.height > 0
+        ? Math.min(displaySize.width / timeline.width, displaySize.height / timeline.height) *
+          Math.max(0.25, viewportScale)
+        : Math.max(0.25, viewportScale);
+    const offsetComp = scale > 0 ? 28 / scale : 28;
+    return {
+      stem: topMid,
+      handle: {
+        x: topMid.x + (dx / len) * offsetComp,
+        y: topMid.y + (dy / len) * offsetComp,
+      },
+    };
+  }, [cropMode, displaySize.height, displaySize.width, selectedCaptionHit, timeline.height, timeline.width, viewportScale]);
 
   const rotateHandle = useMemo(() => {
     if (!selectedGeom || cropMode) return null;
@@ -480,14 +520,151 @@ export function PreviewTransformOverlay({
     [onCommitItemPatch, onLiveOverrideChange],
   );
 
+  const finishCaptionGesture = useCallback(
+    (commit: boolean) => {
+      const cg = captionGestureRef.current;
+      if (!cg) return;
+      captionGestureRef.current = null;
+      setSnapGuides([]);
+      setDragHud(null);
+      if (commit && cg.moved && cg.latestLayout && onCommitCaptionLayout) {
+        const trackId = cg.trackId;
+        const layout = cg.latestLayout;
+        void onCommitCaptionLayout(trackId, layout).finally(() => {
+          onLiveCaptionLayoutChange?.(trackId, null);
+        });
+      } else {
+        onLiveCaptionLayoutChange?.(cg.trackId, null);
+      }
+    },
+    [onCommitCaptionLayout, onLiveCaptionLayoutChange],
+  );
+
   useEffect(() => {
     return () => {
       if (gestureRef.current) {
         onLiveOverrideChange(gestureRef.current.item.id, null);
         gestureRef.current = null;
       }
+      if (captionGestureRef.current) {
+        onLiveCaptionLayoutChange?.(captionGestureRef.current.trackId, null);
+        captionGestureRef.current = null;
+      }
     };
-  }, [onLiveOverrideChange]);
+  }, [onLiveCaptionLayoutChange, onLiveOverrideChange]);
+
+  const applyCaptionGestureMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const cg = captionGestureRef.current;
+      const root = rootRef.current;
+      if (!cg || !root || cg.pointerId !== event.pointerId) return;
+
+      const cssDx = event.clientX - cg.startClient.x;
+      const cssDy = event.clientY - cg.startClient.y;
+      if (!cg.moved && Math.hypot(cssDx, cssDy) < DRAG_THRESHOLD_PX) return;
+      cg.moved = true;
+
+      const rect = root.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const currentComp = clientToCompositionPoint(event.clientX, event.clientY, rect, timeline);
+      const W = Math.max(1, timeline.width);
+      const H = Math.max(1, timeline.height);
+      const round4 = (n: number) => Math.round(n * 10000) / 10000;
+      const clampScale = (n: number) => Math.max(0.2, Math.min(4, round4(n)));
+
+      if (cg.mode === 'move') {
+        const rawDxComp = (cssDx / rect.width) * W;
+        const rawDyComp = (cssDy / rect.height) * H;
+        const snapped = event.altKey
+          ? { dxComp: rawDxComp, dyComp: rawDyComp, guides: [] }
+          : computeSnap(rawDxComp, rawDyComp, cg.startCorners, cg.otherLayerBoxes, rect);
+
+        const nextOffsetXRatio = round4(
+          Math.max(-1, Math.min(1, cg.startOffsetXRatio + snapped.dxComp / W)),
+        );
+        const signedDy = cg.verticalAnchor === 'bottom' ? -snapped.dyComp : snapped.dyComp;
+        const nextOffsetYRatio = round4(
+          Math.max(-1, Math.min(1, cg.startOffsetYRatio + signedDy / H)),
+        );
+        const nextLayout: CaptionLayout = {
+          ...cg.startLayout,
+          offsetXRatio: nextOffsetXRatio,
+          offsetYRatio: nextOffsetYRatio,
+        };
+        cg.latestLayout = nextLayout;
+        setSnapGuides(snapped.guides);
+        setDragHud(`X ${(nextOffsetXRatio * 100).toFixed(1)}% · Y ${(nextOffsetYRatio * 100).toFixed(1)}%`);
+        onLiveCaptionLayoutChange?.(cg.trackId, nextLayout);
+        return;
+      }
+
+      if (cg.mode === 'rotate') {
+        const a0 = Math.atan2(cg.startComp.y - cg.startCenter.y, cg.startComp.x - cg.startCenter.x);
+        const a1 = Math.atan2(currentComp.y - cg.startCenter.y, currentComp.x - cg.startCenter.x);
+        const degDelta = ((a1 - a0) * 180) / Math.PI;
+        let nextRot = cg.startRotation + degDelta;
+        if (event.shiftKey) {
+          nextRot = Math.round(nextRot / 15) * 15;
+        }
+        nextRot = Math.round(nextRot * 10) / 10;
+        const nextLayout: CaptionLayout = {
+          ...cg.startLayout,
+          rotation: nextRot,
+        };
+        cg.latestLayout = nextLayout;
+        setDragHud(`${Math.round(nextRot)}°`);
+        onLiveCaptionLayoutChange?.(cg.trackId, nextLayout);
+        return;
+      }
+
+      if (cg.mode === 'scale' && cg.handle) {
+        const handle = cg.handle;
+        const isCorner =
+          handle === 'nw' || handle === 'ne' || handle === 'se' || handle === 'sw';
+        if (isCorner) {
+          const d0 = Math.hypot(cg.startComp.x - cg.startCenter.x, cg.startComp.y - cg.startCenter.y);
+          const d1 = Math.hypot(currentComp.x - cg.startCenter.x, currentComp.y - cg.startCenter.y);
+          const factor = d0 > 1e-3 ? Math.max(0.1, d1 / d0) : 1;
+          const nextSX = clampScale(cg.startScaleX * factor);
+          const nextSY = clampScale(cg.startScaleY * factor);
+          const nextLayout: CaptionLayout = {
+            ...cg.startLayout,
+            scale: Math.abs(nextSX - nextSY) < 1e-3 ? nextSX : cg.startLayout.scale ?? nextSX,
+            scaleX: nextSX,
+            scaleY: nextSY,
+          };
+          cg.latestLayout = nextLayout;
+          setDragHud(`${Math.round(nextSX * 100)}%`);
+          onLiveCaptionLayoutChange?.(cg.trackId, nextLayout);
+        } else {
+          const rad = (cg.startRotation * Math.PI) / 180;
+          const isHoriz = handle === 'e' || handle === 'w';
+          const axis = isHoriz
+            ? { x: Math.cos(rad), y: Math.sin(rad) }
+            : { x: -Math.sin(rad), y: Math.cos(rad) };
+          const p0 =
+            (cg.startComp.x - cg.startCenter.x) * axis.x +
+            (cg.startComp.y - cg.startCenter.y) * axis.y;
+          const p1 =
+            (currentComp.x - cg.startCenter.x) * axis.x +
+            (currentComp.y - cg.startCenter.y) * axis.y;
+          const factor = Math.abs(p0) > 1e-3 ? Math.max(0.1, Math.abs(p1) / Math.abs(p0)) : 1;
+          const nextSX = isHoriz ? clampScale(cg.startScaleX * factor) : cg.startScaleX;
+          const nextSY = isHoriz ? cg.startScaleY : clampScale(cg.startScaleY * factor);
+          const nextLayout: CaptionLayout = {
+            ...cg.startLayout,
+            scaleX: nextSX,
+            scaleY: nextSY,
+          };
+          cg.latestLayout = nextLayout;
+          const pctVal = Math.round((isHoriz ? nextSX : nextSY) * 100);
+          setDragHud(isHoriz ? `W ${pctVal}%` : `H ${pctVal}%`);
+          onLiveCaptionLayoutChange?.(cg.trackId, nextLayout);
+        }
+      }
+    },
+    [computeSnap, onLiveCaptionLayoutChange, timeline],
+  );
 
   const applyGestureMove = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -695,7 +872,7 @@ export function PreviewTransformOverlay({
       const editableHit = topEditableHit ?? fallbackSelectedHit;
       const captionHit = findActiveCaptionAtFrame(project, timeline, playheadFrame, compPt);
 
-      if (captionHit && pointInRect(compPt, captionHit.rect)) {
+      if (captionHit && pointInQuad(compPt, captionHit.corners)) {
         if (!editableHit || (topEditableHit && hits.indexOf(topEditableHit) > 0)) {
           onOpenInlineTextEdit({ kind: 'caption', hit: captionHit });
           return true;
@@ -724,8 +901,88 @@ export function PreviewTransformOverlay({
     ],
   );
 
+  const collectSnapBoxes = useCallback(
+    (excludeItemId?: string): PreviewRect[] => {
+      const boxes: PreviewRect[] = [];
+      for (const other of visibleSelectableItems(timeline, playheadFrame)) {
+        if (excludeItemId && other.id === excludeItemId) continue;
+        const g = computeItemGeometry(project, timeline, other, playheadFrame, false);
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const c of g.corners) {
+          if (c.x < minX) minX = c.x;
+          if (c.x > maxX) maxX = c.x;
+          if (c.y < minY) minY = c.y;
+          if (c.y > maxY) maxY = c.y;
+        }
+        const box = { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+        if (
+          Math.abs(box.x) < 1 &&
+          Math.abs(box.y) < 1 &&
+          Math.abs(box.width - timeline.width) < 1 &&
+          Math.abs(box.height - timeline.height) < 1
+        ) {
+          continue;
+        }
+        boxes.push(box);
+      }
+      return boxes;
+    },
+    [playheadFrame, project, timeline],
+  );
+
+  const beginCaptionGesture = (
+    event: ReactPointerEvent<HTMLDivElement>,
+    compPt: PreviewPoint,
+    hit: ActiveCaptionHit,
+    mode: CaptionGestureState['mode'],
+    handle?: ScaleHandleId,
+  ) => {
+    if (disabled || !onCommitCaptionLayout) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (isPlaying) onPausePlayback();
+    event.currentTarget.setPointerCapture(event.pointerId);
+
+    const existing = hit.captions.layout ?? {};
+    const startLayout: CaptionLayout = {
+      anchor: existing.anchor ?? hit.anchor,
+      offsetXRatio: existing.offsetXRatio ?? hit.offsetXRatio,
+      offsetYRatio: existing.offsetYRatio ?? hit.offsetYRatio,
+      widthRatio: existing.widthRatio ?? hit.widthRatio,
+      scale: existing.scale ?? 1,
+      scaleX: existing.scaleX ?? hit.scaleX,
+      scaleY: existing.scaleY ?? hit.scaleY,
+      rotation: existing.rotation ?? hit.rotationDeg,
+      opacity: existing.opacity ?? hit.opacity,
+    };
+
+    captionGestureRef.current = {
+      pointerId: event.pointerId,
+      mode,
+      handle,
+      trackId: hit.trackId,
+      startClient: { x: event.clientX, y: event.clientY },
+      startComp: compPt,
+      startCenter: hit.center,
+      startCorners: hit.corners,
+      verticalAnchor: hit.verticalAnchor,
+      startLayout,
+      startOffsetXRatio: startLayout.offsetXRatio ?? 0,
+      startOffsetYRatio: startLayout.offsetYRatio ?? 0,
+      startScaleX: startLayout.scaleX ?? startLayout.scale ?? 1,
+      startScaleY: startLayout.scaleY ?? startLayout.scale ?? 1,
+      startRotation: startLayout.rotation ?? 0,
+      otherLayerBoxes: mode === 'move' ? collectSnapBoxes() : [],
+      moved: false,
+      latestLayout: null,
+    };
+  };
+
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || gestureRef.current) return;
+    if (event.button !== 0 || gestureRef.current || captionGestureRef.current) return;
     onClearSubTarget?.();
     const root = rootRef.current;
     if (!root) return;
@@ -734,6 +991,28 @@ export function PreviewTransformOverlay({
 
     const compPt = clientToCompositionPoint(event.clientX, event.clientY, rect, timeline);
     const uiPt: PreviewPoint = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+
+    const captionHandleAttr =
+      event.target instanceof Element
+        ? event.target.closest<HTMLElement>('[data-preview-caption-handle]')?.dataset
+            .previewCaptionHandle
+        : undefined;
+    if (captionHandleAttr && selectedCaptionHit && !cropMode) {
+      if (captionHandleAttr === 'rotate') {
+        beginCaptionGesture(event, compPt, selectedCaptionHit, 'rotate');
+        return;
+      }
+      if (HANDLE_KEYS.includes(captionHandleAttr as ScaleHandleId)) {
+        beginCaptionGesture(
+          event,
+          compPt,
+          selectedCaptionHit,
+          'scale',
+          captionHandleAttr as ScaleHandleId,
+        );
+        return;
+      }
+    }
 
     const handleAttr =
       event.target instanceof Element
@@ -781,7 +1060,7 @@ export function PreviewTransformOverlay({
       );
       if (!hasForegroundOverlayHit) {
         const captionHit = findActiveCaptionAtFrame(project, timeline, playheadFrame, compPt);
-        if (captionHit && pointInRect(compPt, captionHit.rect)) {
+        if (captionHit && pointInQuad(compPt, captionHit.corners)) {
           const cueId =
             captionHit.captions.words?.[captionHit.cueIndex]?.id ??
             `cue-idx-${captionHit.cueIndex}`;
@@ -795,6 +1074,7 @@ export function PreviewTransformOverlay({
             onOpenInlineTextEdit?.({ kind: 'caption', hit: captionHit });
           } else {
             lastClickRef.current = { targetKey: capKey, at: now };
+            beginCaptionGesture(event, compPt, captionHit, 'move');
           }
           return;
         }
@@ -806,14 +1086,20 @@ export function PreviewTransformOverlay({
 
         // Check double-click on caption even when no item hit
         const captionHit = findActiveCaptionAtFrame(project, timeline, playheadFrame, compPt);
-        if (captionHit && pointInRect(compPt, captionHit.rect)) {
+        if (captionHit && pointInQuad(compPt, captionHit.corners)) {
+          const cueId =
+            captionHit.captions.words?.[captionHit.cueIndex]?.id ??
+            `cue-idx-${captionHit.cueIndex}`;
+          onSelectCue?.(cueId);
           const now = Date.now();
           const prev = lastClickRef.current;
-          if (prev && prev.targetKey === `cap:${captionHit.trackId}` && now - prev.at <= DOUBLE_CLICK_MS) {
+          const capKey = `cap:${captionHit.trackId}:${captionHit.cueIndex}`;
+          if (prev && prev.targetKey === capKey && now - prev.at <= DOUBLE_CLICK_MS) {
             lastClickRef.current = null;
             onOpenInlineTextEdit?.({ kind: 'caption', hit: captionHit });
           } else {
-            lastClickRef.current = { targetKey: `cap:${captionHit.trackId}`, at: now };
+            lastClickRef.current = { targetKey: capKey, at: now };
+            beginCaptionGesture(event, compPt, captionHit, 'move');
           }
         } else {
           lastClickRef.current = null;
@@ -914,6 +1200,20 @@ export function PreviewTransformOverlay({
   };
 
   const onPointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const cg = captionGestureRef.current;
+    if (cg && cg.pointerId === event.pointerId) {
+      applyCaptionGestureMove(event);
+      const moved = cg.moved;
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+      finishCaptionGesture(true);
+      if (moved) {
+        lastClickRef.current = null;
+      }
+      return;
+    }
+
     const g = gestureRef.current;
     if (!g || g.pointerId !== event.pointerId) return;
     applyGestureMove(event);
@@ -933,8 +1233,8 @@ export function PreviewTransformOverlay({
         const prev = lastClickRef.current;
         const captionHit = findActiveCaptionAtFrame(project, timeline, playheadFrame, compPt);
         const key =
-          captionHit && pointInRect(compPt, captionHit.rect) && item.kind !== 'text'
-            ? `cap:${captionHit.trackId}`
+          captionHit && pointInQuad(compPt, captionHit.corners) && item.kind !== 'text'
+            ? `cap:${captionHit.trackId}:${captionHit.cueIndex}`
             : `item:${item.id}`;
         if (prev && prev.targetKey === key && now - prev.at <= DOUBLE_CLICK_MS) {
           lastClickRef.current = null;
@@ -968,6 +1268,7 @@ export function PreviewTransformOverlay({
   });
 
   const handleInvScale = 1 / Math.max(0.25, viewportScale);
+  const activeHudGeom = selectedGeom ?? selectedCaptionHit;
 
   return (
     <div
@@ -982,12 +1283,22 @@ export function PreviewTransformOverlay({
         touchAction: 'none',
       }}
       onPointerDown={onPointerDown}
-      onPointerMove={applyGestureMove}
+      onPointerMove={(e) => {
+        if (captionGestureRef.current?.pointerId === e.pointerId) {
+          applyCaptionGestureMove(e);
+        } else {
+          applyGestureMove(e);
+        }
+      }}
       onPointerUp={onPointerUp}
       onPointerCancel={(e) => {
+        if (captionGestureRef.current?.pointerId === e.pointerId) finishCaptionGesture(false);
         if (gestureRef.current?.pointerId === e.pointerId) finishGesture(false);
       }}
-      onLostPointerCapture={() => finishGesture(false)}
+      onLostPointerCapture={() => {
+        finishCaptionGesture(false);
+        finishGesture(false);
+      }}
       onDoubleClick={onDoubleClick}
       onContextMenu={onContextMenu}
     >
@@ -1058,20 +1369,26 @@ export function PreviewTransformOverlay({
           </>
         )}
 
-        {selectedCaptionGeom && !cropMode && (
-          <rect
-            data-preview-caption-selection={selectedCueId ?? undefined}
-            x={selectedCaptionGeom.x}
-            y={selectedCaptionGeom.y}
-            width={selectedCaptionGeom.width}
-            height={selectedCaptionGeom.height}
-            rx={4}
-            fill="rgba(191, 90, 242, 0.08)"
-            stroke="var(--cc-track-caption, #bf5af2)"
-            strokeWidth={1.75}
-            strokeDasharray="5 3"
-            vectorEffect="non-scaling-stroke"
-          />
+        {selectedCaptionHit && captionRotateHandle && !cropMode && (
+          <>
+            <polygon
+              data-preview-caption-selection={selectedCueId ?? undefined}
+              points={selectedCaptionHit.corners.map((p) => `${p.x},${p.y}`).join(' ')}
+              fill="rgba(191, 90, 242, 0.08)"
+              stroke="var(--cc-track-caption, #bf5af2)"
+              strokeWidth={1.75}
+              vectorEffect="non-scaling-stroke"
+            />
+            <line
+              x1={captionRotateHandle.stem.x}
+              y1={captionRotateHandle.stem.y}
+              x2={captionRotateHandle.handle.x}
+              y2={captionRotateHandle.handle.y}
+              stroke="var(--cc-track-caption, #bf5af2)"
+              strokeWidth={1.5}
+              vectorEffect="non-scaling-stroke"
+            />
+          </>
         )}
 
         {selectedGeom && cropMode && cropBoxGeom && (
@@ -1142,6 +1459,58 @@ export function PreviewTransformOverlay({
               borderRadius: '50%',
               background: '#ffffff',
               border: '2px solid var(--cc-accent, #3b9eff)',
+              boxShadow: '0 1px 4px rgba(0,0,0,0.6)',
+              cursor: 'grab',
+            }}
+          />
+        </>
+      )}
+
+      {/* 8 Scale Grips & Top Rotation Handle (Caption Selection) */}
+      {selectedCaptionHit && captionRotateHandle && !cropMode && !disabled && !selectedGeom && (
+        <>
+          {HANDLE_KEYS.map((key) => {
+            const pt = selectedCaptionHit.handles[key];
+            const isCorner = key.length === 2;
+            const size = (isCorner ? 10 : 8) * Math.min(1.6, Math.max(0.75, handleInvScale));
+            return (
+              <button
+                key={`cap-${key}`}
+                type="button"
+                data-preview-caption-handle={key}
+                aria-label={tt('字幕缩放控制点 {handle}', 'Caption resize handle {handle}', { handle: key })}
+                style={{
+                  position: 'absolute',
+                  ...pct(pt),
+                  width: size,
+                  height: size,
+                  transform: 'translate(-50%, -50%)',
+                  padding: 0,
+                  borderRadius: isCorner ? 2 : 999,
+                  background: '#ffffff',
+                  border: '1.5px solid var(--cc-track-caption, #bf5af2)',
+                  boxShadow: '0 1px 3px rgba(0,0,0,0.55)',
+                  cursor: HANDLE_CURSORS[key],
+                }}
+              />
+            );
+          })}
+
+          <button
+            type="button"
+            data-preview-caption-handle="rotate"
+            aria-label={tt('旋转字幕', 'Rotate caption')}
+            title={tt('拖动旋转（按住 Shift 以 15° 对齐）', 'Drag to rotate (Hold Shift for 15° snap)')}
+            style={{
+              position: 'absolute',
+              ...pct(captionRotateHandle.handle),
+              width: 12 * Math.min(1.6, Math.max(0.75, handleInvScale)),
+              height: 12 * Math.min(1.6, Math.max(0.75, handleInvScale)),
+              transform: 'translate(-50%, -50%)',
+              padding: 0,
+              borderRadius: '50%',
+              background: '#ffffff',
+              border: '2px solid var(--cc-track-caption, #bf5af2)',
               boxShadow: '0 1px 4px rgba(0,0,0,0.6)',
               cursor: 'grab',
             }}
@@ -1224,13 +1593,13 @@ export function PreviewTransformOverlay({
       )}
 
       {/* Live Drag Readout HUD */}
-      {dragHud && selectedGeom && (
+      {dragHud && activeHudGeom && (
         <div
           aria-hidden="true"
           style={{
             position: 'absolute',
-            left: `${Math.max(10, Math.min(90, (selectedGeom.center.x / timeline.width) * 100))}%`,
-            top: `${Math.max(8, Math.min(92, (Math.max(...selectedGeom.corners.map((c) => c.y)) / timeline.height) * 100))}%`,
+            left: `${Math.max(10, Math.min(90, (activeHudGeom.center.x / timeline.width) * 100))}%`,
+            top: `${Math.max(8, Math.min(92, (Math.max(...activeHudGeom.corners.map((c) => c.y)) / timeline.height) * 100))}%`,
             transform: 'translate(-50%, 10px)',
             padding: '3px 8px',
             borderRadius: 6,

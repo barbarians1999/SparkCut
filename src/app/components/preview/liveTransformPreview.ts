@@ -13,12 +13,15 @@ import {
 import { timelineTrackIds, trackKindOf } from '../../../core/schema';
 import type {
   CaptionAnchor,
+  CaptionLayout,
   CaptionsData,
   MediaAsset,
   ProjectDoc,
   TimelineDoc,
   TimelineItem,
 } from '../../../core/types';
+import { measureCaptionOverlayGeometry } from '../../../layers/captions';
+import { sharedFontRegistry } from '../../../layers/FontRegistry';
 import { measureTextWithSpacing, setCanvasFont } from '../../../layers/canvasBackend';
 import {
   TEXT_ANCHOR_MARGIN_X,
@@ -53,8 +56,26 @@ export interface PreviewRect {
 
 export type LiveItemOverride = Partial<TimelineItem>;
 export type LiveOverridesMap = Map<string, LiveItemOverride>;
+export type LiveCaptionLayoutsMap = Map<string, CaptionLayout>;
 
 const clamp = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, v));
+
+export function pointInQuad(
+  pt: PreviewPoint,
+  corners: readonly [PreviewPoint, PreviewPoint, PreviewPoint, PreviewPoint],
+): boolean {
+  let pos = 0;
+  let neg = 0;
+  for (let i = 0; i < 4; i += 1) {
+    const a = corners[i]!;
+    const b = corners[(i + 1) % 4]!;
+    const cross = (b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x);
+    if (cross > 1e-3) pos += 1;
+    else if (cross < -1e-3) neg += 1;
+    if (pos > 0 && neg > 0) return false;
+  }
+  return true;
+}
 
 export function applyLiveOverrideToItem(
   item: TimelineItem,
@@ -83,19 +104,57 @@ export function buildLiveProjectDoc(
   project: ProjectDoc,
   timelineId: string,
   liveOverrides: ReadonlyMap<string, LiveItemOverride>,
+  liveCaptionLayouts?: ReadonlyMap<string, CaptionLayout>,
 ): ProjectDoc {
-  if (liveOverrides.size === 0) return project;
+  const hasItems = liveOverrides.size > 0;
+  const hasCaptions = Boolean(liveCaptionLayouts && liveCaptionLayouts.size > 0);
+  if (!hasItems && !hasCaptions) return project;
   const tl = project.timelines[timelineId];
   if (!tl) return project;
 
   let changed = false;
-  const nextItems: Record<string, TimelineItem> = { ...tl.items };
-  for (const [itemId, override] of liveOverrides.entries()) {
-    const base = tl.items[itemId];
-    if (!base) continue;
-    nextItems[itemId] = applyLiveOverrideToItem(base, override);
-    changed = true;
+  const nextItems: Record<string, TimelineItem> = hasItems ? { ...tl.items } : tl.items;
+  if (hasItems) {
+    for (const [itemId, override] of liveOverrides.entries()) {
+      const base = tl.items[itemId];
+      if (!base) continue;
+      nextItems[itemId] = applyLiveOverrideToItem(base, override);
+      changed = true;
+    }
   }
+
+  let nextTracks = tl.tracks;
+  let nextRootCaptions = tl.captions;
+  if (hasCaptions && liveCaptionLayouts) {
+    for (const [trackId, layoutOverride] of liveCaptionLayouts.entries()) {
+      const trackCfg = tl.tracks[trackId];
+      if (trackCfg?.captions) {
+        if (nextTracks === tl.tracks) nextTracks = { ...tl.tracks };
+        nextTracks[trackId] = {
+          ...trackCfg,
+          captions: {
+            ...trackCfg.captions,
+            layout: {
+              ...(trackCfg.captions.layout ?? {}),
+              ...layoutOverride,
+            },
+          },
+        };
+        changed = true;
+      }
+      if (tl.captions && (trackId === 'C1' || !trackCfg?.captions)) {
+        nextRootCaptions = {
+          ...tl.captions,
+          layout: {
+            ...(tl.captions.layout ?? {}),
+            ...layoutOverride,
+          },
+        };
+        changed = true;
+      }
+    }
+  }
+
   if (!changed) return project;
 
   return {
@@ -105,6 +164,8 @@ export function buildLiveProjectDoc(
       [timelineId]: {
         ...tl,
         items: nextItems,
+        tracks: nextTracks,
+        ...(nextRootCaptions !== tl.captions ? { captions: nextRootCaptions } : {}),
       },
     },
   };
@@ -559,6 +620,19 @@ export interface ActiveCaptionHit {
   cueIndex: number;
   cueText: string;
   rect: PreviewRect;
+  corners: [PreviewPoint, PreviewPoint, PreviewPoint, PreviewPoint];
+  handles: Record<'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w', PreviewPoint>;
+  center: PreviewPoint;
+  rotationDeg: number;
+  scaleX: number;
+  scaleY: number;
+  verticalAnchor: 'top' | 'middle' | 'bottom';
+  anchor: CaptionAnchor;
+  offsetXRatio: number;
+  offsetYRatio: number;
+  widthRatio: number;
+  opacity: number;
+  pageCueIds: string[];
   captions: CaptionsData;
   fontSizeRatio: number;
   color: string;
@@ -684,17 +758,46 @@ export function findActiveCaptionAtFrame(
     const rawFontSize = override?.fontSize ?? baseStyle.fontSize ?? 0.04;
     const fontSizeRatio = rawFontSize > 2 ? rawFontSize / Math.max(1, timeline.height) : rawFontSize;
     const fontPx = rawFontSize > 2 ? rawFontSize : timeline.height * fontSizeRatio;
-    const rect = computeCaptionRect(captions, timeline.width, timeline.height, fontPx);
+    const measured = measureCaptionOverlayGeometry(
+      overlay,
+      timeline.width,
+      timeline.height,
+      sharedFontRegistry,
+    );
+    const fallbackRect = measured
+      ? measured.rect
+      : computeCaptionRect(captions, timeline.width, timeline.height, fontPx);
+    const corners: [PreviewPoint, PreviewPoint, PreviewPoint, PreviewPoint] = measured
+      ? measured.corners
+      : [
+          { x: fallbackRect.x, y: fallbackRect.y },
+          { x: fallbackRect.x + fallbackRect.width, y: fallbackRect.y },
+          { x: fallbackRect.x + fallbackRect.width, y: fallbackRect.y + fallbackRect.height },
+          { x: fallbackRect.x, y: fallbackRect.y + fallbackRect.height },
+        ];
 
-    if (
-      point &&
-      (point.x < rect.x ||
-        point.x > rect.x + rect.width ||
-        point.y < rect.y ||
-        point.y > rect.y + rect.height)
-    ) {
+    if (point && !pointInQuad(point, corners)) {
       continue;
     }
+
+    const handles = measured
+      ? measured.handles
+      : {
+          nw: corners[0],
+          n: { x: fallbackRect.x + fallbackRect.width / 2, y: fallbackRect.y },
+          ne: corners[1],
+          e: { x: fallbackRect.x + fallbackRect.width, y: fallbackRect.y + fallbackRect.height / 2 },
+          se: corners[2],
+          s: { x: fallbackRect.x + fallbackRect.width / 2, y: fallbackRect.y + fallbackRect.height },
+          sw: corners[3],
+          w: { x: fallbackRect.x, y: fallbackRect.y + fallbackRect.height / 2 },
+        };
+    const center = measured
+      ? measured.center
+      : {
+          x: fallbackRect.x + fallbackRect.width / 2,
+          y: fallbackRect.y + fallbackRect.height / 2,
+        };
 
     // Match the active cue/word inside `captions.words`
     const timelineMs = overlay.timelineMs;
@@ -728,11 +831,37 @@ export function findActiveCaptionAtFrame(
     }
     if (cueIndex < 0) continue;
 
+    const pageCueIds: string[] = [];
+    for (const pw of page.words) {
+      if (pw.id) {
+        pageCueIds.push(pw.id);
+      } else {
+        const offMs = ((captions.offsetFrames ?? 0) / Math.max(1, timeline.fps)) * 1000;
+        const idx = words.findIndex(
+          (w) => w.text === pw.text && Math.abs(w.start + offMs - pw.start) <= 4,
+        );
+        if (idx >= 0) pageCueIds.push(words[idx]!.id ?? `cue-idx-${idx}`);
+      }
+    }
+
     return {
       trackId,
       cueIndex,
       cueText: words[cueIndex]!.text,
-      rect,
+      rect: fallbackRect,
+      corners,
+      handles,
+      center,
+      rotationDeg: measured?.rotationDeg ?? captions.layout?.rotation ?? 0,
+      scaleX: measured?.scaleX ?? captions.layout?.scaleX ?? captions.layout?.scale ?? 1,
+      scaleY: measured?.scaleY ?? captions.layout?.scaleY ?? captions.layout?.scale ?? 1,
+      verticalAnchor: measured?.verticalAnchor ?? 'bottom',
+      anchor: measured?.anchor ?? captions.layout?.anchor ?? 'bottom-center',
+      offsetXRatio: measured?.offsetXRatio ?? captions.layout?.offsetXRatio ?? 0,
+      offsetYRatio: measured?.offsetYRatio ?? captions.layout?.offsetYRatio ?? 0,
+      widthRatio: measured?.widthRatio ?? captions.layout?.widthRatio ?? 0.8,
+      opacity: measured?.opacity ?? captions.layout?.opacity ?? 1,
+      pageCueIds,
       captions,
       fontSizeRatio,
       color: override?.color ?? baseStyle.color ?? '#ffffff',

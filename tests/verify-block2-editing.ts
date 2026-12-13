@@ -194,11 +194,15 @@ async function runBackendAndCompositorTests(): Promise<void> {
   tl = doc.timelines[doc.activeTimelineId]!;
   assert(Boolean(tl.tracks['V2']) && Boolean(tl.items[txtId]), 'Expected undo to restore cascade-deleted V2 + item');
 
-  // Reorder video tracks within video section
+  // Reorder video tracks within video section (newly created video tracks stack above V2/V1)
   const beforeVideoOrder = tl.trackOrder.filter((id) => id.startsWith('V'));
+  assert(
+    beforeVideoOrder[0] === fxTrackId && beforeVideoOrder[beforeVideoOrder.length - 1] === 'V1',
+    `Expected new video track ${fxTrackId} at top and V1 at bottom, got ${beforeVideoOrder.join(',')}`,
+  );
   await engine.executeTool(
     'edit_track',
-    { projectId: pid, autoCommit: true, action: 'reorder', trackId: fxTrackId, direction: 'up' },
+    { projectId: pid, autoCommit: true, action: 'reorder', trackId: fxTrackId, direction: 'down' },
     'ui',
   );
   doc = await readProject(pid, dataDir);

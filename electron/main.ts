@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
 import type {
   AppSettings,
   ApplyUpdateResult,
@@ -87,6 +87,30 @@ function parseArgValue(flag: string): string | undefined {
 const isHeadlessExport = process.argv.includes('--headless-export');
 const headlessJobPath = parseArgValue('--job');
 const isSmokeMode = process.env.ZRJD_SMOKE === '1';
+const isAutomatedCdpMode = process.argv.some((a) => a.startsWith('--remote-debugging-port'));
+
+if (isHeadlessExport) {
+  const hasExplicitUserData =
+    Boolean(parseArgValue('--user-data-dir')) ||
+    process.argv.some((a) => a.startsWith('--user-data-dir='));
+  if (!hasExplicitUserData) {
+    const isolatedProfileDir = headlessJobPath
+      ? path.join(path.dirname(headlessJobPath), 'electron-profile')
+      : path.join(os.tmpdir(), `zrjd2-headless-profile-${process.pid}`);
+    app.setPath('userData', isolatedProfileDir);
+  }
+}
+
+function appendMainDiagnosticLog(dataDir: string, event: string, detail?: string): void {
+  try {
+    const logsDir = path.join(dataDir, 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const line = `[${new Date().toISOString()}] pid=${process.pid} ${event}${detail ? ` | ${detail}` : ''}\n`;
+    appendFileSync(path.join(logsDir, 'desktop-main.log'), line, 'utf8');
+  } catch {
+    // best-effort logging only
+  }
+}
 
 const DEFAULT_APP_SETTINGS: AppSettings = {
   skinFamily: 'liquid-glass',
@@ -101,6 +125,8 @@ const DEFAULT_APP_SETTINGS: AppSettings = {
   autoQaAfterExport: false,
   recentExportHistoryLimit: 100,
   disabledAiCapabilities: [],
+  closeBehavior: 'ask',
+  autoCheckUpdate: true,
 };
 
 const VALID_AI_CAPABILITIES = new Set<LocalAiCapability>(ALL_LOCAL_AI_CAPABILITIES);
@@ -154,6 +180,10 @@ function normalizeAppSettings(raw: unknown): AppSettings {
     typeof obj.updateRepoOverride === 'string' && obj.updateRepoOverride.trim()
       ? obj.updateRepoOverride.trim()
       : undefined;
+  const closeBehavior =
+    obj.closeBehavior === 'hide' || obj.closeBehavior === 'quit' ? obj.closeBehavior : 'ask';
+  const autoCheckUpdate =
+    typeof obj.autoCheckUpdate === 'boolean' ? obj.autoCheckUpdate : true;
 
   return {
     skinFamily,
@@ -173,6 +203,8 @@ function normalizeAppSettings(raw: unknown): AppSettings {
     ...(autoAsrOnImport !== undefined ? { autoAsrOnImport } : {}),
     disabledAiCapabilities,
     ...(updateRepoOverride ? { updateRepoOverride } : {}),
+    closeBehavior,
+    autoCheckUpdate,
   };
 }
 
@@ -199,7 +231,7 @@ function resolvePaths() {
       ? path.join(resourcesPath, 'public')
       : path.join(appRoot, 'public');
 
-  let appVersion = '0.1.5';
+  let appVersion = '0.1.7';
   const pkgPath = path.join(appRoot, 'package.json');
   if (existsSync(pkgPath)) {
     try {
@@ -586,6 +618,7 @@ async function runDesktopApp(): Promise<void> {
   aiWorkerSupervisor.setDisabledCapabilities(appSettings.disabledAiCapabilities ?? []);
 
   let mainWindow: BrowserWindow | null = null;
+  let tray: Tray | null = null;
   let httpMcp: HttpMcpServerHandle | null = null;
   let assetServer: LocalAssetServerHandle | null = null;
   let decodePool: DualModeVideoDecodePool | null = null;
@@ -597,10 +630,111 @@ async function runDesktopApp(): Promise<void> {
   let forceAllowClose = false;
   let rendererHasPendingSave = false;
   let activeClosePromptId: string | null = null;
-  let pendingCloseResolve: ((action: 'cancel' | 'quit') => void) | null = null;
+  let pendingCloseResolve:
+    | ((resp: { action: 'cancel' | 'hide' | 'quit'; remember?: boolean }) => void)
+    | null = null;
   let activeCloseAckId: string | null = null;
   let pendingCloseAckResolve: (() => void) | null = null;
   const activeMediaAbortControllers = new Set<AbortController>();
+
+  const resolveAppIconPath = (): string => {
+    const iconCandidates =
+      process.platform === 'win32'
+        ? [
+            path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.ico'),
+            path.join(dirs.publicDir, 'sparkcut-icon.png'),
+          ]
+        : process.platform === 'darwin'
+          ? [
+              path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.icns'),
+              path.join(dirs.publicDir, 'sparkcut-icon.png'),
+            ]
+          : [
+              path.join(dirs.publicDir, 'sparkcut-icon.png'),
+              path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.png'),
+              path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.ico'),
+            ];
+    return iconCandidates.find((p) => existsSync(p)) ?? '';
+  };
+
+  const hasActiveExportJob = (): boolean => {
+    const jobs = sessionEngine.exportRunner.readExportHistory({ limit: 100 });
+    return jobs.some(
+      (j) =>
+        j.status === 'queued' ||
+        j.status === 'rendering' ||
+        (j.status as string) === 'running',
+    );
+  };
+
+  const showMainWindow = (): void => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
+    mainWindow.focus();
+  };
+
+  const requestRealQuitFromTray = (): void => {
+    if (rendererHasPendingSave || hasActiveExportJob()) {
+      showMainWindow();
+      mainWindow?.close();
+      return;
+    }
+    appQuitting = true;
+    forceAllowClose = true;
+    app.quit();
+  };
+
+  const buildTrayMenu = () => {
+    const isEn = appSettings.locale === 'en';
+    return Menu.buildFromTemplate([
+      {
+        label: isEn ? 'Show SparkCut' : '显示星火剪',
+        click: () => showMainWindow(),
+      },
+      { type: 'separator' },
+      {
+        label: isEn ? 'Quit SparkCut' : '彻底退出',
+        click: () => requestRealQuitFromTray(),
+      },
+    ]);
+  };
+
+  const ensureTray = (): void => {
+    const tooltip = appSettings.locale === 'en' ? 'SparkCut' : '星火剪';
+    if (tray && !tray.isDestroyed()) {
+      tray.setToolTip(tooltip);
+      tray.setContextMenu(buildTrayMenu());
+      return;
+    }
+    const iconFile = resolveAppIconPath();
+    let img = iconFile ? nativeImage.createFromPath(iconFile) : nativeImage.createEmpty();
+    if (!img.isEmpty() && process.platform !== 'win32') {
+      img = img.resize({ width: 18, height: 18 });
+    }
+    tray = new Tray(img);
+    tray.setToolTip(tooltip);
+    tray.setContextMenu(buildTrayMenu());
+    tray.on('click', () => showMainWindow());
+    tray.on('double-click', () => showMainWindow());
+  };
+
+  const hideMainWindowToTray = (): void => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    ensureTray();
+    mainWindow.webContents.send('zrjd:window-hidden');
+    mainWindow.hide();
+  };
+
+  if (!isHeadlessExport && !isSmokeMode && !isAutomatedCdpMode) {
+    const gotLock = app.requestSingleInstanceLock();
+    if (!gotLock) {
+      app.quit();
+      return;
+    }
+    app.on('second-instance', () => showMainWindow());
+    app.on('activate', () => showMainWindow());
+  }
 
   const fontStore = getSharedImportedFontStore({ dataDir });
 
@@ -731,7 +865,15 @@ async function runDesktopApp(): Promise<void> {
       const resolve = pendingCloseResolve;
       pendingCloseResolve = null;
       activeClosePromptId = null;
-      resolve('quit');
+      resolve({ action: 'quit' });
+    }
+    if (tray) {
+      try {
+        tray.destroy();
+      } catch {
+        // ignore
+      }
+      tray = null;
     }
     if (proxyManager) {
       proxyManager.dispose();
@@ -818,6 +960,9 @@ async function runDesktopApp(): Promise<void> {
     cacheDir,
   });
 
+  const editorBaseUrl = process.env.VITE_DEV_SERVER_URL?.trim() || assetServer.baseUrl;
+  sessionEngine.setEditorBaseUrl(editorBaseUrl);
+
   await syncImportedFontsToRegistry();
 
   httpMcp = await startHttpMcpServer(sessionEngine, {
@@ -825,6 +970,7 @@ async function runDesktopApp(): Promise<void> {
     writeDiscovery: true,
     owner: 'mcp',
     role: 'desktop-primary',
+    editorBaseUrl,
   });
 
   unsubExportProgress = sessionEngine.exportRunner.onProgress((ev) => {
@@ -1302,6 +1448,10 @@ async function runDesktopApp(): Promise<void> {
         appSettings = normalizeAppSettings({ ...appSettings, ...patch });
         aiWorkerSupervisor.setDisabledCapabilities(appSettings.disabledAiCapabilities ?? []);
         await atomicWriteFile(settingsPath, `${JSON.stringify(appSettings, null, 2)}\n`);
+        if (tray && !tray.isDestroyed()) {
+          tray.setToolTip(appSettings.locale === 'en' ? 'SparkCut' : '星火剪');
+          tray.setContextMenu(buildTrayMenu());
+        }
 
         if (proxyManager) {
           if (appSettings.previewQualityMode !== prevQuality) {
@@ -1577,19 +1727,50 @@ async function runDesktopApp(): Promise<void> {
     return { ok: true };
   });
 
+  ipcMain.handle('zrjd:open-external-url', async (_ev, url: string) => {
+    if (typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) {
+      return { ok: false, error: '无效的外部链接地址' };
+    }
+    try {
+      await shell.openExternal(url.trim());
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+
   // M5: Self-Updater (Pure Node fetch + SHA-512) & CLI PATH Installer
   let lastUpdateInfo: ReleaseUpdateInfo | null = null;
   let lastDownloadedUpdate: { version: string; filePath: string; sha512: string } | null = null;
 
   ipcMain.handle(
     'zrjd:check-update',
-    async (_ev, opts?: { repoOverride?: string; baseUrl?: string }): Promise<ReleaseUpdateInfo> => {
+    async (
+      _ev,
+      opts?: { repoOverride?: string; baseUrl?: string; auto?: boolean },
+    ): Promise<ReleaseUpdateInfo> => {
       const repoOverride = opts?.repoOverride ?? appSettings.updateRepoOverride;
+      if (
+        opts?.auto &&
+        (isSmokeMode || (isAutomatedCdpMode && process.env.ZRJD_TEST_AUTO_UPDATE !== '1'))
+      ) {
+        return {
+          ok: false,
+          currentVersion: dirs.appVersion,
+          latestVersion: dirs.appVersion,
+          hasUpdate: false,
+          repo: resolveGithubReleaseRepo(repoOverride),
+          platform: process.platform,
+          arch: process.arch,
+          error: 'skipped',
+        };
+      }
+      const effectiveBaseUrl = opts?.baseUrl ?? (process.env.ZRJD_UPDATE_BASE_URL?.trim() || undefined);
       try {
         const info = await checkForReleaseUpdate({
           currentVersion: dirs.appVersion,
           repoOverride,
-          baseUrl: opts?.baseUrl,
+          baseUrl: effectiveBaseUrl,
         });
         lastUpdateInfo = info;
         return info;
@@ -1679,7 +1860,7 @@ async function runDesktopApp(): Promise<void> {
 
   ipcMain.handle(
     'zrjd:respond-close-prompt',
-    (_ev, resp: { requestId: string; action: 'cancel' | 'quit' }) => {
+    (_ev, resp: { requestId: string; action: 'cancel' | 'hide' | 'quit'; remember?: boolean }) => {
       if (resp?.requestId && resp.requestId === activeCloseAckId && pendingCloseAckResolve) {
         const resolveAck = pendingCloseAckResolve;
         pendingCloseAckResolve = null;
@@ -1690,7 +1871,9 @@ async function runDesktopApp(): Promise<void> {
         const resolve = pendingCloseResolve;
         pendingCloseResolve = null;
         activeClosePromptId = null;
-        resolve(resp.action === 'quit' ? 'quit' : 'cancel');
+        const action =
+          resp.action === 'quit' ? 'quit' : resp.action === 'hide' ? 'hide' : 'cancel';
+        resolve({ action, remember: Boolean(resp.remember) });
       }
       return { ok: true };
     },
@@ -1718,23 +1901,7 @@ async function runDesktopApp(): Promise<void> {
   });
 
   const chrome = adapter.getWindowChrome();
-  const iconCandidates =
-    process.platform === 'win32'
-      ? [
-          path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.ico'),
-          path.join(dirs.publicDir, 'sparkcut-icon.png'),
-        ]
-      : process.platform === 'darwin'
-        ? [
-            path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.icns'),
-            path.join(dirs.publicDir, 'sparkcut-icon.png'),
-          ]
-        : [
-            path.join(dirs.publicDir, 'sparkcut-icon.png'),
-            path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.png'),
-            path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.ico'),
-          ];
-  const iconPath = iconCandidates.find((p) => existsSync(p)) ?? '';
+  const iconPath = resolveAppIconPath();
   mainWindow = new BrowserWindow({
     width: 1480,
     height: 920,
@@ -1771,15 +1938,30 @@ async function runDesktopApp(): Promise<void> {
     if (isSmokeMode || cleaningUp || appQuitting || forceAllowClose) {
       return;
     }
-    const jobs = sessionEngine.exportRunner.readExportHistory({ limit: 100 });
-    const hasActiveExport = jobs.some(
-      (j) =>
-        j.status === 'queued' ||
-        j.status === 'rendering' ||
-        (j.status as string) === 'running',
-    );
-    if (!rendererHasPendingSave && !hasActiveExport) {
-      return;
+    const hasActiveExport = hasActiveExportJob();
+    const busyReason: 'idle' | 'saving' | 'exporting' | 'both' =
+      rendererHasPendingSave && hasActiveExport
+        ? 'both'
+        : hasActiveExport
+          ? 'exporting'
+          : rendererHasPendingSave
+            ? 'saving'
+            : 'idle';
+
+    if (isAutomatedCdpMode && process.env.ZRJD_TEST_CLOSE_PROMPT !== '1') {
+      if (busyReason === 'idle') {
+        return;
+      }
+    } else {
+      const closePref = appSettings.closeBehavior ?? 'ask';
+      if (closePref === 'hide') {
+        event.preventDefault();
+        hideMainWindowToTray();
+        return;
+      }
+      if (closePref === 'quit' && busyReason === 'idle') {
+        return;
+      }
     }
 
     event.preventDefault();
@@ -1790,14 +1972,11 @@ async function runDesktopApp(): Promise<void> {
     const requestId = randomUUID();
     activeClosePromptId = requestId;
     activeCloseAckId = requestId;
-    const reason: 'saving' | 'exporting' | 'both' =
-      rendererHasPendingSave && hasActiveExport
-        ? 'both'
-        : hasActiveExport
-          ? 'exporting'
-          : 'saving';
 
-    const promptPromise = new Promise<'cancel' | 'quit'>((resolve) => {
+    const promptPromise = new Promise<{
+      action: 'cancel' | 'hide' | 'quit';
+      remember?: boolean;
+    }>((resolve) => {
       pendingCloseResolve = resolve;
     });
     const ackPromise = new Promise<'acked'>((resolve) => {
@@ -1809,7 +1988,7 @@ async function runDesktopApp(): Promise<void> {
       ackTimer.unref?.();
     });
 
-    mainWindow.webContents.send('zrjd:close-prompt', { requestId, reason });
+    mainWindow.webContents.send('zrjd:close-prompt', { requestId, reason: busyReason });
 
     void Promise.race([ackPromise, ackTimeoutPromise]).then(async (ackStatus) => {
       if (ackTimer) {
@@ -1832,23 +2011,39 @@ async function runDesktopApp(): Promise<void> {
         return;
       }
 
-      const action = await promptPromise;
+      const resp = await promptPromise;
       if (activeClosePromptId === requestId) {
         pendingCloseResolve = null;
         activeClosePromptId = null;
       }
-      if (action === 'cancel') {
+      if (busyReason === 'idle' && resp.remember && (resp.action === 'hide' || resp.action === 'quit')) {
+        const persistedAction = resp.action;
+        settingsWriteQueue = settingsWriteQueue
+          .catch(() => {})
+          .then(async () => {
+            appSettings = normalizeAppSettings({ ...appSettings, closeBehavior: persistedAction });
+            await atomicWriteFile(settingsPath, `${JSON.stringify(appSettings, null, 2)}\n`);
+          });
+      }
+      if (resp.action === 'hide') {
+        forceAllowClose = false;
+        hideMainWindowToTray();
+        return;
+      }
+      if (resp.action === 'cancel') {
         forceAllowClose = false;
         return;
       }
-      if (action === 'quit' && !cleaningUp && mainWindow && !mainWindow.isDestroyed()) {
+      if (resp.action === 'quit' && !cleaningUp && mainWindow && !mainWindow.isDestroyed()) {
         forceAllowClose = true;
+        appQuitting = true;
         mainWindow.close();
       }
     });
   });
 
-  mainWindow.webContents.on('render-process-gone', () => {
+  mainWindow.webContents.on('render-process-gone', (_ev, details) => {
+    appendMainDiagnosticLog(dataDir, 'render-process-gone', `reason=${details.reason} exitCode=${details.exitCode}`);
     if (pendingCloseAckResolve) {
       const resolveAck = pendingCloseAckResolve;
       pendingCloseAckResolve = null;
@@ -1859,7 +2054,7 @@ async function runDesktopApp(): Promise<void> {
       const resolve = pendingCloseResolve;
       pendingCloseResolve = null;
       activeClosePromptId = null;
-      resolve('quit');
+      resolve({ action: 'quit' });
     }
   });
 
@@ -1875,7 +2070,7 @@ async function runDesktopApp(): Promise<void> {
       const resolve = pendingCloseResolve;
       pendingCloseResolve = null;
       activeClosePromptId = null;
-      resolve('cancel');
+      resolve({ action: 'cancel' });
     }
     mainWindow = null;
   });
@@ -1884,7 +2079,26 @@ async function runDesktopApp(): Promise<void> {
   const startUrl = devUrl || assetServer.baseUrl;
   await mainWindow.loadURL(startUrl);
 
+  process.on('uncaughtException', (err) => {
+    appendMainDiagnosticLog(dataDir, 'uncaughtException', err instanceof Error ? err.stack ?? err.message : String(err));
+  });
+  process.on('unhandledRejection', (reason) => {
+    appendMainDiagnosticLog(
+      dataDir,
+      'unhandledRejection',
+      reason instanceof Error ? reason.stack ?? reason.message : String(reason),
+    );
+  });
+  app.on('child-process-gone', (_ev, details) => {
+    appendMainDiagnosticLog(
+      dataDir,
+      'child-process-gone',
+      `type=${details.type} reason=${details.reason} exitCode=${details.exitCode}`,
+    );
+  });
+
   app.on('before-quit', () => {
+    appendMainDiagnosticLog(dataDir, 'before-quit');
     appQuitting = true;
   });
 
@@ -1899,6 +2113,7 @@ async function runDesktopApp(): Promise<void> {
   });
 
   app.on('window-all-closed', () => {
+    appendMainDiagnosticLog(dataDir, 'window-all-closed');
     void cleanupResources().finally(() => {
       if (process.platform !== 'darwin' || isSmokeMode) {
         app.quit();

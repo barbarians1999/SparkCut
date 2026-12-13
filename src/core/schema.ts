@@ -360,6 +360,7 @@ export const CaptionStyleOverrideSchema = z
     textTransform: z.enum(['none', 'uppercase']).optional(),
     displayMode: z.enum(['stacked', 'inline']).optional(),
     wordsPerPage: posInt.optional(),
+    maxLines: posInt.optional(),
     wholeLine: z.boolean().optional(),
     background: z.string().optional(),
     backgroundOpacity: finiteNum.min(0).max(1).optional(),
@@ -491,6 +492,8 @@ export const CaptionsDataSchema = z.object({
       offsetYRatio: finiteNum.optional(),
       widthRatio: finiteNum.positive().optional(),
       scale: finiteNum.positive().optional(),
+      scaleX: finiteNum.positive().optional(),
+      scaleY: finiteNum.positive().optional(),
       rotation: finiteNum.optional(),
       opacity: finiteNum.min(0).max(1).optional(),
     })

@@ -186,7 +186,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.1.5';
+  return '0.1.7';
 }
 
 function printOutput(data: unknown, humanText: string | null, asJson: boolean): void {
@@ -286,7 +286,36 @@ class HttpToolClient implements ToolClient {
       const sc = res.structuredContent as { error?: string } | undefined;
       throw new CliError('tool-error', sc?.error ?? JSON.stringify(res));
     }
-    if (res.structuredContent !== undefined) return res.structuredContent as T;
+    if (res.structuredContent !== undefined) {
+      const sc = res.structuredContent;
+      if (
+        sc !== null &&
+        typeof sc === 'object' &&
+        !Array.isArray(sc) &&
+        Object.keys(sc).length === 1 &&
+        'result' in sc
+      ) {
+        const content = Array.isArray(res.content) ? res.content : [];
+        for (const part of content) {
+          if (part && typeof part === 'object' && (part as { type?: string }).type === 'text') {
+            const txt = String((part as { text?: string }).text ?? '');
+            try {
+              const parsed = JSON.parse(txt) as unknown;
+              if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                return parsed as T;
+              }
+            } catch {
+              // ignore and fall back to sc.result
+            }
+          }
+        }
+        const inner = (sc as { result: unknown }).result;
+        if (Array.isArray(inner) || inner === null || typeof inner !== 'object') {
+          return inner as T;
+        }
+      }
+      return sc as T;
+    }
     const content = Array.isArray(res.content) ? res.content : [];
     for (const part of content) {
       if (part && typeof part === 'object' && (part as { type?: string }).type === 'text') {
@@ -551,6 +580,16 @@ function helpText(): string {
   ].join('\n');
 }
 
+function unwrapProjectList(raw: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(raw)) return raw as Array<Record<string, unknown>>;
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    if (Array.isArray(obj.result)) return obj.result as Array<Record<string, unknown>>;
+    if (Array.isArray(obj.projects)) return obj.projects as Array<Record<string, unknown>>;
+  }
+  return [];
+}
+
 async function resolveTargetProject(
   client: ToolClient,
   explicit: string | undefined,
@@ -560,8 +599,9 @@ async function resolveTargetProject(
   if (typeof status.activeProjectId === 'string' && status.activeProjectId) {
     return status.activeProjectId;
   }
-  const projects = await client.callTool<Array<{ id: string }>>('list_projects', {});
-  if (Array.isArray(projects) && projects.length > 0 && projects[0]?.id) {
+  const rawProjects = await client.callTool<unknown>('list_projects', {});
+  const projects = unwrapProjectList(rawProjects);
+  if (projects.length > 0 && typeof projects[0]?.id === 'string' && projects[0].id) {
     return projects[0].id;
   }
   throw new CliError('missing-project', '未找到可用工程，请先执行 scut projects create 或传入 --project <id>。');
@@ -597,9 +637,10 @@ async function handleProjects(parsed: ParsedArgs, asJson: boolean): Promise<void
   const { client } = await createToolClient(flags);
   try {
     if (sub === 'list') {
-      const list = await client.callTool<Array<Record<string, unknown>>>('list_projects', {
+      const rawList = await client.callTool<unknown>('list_projects', {
         includeDeleted: flagBool(flags, 'deleted', 'include-deleted'),
       });
+      const list = unwrapProjectList(rawList);
       const lines = list.length
         ? list.map((p) => `- ${String(p.id)} | ${String(p.name)} (r${String(p.revision ?? 0)}, ${String(p.updatedAt ?? '')})`)
         : ['（暂无工程）'];

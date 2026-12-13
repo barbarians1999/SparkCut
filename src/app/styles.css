@@ -441,6 +441,11 @@ input[type='range']::-moz-range-thumb {
   display: flex;
   gap: 8px;
 }
+.zrjd-dash-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .zrjd-tab-btn {
   height: 36px;
   padding: 0 14px;
@@ -977,14 +982,29 @@ input[type='range']::-moz-range-thumb {
   flex-shrink: 0;
 }
 .zrjd-transport-scrub-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr) 84px;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   width: 100%;
+}
+.zrjd-transport-scrub-row > .zrjd-tc-current,
+.zrjd-transport-scrub-row > .zrjd-tc-total {
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1;
+}
+.zrjd-transport-scrub-row > .zrjd-tc-current {
+  text-align: left;
+}
+.zrjd-transport-scrub-row > .zrjd-tc-total {
+  text-align: right;
 }
 .zrjd-transport-scrubber {
   position: relative;
-  flex: 1;
+  width: 100%;
+  min-width: 0;
   height: 18px;
   display: flex;
   align-items: center;
@@ -1052,16 +1072,24 @@ input[type='range']::-moz-range-thumb {
   gap: 4px;
   font-family: var(--font-mono);
   font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
   white-space: nowrap;
   flex-shrink: 0;
 }
 .zrjd-tc-current {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
   color: var(--accent);
   font-weight: 600;
   white-space: nowrap;
 }
 .zrjd-tc-sep,
 .zrjd-tc-total {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
   color: var(--text-muted);
   white-space: nowrap;
 }
@@ -2024,6 +2052,28 @@ input[type='range']::-moz-range-thumb {
   color: var(--text-primary);
   font-size: 12px;
   box-shadow: 0 10px 30px rgba(var(--cc-shadow-rgb, 0, 0, 0), 0.45);
+}
+.zrjd-update-pill {
+  color: var(--accent) !important;
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-subtle)) !important;
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated)) !important;
+  -webkit-app-region: no-drag;
+}
+.zrjd-update-toast {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 210;
+  width: min(330px, 90vw);
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-panel);
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+  color: var(--text-primary);
+  box-shadow: 0 12px 34px rgba(var(--cc-shadow-rgb, 0, 0, 0), 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 /* Floating Popovers & Context Menus */
@@ -3870,4 +3920,11 @@ html[data-skin='liquid-glass'] .zrjd-slide-tab-panel.dir-backward {
 .zrjd-no-spin {
   -moz-appearance: textfield;
   appearance: textfield;
+}
+@keyframes zrjd-icon-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+.zrjd-icon-spin {
+  animation: zrjd-icon-spin 0.75s linear infinite;
 }

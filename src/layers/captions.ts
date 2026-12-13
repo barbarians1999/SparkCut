@@ -5,6 +5,7 @@
 import { captionStyleFor } from '../core/catalogs';
 import type { PlannedCaptionOverlay } from '../core/contracts';
 import type {
+  CaptionAnchor,
   CaptionLayout,
   CaptionMotionPreset,
   CaptionPage,
@@ -217,7 +218,13 @@ function resolveFallbackActivePages(captions: CaptionsData, ms: number): Caption
   for (let i = pages.length - 1; i >= 0; i -= 1) {
     const p = pages[i]!;
     if (ms >= p.start) {
-      const until = pages[i + 1]?.start ?? p.end + LINGER_MS;
+      if (captions.pacing === 'word' && p.end > p.start) {
+        const until = pages[i + 1] ? Math.min(pages[i + 1]!.start, p.end) : p.end;
+        return ms < until ? [p] : [];
+      }
+      const until = pages[i + 1]
+        ? Math.min(pages[i + 1]!.start, p.end + LINGER_MS)
+        : p.end + LINGER_MS;
       return ms < until ? [p] : [];
     }
   }
@@ -248,6 +255,8 @@ function collectPlacement(
   horizontal: 'left' | 'center' | 'right';
   maxWidth: number;
   scale: number;
+  scaleX: number;
+  scaleY: number;
   rotationDeg: number;
   opacity: number;
 } {
@@ -263,6 +272,8 @@ function collectPlacement(
     layout.offsetYRatio === undefined &&
     layout.widthRatio === undefined &&
     layout.scale === undefined &&
+    layout.scaleX === undefined &&
+    layout.scaleY === undefined &&
     layout.rotation === undefined &&
     layout.opacity === undefined
   )) {
@@ -274,6 +285,8 @@ function collectPlacement(
       horizontal: 'center',
       maxWidth,
       scale: 1,
+      scaleX: 1,
+      scaleY: 1,
       rotationDeg: 0,
       opacity: 1,
     };
@@ -307,13 +320,19 @@ function collectPlacement(
         ? height * 0.5 + offsetY
         : height * (1 - 0.08) - offsetY;
 
+  const baseScale = layout.scale && layout.scale > 0 ? layout.scale : 1;
+  const scaleX = layout.scaleX && layout.scaleX > 0 ? layout.scaleX : baseScale;
+  const scaleY = layout.scaleY && layout.scaleY > 0 ? layout.scaleY : baseScale;
+
   return {
     xCenter,
     yAnchor,
     vertical,
     horizontal,
     maxWidth,
-    scale: layout.scale && layout.scale > 0 ? layout.scale : 1,
+    scale: baseScale,
+    scaleX,
+    scaleY,
     rotationDeg: layout.rotation ?? 0,
     opacity: layout.opacity !== undefined ? clamp01(layout.opacity) : 1,
   };
@@ -336,6 +355,110 @@ interface WordTokenRender {
   motionOpacity: number;
 }
 
+const CAPTION_TOKEN_RE =
+  /[¥$€£+-]?\d+(?:[.,:/-]\d+)*[%‰℃°]?|[A-Za-z0-9]+(?:[._'’:/-][A-Za-z0-9]+)*[%‰℃°]?|[ \t]+|[\s\S]/gu;
+const NO_LINE_START_RE = /^[，。！？、；：,.!?;:》」』）】”’%‰℃°]+$/;
+const NO_LINE_END_RE = /^[《「『（【“‘]+$/;
+
+export function tokenizeForCaptionWrap(text: string): string[] {
+  const raw = text.match(CAPTION_TOKEN_RE) ?? [];
+  if (raw.length <= 1) return raw;
+  const merged: string[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const tok = raw[i]!;
+    if (
+      merged.length > 0 &&
+      NO_LINE_START_RE.test(tok) &&
+      !/^[ \t]+$/.test(merged[merged.length - 1]!)
+    ) {
+      merged[merged.length - 1] += tok;
+      continue;
+    }
+    if (NO_LINE_END_RE.test(tok) && i + 1 < raw.length && !/^[ \t]+$/.test(raw[i + 1]!)) {
+      raw[i + 1] = tok + raw[i + 1]!;
+      continue;
+    }
+    merged.push(tok);
+  }
+  return merged;
+}
+
+export function wrapTextByTokens(
+  ctx: Canvas2DContextLike,
+  text: string,
+  maxWidth: number,
+  letterSpacing: number,
+  forceSingleLine = false,
+): string[] {
+  if (forceSingleLine) {
+    return [text.replace(/\r?\n+/g, ' ').trim()];
+  }
+  const safeMax = Math.max(40, maxWidth);
+  const paragraphs = text.split(/\r?\n/);
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    if (!para) {
+      lines.push('');
+      continue;
+    }
+    const tokens = tokenizeForCaptionWrap(para);
+    let current = '';
+
+    const pushOversizedToken = (tok: string) => {
+      let chunk = '';
+      for (const ch of Array.from(tok)) {
+        const nextChunk = chunk + ch;
+        if (chunk && measureTextWithSpacing(ctx, nextChunk, letterSpacing) > safeMax) {
+          lines.push(chunk);
+          chunk = ch;
+        } else {
+          chunk = nextChunk;
+        }
+      }
+      current = chunk;
+    };
+
+    for (let ti = 0; ti < tokens.length; ti += 1) {
+      const tok = tokens[ti]!;
+      if (!current) {
+        if (/^[ \t]+$/.test(tok)) {
+          if (ti === 0) current = tok;
+          continue;
+        }
+        if (
+          measureTextWithSpacing(ctx, tok, letterSpacing) > safeMax &&
+          Array.from(tok).length > 1
+        ) {
+          pushOversizedToken(tok);
+        } else {
+          current = tok;
+        }
+        continue;
+      }
+      const next = current + tok;
+      if (!/^[ \t]+$/.test(tok) && measureTextWithSpacing(ctx, next, letterSpacing) > safeMax) {
+        lines.push(current.replace(/[ \t]+$/, ''));
+        current = '';
+        if (
+          measureTextWithSpacing(ctx, tok, letterSpacing) > safeMax &&
+          Array.from(tok).length > 1
+        ) {
+          pushOversizedToken(tok);
+        } else {
+          current = tok;
+        }
+      } else {
+        current = next;
+      }
+    }
+    if (current || lines.length === 0) {
+      lines.push(current.replace(/[ \t]+$/, ''));
+    }
+  }
+  return lines.length ? lines : [''];
+}
+
 function buildRenderedLineTokens(
   ctx: Canvas2DContextLike,
   page: CaptionPage,
@@ -349,6 +472,7 @@ function buildRenderedLineTokens(
   const letterSpacing = preset.letterSpacing ?? 0;
   const lineHeightPx = fontPx * (preset.lineHeight ?? 1.25);
   const stacked = preset.displayMode === 'stacked';
+  const forceSingleLine = preset.maxLines === 1;
   const wordGap = fontPx * 0.2;
   const boxPadX = fontPx * 0.14;
   const boxPadY = fontPx * 0.04;
@@ -386,25 +510,14 @@ function buildRenderedLineTokens(
     const padX = hasBox ? fontPx * 0.42 : 0;
     const padY = hasBox ? fontPx * 0.1 : 0;
 
-    // Wrap whole sentence into lines fitting maxWidth
-    const chars = Array.from(rawSentence);
-    const wrappedLines: string[] = [];
-    let cur = '';
-    for (const ch of chars) {
-      if (ch === '\n') {
-        wrappedLines.push(cur);
-        cur = '';
-        continue;
-      }
-      const next = cur + ch;
-      if (cur && measureTextWithSpacing(ctx, next, letterSpacing) + padX * 2 > maxWidth) {
-        wrappedLines.push(cur);
-        cur = ch === ' ' ? '' : ch;
-      } else {
-        cur = next;
-      }
-    }
-    if (cur || wrappedLines.length === 0) wrappedLines.push(cur);
+    // Wrap whole sentence into lines fitting maxWidth without splitting numbers/words
+    const wrappedLines = wrapTextByTokens(
+      ctx,
+      rawSentence,
+      Math.max(40, maxWidth - padX * 2),
+      letterSpacing,
+      forceSingleLine,
+    );
 
     const lines: WordTokenRender[][] = wrappedLines.map((lineText) => {
       const w = measureTextWithSpacing(ctx, lineText, letterSpacing);
@@ -472,6 +585,38 @@ function buildRenderedLineTokens(
     return { lines: tokens.map((t) => [t]), lineHeightPx: lineHeightPx + wordGap };
   }
 
+  // Single-cue SRT / whole-sentence token exceeding maxWidth: wrap atomically by tokens
+  if (tokens.length === 1) {
+    const only = tokens[0]!;
+    if (
+      !forceSingleLine &&
+      (only.width + only.boxPadX * 2 > maxWidth || only.text.includes('\n'))
+    ) {
+      const wrapped = wrapTextByTokens(
+        ctx,
+        only.text,
+        Math.max(40, maxWidth - only.boxPadX * 2),
+        letterSpacing,
+        false,
+      );
+      const lines: WordTokenRender[][] = wrapped.map((lineText) => [
+        {
+          ...only,
+          text: lineText,
+          width: measureTextWithSpacing(ctx, lineText, letterSpacing),
+        },
+      ]);
+      return { lines, lineHeightPx };
+    }
+    if (forceSingleLine && only.text.includes('\n')) {
+      const singleText = only.text.replace(/\r?\n+/g, ' ').trim();
+      return {
+        lines: [[{ ...only, text: singleText, width: measureTextWithSpacing(ctx, singleText, letterSpacing) }]],
+        lineHeightPx,
+      };
+    }
+  }
+
   const lines: WordTokenRender[][] = [];
   let currentLine: WordTokenRender[] = [];
   let currentWidth = 0;
@@ -485,7 +630,7 @@ function buildRenderedLineTokens(
       joinCaptionWords([prevWord, tok.word]) !== `${prevWord.text}${tok.word.text}`;
     const gap = needsGap ? wordGap : 0;
     const tokTotalW = tok.width + tok.boxPadX * 2;
-    if (currentLine.length > 0 && currentWidth + gap + tokTotalW > maxWidth) {
+    if (!forceSingleLine && currentLine.length > 0 && currentWidth + gap + tokTotalW > maxWidth) {
       lines.push(currentLine);
       currentLine = [tok];
       currentWidth = tokTotalW;
@@ -497,6 +642,116 @@ function buildRenderedLineTokens(
   if (currentLine.length) lines.push(currentLine);
 
   return { lines, lineHeightPx };
+}
+
+function measureRenderedLineWidth(
+  lineTokens: readonly WordTokenRender[],
+  fontPx: number,
+  wholeLine?: boolean,
+): number {
+  const wordGap = fontPx * 0.2;
+  let lineW = 0;
+  for (let ti = 0; ti < lineTokens.length; ti += 1) {
+    const tok = lineTokens[ti]!;
+    const prev = ti > 0 ? lineTokens[ti - 1]!.word : undefined;
+    const needsGap =
+      ti > 0 &&
+      !wholeLine &&
+      prev !== undefined &&
+      joinCaptionWords([prev, tok.word]) !== `${prev.text}${tok.word.text}`;
+    if (needsGap) lineW += wordGap;
+    lineW += tok.width + tok.boxPadX * 2;
+  }
+  return lineW;
+}
+
+function layoutCaptionLines(
+  ctx: Canvas2DContextLike,
+  page: CaptionPage,
+  preset: CaptionStyle & { sizePx?: number },
+  baseFontPx: number,
+  maxWidth: number,
+  curIdx: number,
+  motionPreset: CaptionMotionPreset,
+  ms: number,
+  fontOpts: {
+    fontStyle: 'normal' | 'italic' | 'oblique';
+    fontWeight: number;
+    resolvedFont: string;
+    letterSpacing: number;
+  },
+): { effectiveFontPx: number; lines: WordTokenRender[][]; lineHeightPx: number } {
+  const applyFont = (sizePx: number) => {
+    setCanvasFont(ctx, {
+      fontStyle: fontOpts.fontStyle,
+      fontWeight: fontOpts.fontWeight,
+      fontSize: sizePx,
+      fontFamily: fontOpts.resolvedFont,
+      letterSpacing: fontOpts.letterSpacing,
+    });
+  };
+
+  let effectiveFontPx = baseFontPx;
+  applyFont(effectiveFontPx);
+  let built = buildRenderedLineTokens(
+    ctx,
+    page,
+    preset,
+    effectiveFontPx,
+    maxWidth,
+    curIdx,
+    motionPreset,
+    ms,
+  );
+
+  if (preset.maxLines === 1 && maxWidth > 0) {
+    const maxLineW = built.lines.reduce(
+      (acc, l) => Math.max(acc, measureRenderedLineWidth(l, effectiveFontPx, preset.wholeLine)),
+      0,
+    );
+    if (maxLineW > maxWidth) {
+      effectiveFontPx = Math.max(baseFontPx * 0.55, baseFontPx * (maxWidth / maxLineW));
+      applyFont(effectiveFontPx);
+      built = buildRenderedLineTokens(
+        ctx,
+        page,
+        preset,
+        effectiveFontPx,
+        maxWidth,
+        curIdx,
+        motionPreset,
+        ms,
+      );
+    }
+  } else if (
+    typeof preset.maxLines === 'number' &&
+    preset.maxLines > 1 &&
+    built.lines.length > preset.maxLines
+  ) {
+    const minFontPx = baseFontPx * 0.6;
+    for (let iter = 0; iter < 4 && built.lines.length > preset.maxLines && effectiveFontPx > minFontPx + 0.1; iter += 1) {
+      const nextPx = Math.max(minFontPx, effectiveFontPx * 0.85);
+      if (nextPx >= effectiveFontPx - 0.1) break;
+      effectiveFontPx = nextPx;
+      applyFont(effectiveFontPx);
+      built = buildRenderedLineTokens(
+        ctx,
+        page,
+        preset,
+        effectiveFontPx,
+        maxWidth,
+        curIdx,
+        motionPreset,
+        ms,
+      );
+    }
+  }
+
+  return {
+    effectiveFontPx,
+    lines: built.lines,
+    lineHeightPx: built.lineHeightPx,
+  };
 }
 
 function renderCaptionBlock(
@@ -528,7 +783,7 @@ function renderCaptionBlock(
   }
   if (pageOpacity <= 0.002) return;
 
-  const fontPx = resolveFontPx(preset, height);
+  const baseFontPx = resolveFontPx(preset, height);
   const resolvedFont = fonts
     ? fonts.resolveCanvasFontFamily(preset.fontFamily, preset.fontAssetId)
     : preset.fontFamily;
@@ -536,24 +791,22 @@ function renderCaptionBlock(
     preset.fontStyle === 'italic' || preset.fontStyle === 'oblique' ? preset.fontStyle : 'normal';
   const letterSpacing = preset.letterSpacing ?? 0;
 
-  setCanvasFont(ctx, {
-    fontStyle,
-    fontWeight: clamp(preset.fontWeight || 400, 100, 1000),
-    fontSize: fontPx,
-    fontFamily: resolvedFont,
-    letterSpacing,
-  });
-
   const curIdx = captionNeedsWordActiveState(preset) ? currentWordIndex(page, ms) : -1;
-  const { lines, lineHeightPx } = buildRenderedLineTokens(
+  const { effectiveFontPx: fontPx, lines, lineHeightPx } = layoutCaptionLines(
     ctx,
     page,
     preset,
-    fontPx,
+    baseFontPx,
     placement.maxWidth,
     curIdx,
     motionPreset,
     ms,
+    {
+      fontStyle,
+      fontWeight: clamp(preset.fontWeight || 400, 100, 1000),
+      resolvedFont,
+      letterSpacing,
+    },
   );
 
   let bilingualH = 0;
@@ -589,7 +842,7 @@ function renderCaptionBlock(
   if (placement.rotationDeg !== 0) {
     ctx.rotate((placement.rotationDeg * Math.PI) / 180);
   }
-  ctx.scale(placement.scale * pageScale, placement.scale * pageScale);
+  ctx.scale(placement.scaleX * pageScale, placement.scaleY * pageScale);
   ctx.translate(-pivotX, -pivotY);
 
   // Render caption lines
@@ -999,6 +1252,165 @@ export function isCaptionOverlayPerFrameAnimated(overlay: PlannedCaptionOverlay)
   });
 }
 
+interface MeasuredBlockMetrics {
+  placement: ReturnType<typeof collectPlacement>;
+  fontPx: number;
+  pageOpacity: number;
+  pageTranslateY: number;
+  pageScale: number;
+  blockTopY: number;
+  totalBlockH: number;
+  minLeft: number;
+  maxRight: number;
+  strokeW: number;
+  borderW: number;
+  shadowBlur: number;
+  shadowOffX: number;
+  shadowOffY: number;
+}
+
+function measureCaptionBlockLayout(
+  ctx: Canvas2DContextLike,
+  block: PlacedCaptionBlock,
+  template: CaptionTemplate,
+  width: number,
+  height: number,
+  ms: number,
+  fonts?: FontRegistry,
+): MeasuredBlockMetrics | null {
+  const { page, preset, motionPreset, bilingualText } = block;
+  const placement = collectPlacement(block.layout, template, width, height);
+  if (placement.opacity <= 0.002) return null;
+
+  const resScale = height / 1080;
+  let pageOpacity = 1;
+  let pageTranslateY = 0;
+  let pageScale = 1;
+  if (motionPreset === 'fade-up' || motionPreset === 'pop') {
+    const enter = easeOutCubic((ms - page.start) / PAGE_ENTER_MS);
+    const exit = clamp01((page.end - ms) / PAGE_EXIT_MS);
+    pageOpacity = Math.min(enter, exit);
+    if (motionPreset === 'fade-up') {
+      pageTranslateY = (1 - enter) * 18 * resScale;
+    } else {
+      const back = easeOutBack((ms - page.start) / PAGE_ENTER_MS);
+      pageScale = 0.78 + back * 0.22;
+    }
+  }
+
+  const baseFontPx = resolveFontPx(preset, height);
+  const resolvedFont = fonts
+    ? fonts.resolveCanvasFontFamily(preset.fontFamily, preset.fontAssetId)
+    : preset.fontFamily;
+  const fontStyle =
+    preset.fontStyle === 'italic' || preset.fontStyle === 'oblique' ? preset.fontStyle : 'normal';
+  const letterSpacing = preset.letterSpacing ?? 0;
+
+  const curIdx = captionNeedsWordActiveState(preset) ? currentWordIndex(page, ms) : -1;
+  const { effectiveFontPx: fontPx, lines, lineHeightPx } = layoutCaptionLines(
+    ctx,
+    page,
+    preset,
+    baseFontPx,
+    placement.maxWidth,
+    curIdx,
+    motionPreset,
+    ms,
+    {
+      fontStyle,
+      fontWeight: clamp(preset.fontWeight || 400, 100, 1000),
+      resolvedFont,
+      letterSpacing,
+    },
+  );
+
+  let bilingualH = 0;
+  let bilingualW = 0;
+  if (bilingualText) {
+    const bilingualFontPx =
+      template === 'netflix'
+        ? 42 * resScale
+        : template === 'tiktok'
+          ? 54 * resScale
+          : 40 * resScale;
+    bilingualH = bilingualFontPx * 1.25 + fontPx * 0.35;
+    setCanvasFont(ctx, {
+      fontWeight: 600,
+      fontSize: bilingualFontPx,
+      fontFamily: resolvedFont,
+    });
+    bilingualW = ctx.measureText(bilingualText).width + bilingualFontPx * 0.5;
+  }
+
+  const totalBlockH = lines.length * lineHeightPx + bilingualH;
+  const blockTopY =
+    placement.vertical === 'top'
+      ? placement.yAnchor
+      : placement.vertical === 'middle'
+        ? placement.yAnchor - totalBlockH / 2
+        : placement.yAnchor - totalBlockH;
+
+  const align = preset.textAlign ?? placement.horizontal;
+  const wordGap = fontPx * 0.2;
+
+  let minLeft = Infinity;
+  let maxRight = -Infinity;
+  for (let li = 0; li < lines.length; li += 1) {
+    const lineTokens = lines[li]!;
+    let lineW = 0;
+    for (let ti = 0; ti < lineTokens.length; ti += 1) {
+      const tok = lineTokens[ti]!;
+      const prev = ti > 0 ? lineTokens[ti - 1]!.word : undefined;
+      const needsGap =
+        ti > 0 &&
+        !preset.wholeLine &&
+        prev !== undefined &&
+        joinCaptionWords([prev, tok.word]) !== `${prev.text}${tok.word.text}`;
+      if (needsGap) lineW += wordGap;
+      lineW += tok.width + tok.boxPadX * 2;
+    }
+    const lineStart =
+      align === 'left'
+        ? placement.xCenter - placement.maxWidth / 2
+        : align === 'right'
+          ? placement.xCenter + placement.maxWidth / 2 - lineW
+          : placement.xCenter - lineW / 2;
+    if (lineStart < minLeft) minLeft = lineStart;
+    if (lineStart + lineW > maxRight) maxRight = lineStart + lineW;
+  }
+
+  if (bilingualW > 0) {
+    minLeft = Math.min(minLeft, placement.xCenter - bilingualW / 2);
+    maxRight = Math.max(maxRight, placement.xCenter + bilingualW / 2);
+  }
+  if (!Number.isFinite(minLeft) || !Number.isFinite(maxRight)) return null;
+
+  const textShadow = parseFirstCssShadow(preset.textShadow, preset.textShadowSize);
+  const boxShadow = parseFirstCssShadow(preset.boxShadow, preset.boxShadowSize);
+  const shadowBlur = Math.max(textShadow?.blur ?? 0, boxShadow?.blur ?? 0);
+  const shadowOffX = Math.max(Math.abs(textShadow?.offsetX ?? 0), Math.abs(boxShadow?.offsetX ?? 0));
+  const shadowOffY = Math.max(Math.abs(textShadow?.offsetY ?? 0), Math.abs(boxShadow?.offsetY ?? 0));
+  const strokeW = Math.max(0, (preset.strokeWidth ?? 0) * 0.5);
+  const borderW = Math.max(0, preset.boxBorderWidth ?? 0);
+
+  return {
+    placement,
+    fontPx,
+    pageOpacity,
+    pageTranslateY,
+    pageScale,
+    blockTopY,
+    totalBlockH,
+    minLeft,
+    maxRight,
+    strokeW,
+    borderW,
+    shadowBlur,
+    shadowOffX,
+    shadowOffY,
+  };
+}
+
 export function computeCaptionOverlayBounds(
   overlay: PlannedCaptionOverlay,
   width: number,
@@ -1018,123 +1430,10 @@ export function computeCaptionOverlayBounds(
   let globalMaxY = -Infinity;
 
   for (const block of blocks) {
-    const { page, preset, motionPreset, bilingualText } = block;
-    const placement = collectPlacement(block.layout, captions.template, width, height);
-    if (placement.opacity <= 0.002) continue;
+    const m = measureCaptionBlockLayout(ctx, block, captions.template, width, height, ms, fonts);
+    if (!m || m.pageOpacity <= 0.002) continue;
 
-    let pageOpacity = 1;
-    let pageTranslateY = 0;
-    let pageScale = 1;
-    if (motionPreset === 'fade-up' || motionPreset === 'pop') {
-      const enter = easeOutCubic((ms - page.start) / PAGE_ENTER_MS);
-      const exit = clamp01((page.end - ms) / PAGE_EXIT_MS);
-      pageOpacity = Math.min(enter, exit);
-      if (motionPreset === 'fade-up') {
-        pageTranslateY = (1 - enter) * 18 * resScale;
-      } else {
-        const back = easeOutBack((ms - page.start) / PAGE_ENTER_MS);
-        pageScale = 0.78 + back * 0.22;
-      }
-    }
-    if (pageOpacity <= 0.002) continue;
-
-    const fontPx = resolveFontPx(preset, height);
-    const resolvedFont = fonts
-      ? fonts.resolveCanvasFontFamily(preset.fontFamily, preset.fontAssetId)
-      : preset.fontFamily;
-    const fontStyle =
-      preset.fontStyle === 'italic' || preset.fontStyle === 'oblique' ? preset.fontStyle : 'normal';
-    const letterSpacing = preset.letterSpacing ?? 0;
-
-    setCanvasFont(ctx, {
-      fontStyle,
-      fontWeight: clamp(preset.fontWeight || 400, 100, 1000),
-      fontSize: fontPx,
-      fontFamily: resolvedFont,
-      letterSpacing,
-    });
-
-    const curIdx = captionNeedsWordActiveState(preset) ? currentWordIndex(page, ms) : -1;
-    const { lines, lineHeightPx } = buildRenderedLineTokens(
-      ctx,
-      page,
-      preset,
-      fontPx,
-      placement.maxWidth,
-      curIdx,
-      motionPreset,
-      ms,
-    );
-
-    let bilingualH = 0;
-    let bilingualW = 0;
-    if (bilingualText) {
-      const bilingualFontPx =
-        captions.template === 'netflix'
-          ? 42 * resScale
-          : captions.template === 'tiktok'
-            ? 54 * resScale
-            : 40 * resScale;
-      bilingualH = bilingualFontPx * 1.25 + fontPx * 0.35;
-      setCanvasFont(ctx, {
-        fontWeight: 600,
-        fontSize: bilingualFontPx,
-        fontFamily: resolvedFont,
-      });
-      bilingualW = ctx.measureText(bilingualText).width + bilingualFontPx * 0.5;
-    }
-
-    const totalBlockH = lines.length * lineHeightPx + bilingualH;
-    const blockTopY =
-      placement.vertical === 'top'
-        ? placement.yAnchor
-        : placement.vertical === 'middle'
-          ? placement.yAnchor - totalBlockH / 2
-          : placement.yAnchor - totalBlockH;
-
-    const align = preset.textAlign ?? placement.horizontal;
-    const wordGap = fontPx * 0.2;
-
-    let minLeft = Infinity;
-    let maxRight = -Infinity;
-    for (let li = 0; li < lines.length; li += 1) {
-      const lineTokens = lines[li]!;
-      let lineW = 0;
-      for (let ti = 0; ti < lineTokens.length; ti += 1) {
-        const tok = lineTokens[ti]!;
-        const prev = ti > 0 ? lineTokens[ti - 1]!.word : undefined;
-        const needsGap =
-          ti > 0 &&
-          !preset.wholeLine &&
-          prev !== undefined &&
-          joinCaptionWords([prev, tok.word]) !== `${prev.text}${tok.word.text}`;
-        if (needsGap) lineW += wordGap;
-        lineW += tok.width + tok.boxPadX * 2;
-      }
-      const lineStart =
-        align === 'left'
-          ? placement.xCenter - placement.maxWidth / 2
-          : align === 'right'
-            ? placement.xCenter + placement.maxWidth / 2 - lineW
-            : placement.xCenter - lineW / 2;
-      if (lineStart < minLeft) minLeft = lineStart;
-      if (lineStart + lineW > maxRight) maxRight = lineStart + lineW;
-    }
-
-    if (bilingualW > 0) {
-      minLeft = Math.min(minLeft, placement.xCenter - bilingualW / 2);
-      maxRight = Math.max(maxRight, placement.xCenter + bilingualW / 2);
-    }
-    if (!Number.isFinite(minLeft) || !Number.isFinite(maxRight)) continue;
-
-    const textShadow = parseFirstCssShadow(preset.textShadow, preset.textShadowSize);
-    const boxShadow = parseFirstCssShadow(preset.boxShadow, preset.boxShadowSize);
-    const shadowBlur = Math.max(textShadow?.blur ?? 0, boxShadow?.blur ?? 0);
-    const shadowOffX = Math.max(Math.abs(textShadow?.offsetX ?? 0), Math.abs(boxShadow?.offsetX ?? 0));
-    const shadowOffY = Math.max(Math.abs(textShadow?.offsetY ?? 0), Math.abs(boxShadow?.offsetY ?? 0));
-    const strokeW = Math.max(0, (preset.strokeWidth ?? 0) * 0.5);
-    const borderW = Math.max(0, preset.boxBorderWidth ?? 0);
-
+    const { placement, fontPx, pageTranslateY, pageScale, blockTopY, totalBlockH, minLeft, maxRight, strokeW, borderW, shadowBlur, shadowOffX, shadowOffY } = m;
     const padX = Math.max(48 * resScale, strokeW + borderW + shadowBlur * 2.5 + shadowOffX + fontPx * 0.45);
     const padY = Math.max(40 * resScale, strokeW + borderW + shadowBlur * 2.5 + shadowOffY + fontPx * 0.45);
 
@@ -1146,8 +1445,9 @@ export function computeCaptionOverlayBounds(
     const pivotX = placement.xCenter;
     const pivotY = blockTopY + totalBlockH / 2;
     const tokExtraScale =
-      motionPreset === 'word-pop' || motionPreset === 'karaoke-pulse' ? 1.12 : 1;
-    const scaleTotal = placement.scale * Math.max(1, pageScale) * tokExtraScale;
+      block.motionPreset === 'word-pop' || block.motionPreset === 'karaoke-pulse' ? 1.12 : 1;
+    const scaleTotalX = placement.scaleX * Math.max(1, pageScale) * tokExtraScale;
+    const scaleTotalY = placement.scaleY * Math.max(1, pageScale) * tokExtraScale;
     const rad = (placement.rotationDeg * Math.PI) / 180;
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
@@ -1159,8 +1459,8 @@ export function computeCaptionOverlayBounds(
       [lx1, ly1],
     ];
     for (const [cx, cy] of corners) {
-      const dx = (cx - pivotX) * scaleTotal;
-      const dy = (cy - pivotY) * scaleTotal;
+      const dx = (cx - pivotX) * scaleTotalX;
+      const dy = (cy - pivotY) * scaleTotalY;
       const rx = pivotX + dx * cos - dy * sin;
       const ry = pivotY + pageTranslateY + dx * sin + dy * cos;
       if (rx < globalMinX) globalMinX = rx;
@@ -1184,6 +1484,126 @@ export function computeCaptionOverlayBounds(
     return { x: 0, y: 0, width, height };
   }
   return { x: x0, y: y0, width: cropW, height: cropH };
+}
+
+export interface MeasuredCaptionPoint {
+  x: number;
+  y: number;
+}
+
+export interface MeasuredCaptionGeometry {
+  rect: { x: number; y: number; width: number; height: number };
+  corners: [MeasuredCaptionPoint, MeasuredCaptionPoint, MeasuredCaptionPoint, MeasuredCaptionPoint];
+  handles: Record<'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w', MeasuredCaptionPoint>;
+  center: MeasuredCaptionPoint;
+  rotationDeg: number;
+  scaleX: number;
+  scaleY: number;
+  verticalAnchor: 'top' | 'middle' | 'bottom';
+  anchor: CaptionAnchor;
+  offsetXRatio: number;
+  offsetYRatio: number;
+  widthRatio: number;
+  opacity: number;
+}
+
+export function measureCaptionOverlayGeometry(
+  overlay: PlannedCaptionOverlay,
+  width: number,
+  height: number,
+  fonts?: FontRegistry,
+): MeasuredCaptionGeometry | null {
+  const blocks = resolveCaptionOverlayBlocks(overlay);
+  if (blocks.length === 0) return null;
+
+  const { captions, timelineMs: ms } = overlay;
+  const ctx = getCaptionMeasureCtx();
+  const resScale = height / 1080;
+
+  let primaryBlock: PlacedCaptionBlock | null = null;
+  let primaryMetrics: MeasuredBlockMetrics | null = null;
+  for (const block of blocks) {
+    const m = measureCaptionBlockLayout(ctx, block, captions.template, width, height, ms, fonts);
+    if (m) {
+      primaryBlock = block;
+      primaryMetrics = m;
+      break;
+    }
+  }
+  if (!primaryBlock || !primaryMetrics) return null;
+
+  const {
+    placement,
+    fontPx,
+    blockTopY,
+    totalBlockH,
+    minLeft,
+    maxRight,
+    strokeW,
+    borderW,
+  } = primaryMetrics;
+
+  const padX = Math.max(10 * resScale, strokeW + borderW + fontPx * 0.16);
+  const padY = Math.max(6 * resScale, strokeW + borderW + fontPx * 0.08);
+  const lx0 = minLeft - padX;
+  const ly0 = blockTopY - padY;
+  const lx1 = maxRight + padX;
+  const ly1 = blockTopY + totalBlockH + padY;
+  const lmx = (lx0 + lx1) / 2;
+  const lmy = (ly0 + ly1) / 2;
+
+  const pivotX = placement.xCenter;
+  const pivotY = blockTopY + totalBlockH / 2;
+  const rad = (placement.rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+
+  const xf = (lx: number, ly: number): MeasuredCaptionPoint => {
+    const dx = (lx - pivotX) * placement.scaleX;
+    const dy = (ly - pivotY) * placement.scaleY;
+    return {
+      x: pivotX + dx * cos - dy * sin,
+      y: pivotY + dx * sin + dy * cos,
+    };
+  };
+
+  const nw = xf(lx0, ly0);
+  const n = xf(lmx, ly0);
+  const ne = xf(lx1, ly0);
+  const e = xf(lx1, lmy);
+  const se = xf(lx1, ly1);
+  const s = xf(lmx, ly1);
+  const sw = xf(lx0, ly1);
+  const w = xf(lx0, lmy);
+  const center = xf(lmx, lmy);
+
+  const xs = [nw.x, ne.x, se.x, sw.x];
+  const ys = [nw.y, ne.y, se.y, sw.y];
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+
+  return {
+    rect: {
+      x: minX,
+      y: minY,
+      width: Math.max(1, maxX - minX),
+      height: Math.max(1, maxY - minY),
+    },
+    corners: [nw, ne, se, sw],
+    handles: { nw, n, ne, e, se, s, sw, w },
+    center,
+    rotationDeg: placement.rotationDeg,
+    scaleX: placement.scaleX,
+    scaleY: placement.scaleY,
+    verticalAnchor: placement.vertical,
+    anchor: primaryBlock.layout?.anchor ?? 'bottom-center',
+    offsetXRatio: primaryBlock.layout?.offsetXRatio ?? 0,
+    offsetYRatio: primaryBlock.layout?.offsetYRatio ?? 0,
+    widthRatio: primaryBlock.layout?.widthRatio ?? 0.8,
+    opacity: placement.opacity,
+  };
 }
 
 export function renderCaptionsOverlayToContext(

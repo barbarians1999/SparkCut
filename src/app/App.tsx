@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
-import { PanelRightClose, PanelRightOpen } from 'lucide-react';
+import { ArrowUpCircle, ExternalLink, PanelRightClose, PanelRightOpen, X } from 'lucide-react';
 import type {
   DirectoryWatchRule,
   PasteAttributesMask,
@@ -22,7 +22,7 @@ import { PasteAttributesModal } from './components/PasteAttributesModal';
 import { PreviewCanvas } from './components/PreviewCanvas';
 import { ProjectDashboard } from './components/ProjectDashboard';
 import { SceneDetectModal } from './components/SceneDetectModal';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { TimelinePanel } from './components/TimelinePanel';
 import { TopBar } from './components/TopBar';
@@ -49,17 +49,10 @@ import type {
   PreviewQualityPref,
   ProjectLockStatus,
   ProxyResolutionPref,
+  ReleaseUpdateInfo,
   RuntimeConfig,
   TranscriptScriptCutProps,
 } from './types';
-
-const REGION_EFFECT_ASSET_IDS = new Set<string>([
-  'builtin:fx-local-gaussian-blur',
-  'builtin:fx-local-mosaic',
-  'builtin:fx-rect-mask',
-  'builtin:fx-circle-mask',
-  'builtin:fx-magnify',
-]);
 
 interface ExtendedFxClipboard extends ClipFxClipboard {
   mask?: TimelineItem['mask'];
@@ -212,6 +205,8 @@ export function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [deletedProjects, setDeletedProjects] = useState<ProjectSummary[]>([]);
   const [loadingDash, setLoadingDash] = useState(true);
+  const [refreshingDash, setRefreshingDash] = useState(false);
+  const [refreshingProject, setRefreshingProject] = useState(false);
 
   const [activeProject, setActiveProject] = useState<ProjectDoc | null>(null);
   const [activeTimelineId, setActiveTimelineId] = useState<string>('main');
@@ -237,6 +232,14 @@ export function App() {
   const [showVersions, setShowVersions] = useState(false);
   const [showMcpGuide, setShowMcpGuide] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('appearance');
+  const [availableUpdate, setAvailableUpdate] = useState<ReleaseUpdateInfo | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const autoUpdateCheckedRef = useRef(false);
+  const openSettingsAt = useCallback((tab: SettingsTab = 'appearance') => {
+    setSettingsInitialTab(tab);
+    setShowSettings(true);
+  }, []);
   const [showTranscriptWorkspace, setShowTranscriptWorkspace] = useState(false);
   const [showSceneDetect, setShowSceneDetect] = useState(false);
   const [autoAsrOnImport, setAutoAsrOnImport] = useState(false);
@@ -375,6 +378,8 @@ export function App() {
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeProjectIdRef = useRef<string | null>(null);
   activeProjectIdRef.current = activeProject?.id ?? null;
+  const activeTimelineIdRef = useRef<string>('main');
+  activeTimelineIdRef.current = activeTimelineId;
   const runtimeConfigRef = useRef<RuntimeConfig | null>(null);
   runtimeConfigRef.current = runtimeConfig;
   const hasLoadedProjectsRef = useRef(false);
@@ -413,14 +418,20 @@ export function App() {
     setSelectedCueId(null);
   }, []);
 
-  const handleSelectCue = useCallback((cueId: string | null) => {
-    setSelectedCueId(cueId);
-    if (cueId !== null) {
-      setSelectedIds([]);
-      setSelectedItemId(null);
-      setSelectedSubTarget(null);
-    }
-  }, []);
+  const handleSelectCue = useCallback(
+    (cueId: string | null) => {
+      setSelectedCueId(cueId);
+      if (cueId !== null) {
+        setSelectedIds([]);
+        setSelectedItemId(null);
+        setSelectedSubTarget(null);
+        if (isNarrowViewport) {
+          setInspectorDrawerOpen(true);
+        }
+      }
+    },
+    [isNarrowViewport],
+  );
 
   const handleSelectTransition = useCallback(
     (transitionId: string | null, incomingItemId?: string) => {
@@ -521,6 +532,7 @@ export function App() {
   // Initial bootstrap
   useEffect(() => {
     let cancelled = false;
+    let autoUpdateTimer: ReturnType<typeof setTimeout> | null = null;
     const init = async () => {
       let cfg: RuntimeConfig;
       try {
@@ -576,6 +588,26 @@ export function App() {
           } catch {
             // ignore storage errors
           }
+          if (appCfg.autoCheckUpdate !== false && !autoUpdateCheckedRef.current) {
+            autoUpdateCheckedRef.current = true;
+            autoUpdateTimer = setTimeout(() => {
+              if (cancelled) return;
+              void window.zrjdApi
+                .checkUpdate?.({ auto: true })
+                .then((res) => {
+                  if (cancelled || !res?.ok || !res.hasUpdate) return;
+                  setAvailableUpdate(res);
+                  let skipped = false;
+                  try {
+                    skipped = localStorage.getItem('zrjd.skippedUpdateVersion') === res.latestVersion;
+                  } catch {
+                    // ignore
+                  }
+                  setUpdateBannerDismissed(skipped);
+                })
+                .catch(() => {});
+            }, 1500);
+          }
         })
         .catch(() => {});
 
@@ -595,8 +627,17 @@ export function App() {
     void init();
     return () => {
       cancelled = true;
+      if (autoUpdateTimer) clearTimeout(autoUpdateTimer);
     };
   }, [refreshProjects, refreshImportedFonts, showToast]);
+
+  useEffect(() => {
+    const unsub = window.zrjdApi?.onWindowHidden?.(() => {
+      setIsPlaying(false);
+      setShuttleSpeed(0);
+    });
+    return typeof unsub === 'function' ? unsub : undefined;
+  }, []);
 
   // Forward timeline/preview playback activity to main-process ProxyManager
   useEffect(() => {
@@ -607,7 +648,7 @@ export function App() {
   }, [runtimeConfig?.smokeMode]);
 
   const openProjectById = useCallback(
-    async (projectId: string, preserveEditorState = false) => {
+    async (projectId: string, preserveEditorState = false): Promise<ProjectDoc | null> => {
       try {
         const res = await window.zrjdApi.openProject(projectId);
         const doc = res.doc;
@@ -626,16 +667,90 @@ export function App() {
           setShuttleSpeed(0);
           setSaveState('saved');
         } else {
-          setActiveTimelineId((prev) =>
-            doc.timelines[prev] ? prev : doc.activeTimelineId,
-          );
+          const prevTlId = activeTimelineIdRef.current;
+          const nextTlId = doc.timelines[prevTlId] ? prevTlId : doc.activeTimelineId;
+          setActiveTimelineId(nextTlId);
+          const nextTl = doc.timelines[nextTlId] ?? Object.values(doc.timelines)[0];
+          const nextItems = nextTl?.items ?? {};
+          setSelectedIds((prev) => prev.filter((id) => Boolean(nextItems[id])));
+          setSelectedItemId((prev) => (prev && nextItems[prev] ? prev : null));
+          setSelectedLibraryAssetId((prev) => (prev && doc.media[prev] ? prev : null));
+          if (nextTl) {
+            const maxFrame = Math.max(0, timelineDurationFrames(nextTl) - 1);
+            setPlayheadFrame((prev) => Math.max(0, Math.min(maxFrame, prev)));
+          }
         }
+        return doc;
       } catch (err) {
         showToast(err instanceof Error ? err.message : String(err));
+        return null;
       }
     },
     [enqueueProjectProxies, showToast],
   );
+
+  const handleRefreshDashboard = useCallback(async () => {
+    if (refreshingDash) return;
+    setRefreshingDash(true);
+    try {
+      await Promise.all([
+        refreshProjects({ showLoading: false }),
+        refreshImportedFonts(),
+      ]);
+      showToast(tt('已刷新工程列表', 'Projects refreshed'));
+    } finally {
+      setRefreshingDash(false);
+    }
+  }, [refreshingDash, refreshProjects, refreshImportedFonts, showToast, tt]);
+
+  const handleRefreshActiveProject = useCallback(async () => {
+    if (!activeProject || refreshingProject) return;
+    const projectId = activeProject.id;
+    const prevRevision = activeProject.revision;
+    setRefreshingProject(true);
+    try {
+      if (runtimeConfig?.smokeMode) {
+        showToast(tt('已是最新版本', 'Already up to date'));
+        return;
+      }
+      const [reloadedDoc] = await Promise.all([
+        openProjectById(projectId, true),
+        refreshImportedFonts(),
+        window.zrjdApi
+          .getProjectLock(projectId)
+          .then((st) => setLockStatus(st))
+          .catch(() => {}),
+        window.zrjdApi
+          .listWatchDirs?.(projectId)
+          .then((rules) => {
+            if (Array.isArray(rules)) setWatchRules(rules);
+          })
+          .catch(() => {}),
+      ]);
+      if (reloadedDoc) {
+        setSaveState('saved');
+        if (reloadedDoc.revision !== prevRevision) {
+          showToast(
+            tt('已同步最新修改（第 {rev} 次保存）', 'Synced latest edits (Save #{rev})', {
+              rev: reloadedDoc.revision,
+            }),
+          );
+        } else {
+          showToast(tt('已是最新版本', 'Already up to date'));
+        }
+      }
+    } finally {
+      setRefreshingProject(false);
+    }
+  }, [
+    activeProject,
+    refreshingProject,
+    runtimeConfig?.smokeMode,
+    openProjectById,
+    refreshImportedFonts,
+    showToast,
+    tt,
+  ]);
 
   // Subscribe to MCP/CLI committed events -> atomic UI reload preserving playhead & zoom
   useEffect(() => {
@@ -2317,6 +2432,78 @@ export function App() {
     void window.zrjdApi.windowControl(action);
   };
 
+  const handleHideToBackground = useCallback(() => {
+    setIsPlaying(false);
+    setShuttleSpeed(0);
+  }, []);
+
+  const updateBannerEl =
+    availableUpdate?.ok && availableUpdate.hasUpdate && !updateBannerDismissed && !showSettings ? (
+      <div
+        className="zrjd-update-toast"
+        role="status"
+        aria-label={tt('软件更新提醒', 'Software Update Available')}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <ArrowUpCircle size={15} color="var(--accent)" />
+            <strong style={{ fontSize: 12.5 }}>
+              {tt('发现新版本 v{ver}', 'Version v{ver} Available', {
+                ver: availableUpdate.latestVersion,
+              })}
+            </strong>
+          </div>
+          <button
+            type="button"
+            className="zrjd-icon-btn zrjd-btn-sm"
+            onClick={() => setUpdateBannerDismissed(true)}
+            aria-label={tt('关闭', 'Close')}
+          >
+            <X size={13} />
+          </button>
+        </div>
+        <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+          {tt('当前版本 v{cur}', 'Current v{cur}', { cur: availableUpdate.currentVersion })}
+        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
+            onClick={() => {
+              setUpdateBannerDismissed(true);
+              openSettingsAt('updates');
+            }}
+          >
+            {tt('前往更新', 'Update')}
+          </button>
+          {availableUpdate.releasePageUrl && (
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm"
+              onClick={() => void window.zrjdApi?.openExternalUrl?.(availableUpdate.releasePageUrl!)}
+            >
+              <ExternalLink size={12} />
+              GitHub
+            </button>
+          )}
+          <button
+            type="button"
+            className="zrjd-btn zrjd-btn-sm"
+            onClick={() => {
+              try {
+                localStorage.setItem('zrjd.skippedUpdateVersion', availableUpdate.latestVersion);
+              } catch {
+                // ignore
+              }
+              setUpdateBannerDismissed(true);
+            }}
+          >
+            {tt('跳过此版', 'Skip')}
+          </button>
+        </div>
+      </div>
+    ) : null;
+
   if (!activeProject || !activeTimeline) {
     return (
       <>
@@ -2326,6 +2513,9 @@ export function App() {
           hwPolicy={hwPolicy}
           runtimeConfig={runtimeConfig}
           loading={loadingDash}
+          refreshing={refreshingDash}
+          availableUpdate={availableUpdate}
+          onRefreshProjects={handleRefreshDashboard}
           onOpenProject={(id) => void openProjectById(id, false)}
           onCreateProject={async (opts) => {
             const created = await window.zrjdApi.createProject(opts);
@@ -2345,7 +2535,8 @@ export function App() {
             await refreshProjects();
           }}
           onOpenMcpGuide={() => setShowMcpGuide(true)}
-          onOpenSettings={() => setShowSettings(true)}
+          onOpenSettings={() => openSettingsAt('appearance')}
+          onOpenUpdates={() => openSettingsAt('updates')}
           onWindowControl={handleWindowControl}
         />
         <McpGuideModal
@@ -2355,6 +2546,9 @@ export function App() {
         />
         <SettingsModal
           open={showSettings}
+          initialTab={settingsInitialTab}
+          initialUpdateInfo={availableUpdate}
+          onUpdateInfoChange={setAvailableUpdate}
           onClose={() => {
             setShowSettings(false);
             void refreshImportedFonts();
@@ -2376,7 +2570,8 @@ export function App() {
           onOpenMcpGuide={() => setShowMcpGuide(true)}
           onToast={showToast}
         />
-        <WindowCloseConfirmDialog />
+        <WindowCloseConfirmDialog onHideToBackground={handleHideToBackground} />
+        {updateBannerEl}
         {toast && <div className="zrjd-toast">{toast}</div>}
       </>
     );
@@ -2402,6 +2597,7 @@ export function App() {
         lockStatus={lockStatus}
         platform={runtimeConfig?.platform ?? 'win32'}
         saveState={saveState}
+        refreshing={refreshingProject}
         onRetrySave={() => {
           const last = lastFailedMutationRef.current;
           if (last) {
@@ -2410,6 +2606,7 @@ export function App() {
             void openProjectById(activeProject.id, true).then(() => setSaveState('saved'));
           }
         }}
+        onRefreshProject={handleRefreshActiveProject}
         onBackToDashboard={() => {
           setIsPlaying(false);
           setShuttleSpeed(0);
@@ -2441,7 +2638,9 @@ export function App() {
         onOpenShortcuts={() => setShowShortcuts(true)}
         onOpenVersionHistory={() => setShowVersions(true)}
         onOpenMcpGuide={() => setShowMcpGuide(true)}
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={() => openSettingsAt('appearance')}
+        onOpenUpdates={() => openSettingsAt('updates')}
+        availableUpdate={availableUpdate}
         onOpenTranscriptWorkspace={() => setShowTranscriptWorkspace(true)}
         onOpenSceneDetect={() => setShowSceneDetect(true)}
         onWindowControl={handleWindowControl}
@@ -2657,8 +2856,9 @@ export function App() {
             if (explicitItemId && explicitItemId !== selectedItem?.id) {
               handleSelectItemIds([explicitItemId]);
             }
-            if (REGION_EFFECT_ASSET_IDS.has(assetId) && typeof fxId === 'string') {
+            if (typeof fxId === 'string') {
               setSelectedSubTarget({ kind: 'effect', itemId: targetId, effectId: fxId });
+              if (isNarrowViewport) setInspectorDrawerOpen(true);
             }
           }}
           onApplyTransition={async (transitionType: string) => {
@@ -2754,8 +2954,9 @@ export function App() {
             if (explicitItemId && explicitItemId !== selectedItem?.id) {
               handleSelectItemIds([explicitItemId]);
             }
-            if (REGION_EFFECT_ASSET_IDS.has(assetId) && typeof fxId === 'string') {
+            if (typeof fxId === 'string') {
               setSelectedSubTarget({ kind: 'effect', itemId: targetId, effectId: fxId });
+              if (isNarrowViewport) setInspectorDrawerOpen(true);
             }
           }}
           onCommitCaptionCueText={async (trackId, cueIndex, text) => {
@@ -2764,6 +2965,14 @@ export function App() {
               captionTrackId: trackId,
               trackId,
               json: { index: cueIndex, text },
+            });
+          }}
+          onCommitCaptionLayout={async (trackId, layoutPatch) => {
+            await runUiTool('edit_captions', {
+              action: 'layout',
+              captionTrackId: trackId,
+              trackId,
+              json: layoutPatch,
             });
           }}
           onSeekFrame={seekToFrame}
@@ -2893,12 +3102,20 @@ export function App() {
               assetId,
             })) as { effect?: { id?: string } } | null;
             const fxId = res?.effect?.id;
-            if (REGION_EFFECT_ASSET_IDS.has(assetId) && typeof fxId === 'string') {
+            if (typeof fxId === 'string') {
               setSelectedSubTarget({ kind: 'effect', itemId, effectId: fxId });
+              if (isNarrowViewport) setInspectorDrawerOpen(true);
             }
           }}
           selectedSubTarget={selectedSubTarget}
           onSelectSubTarget={setSelectedSubTarget}
+          selectedCueId={selectedCueId}
+          onSelectCue={handleSelectCue}
+          isPlaying={isPlaying}
+          onUpdateCaptions={async (args) => {
+            await runUiTool('edit_captions', args);
+          }}
+          onOpenTranscriptWorkspace={() => setShowTranscriptWorkspace(true)}
           onSetZoom={async (itemId, zoom) => {
             if (!zoom) {
               await runUiTool('edit_item', {
@@ -3053,8 +3270,9 @@ export function App() {
           if (explicitItemId && explicitItemId !== selectedItem?.id) {
             handleSelectItemIds([explicitItemId]);
           }
-          if (REGION_EFFECT_ASSET_IDS.has(assetId) && typeof fxId === 'string') {
+          if (typeof fxId === 'string') {
             setSelectedSubTarget({ kind: 'effect', itemId: targetId, effectId: fxId });
+            if (isNarrowViewport) setInspectorDrawerOpen(true);
           }
         }}
         selectedCueId={selectedCueId}
@@ -3296,7 +3514,9 @@ export function App() {
         open={showVersions}
         projectId={activeProject.id}
         currentRevision={activeProject.revision}
-        onRestored={() => openProjectById(activeProject.id, true)}
+        onRestored={async () => {
+          await openProjectById(activeProject.id, true);
+        }}
         onClose={() => setShowVersions(false)}
         onToast={showToast}
       />
@@ -3309,6 +3529,9 @@ export function App() {
 
       <SettingsModal
         open={showSettings}
+        initialTab={settingsInitialTab}
+        initialUpdateInfo={availableUpdate}
+        onUpdateInfoChange={setAvailableUpdate}
         projectId={activeProject.id}
         onClose={() => {
           setShowSettings(false);
@@ -3345,7 +3568,9 @@ export function App() {
         onToast={showToast}
       />
 
-      <WindowCloseConfirmDialog />
+      <WindowCloseConfirmDialog onHideToBackground={handleHideToBackground} />
+
+      {updateBannerEl}
 
       {toast && <div className="zrjd-toast">{toast}</div>}
     </div>

@@ -1078,6 +1078,8 @@ export const MCP_TOOL_CATALOG: readonly CatalogToolEntry[] = [
           templatePreset: { type: 'string' },
           preset: { type: 'string' },
           motionPreset: { type: 'string', enum: CAPTION_MOTION_OPTIONS.map((m) => m.id) },
+          pacing: { type: 'string', enum: ['word', 'phrase'] },
+          maxLines: { type: 'integer', minimum: 1 },
           trackId: { type: 'string' },
           trackOrder: { type: ['number', 'string'] },
           list: { type: 'boolean' },

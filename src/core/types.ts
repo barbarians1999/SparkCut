@@ -123,6 +123,8 @@ export interface CaptionLayout {
   offsetYRatio?: number;
   widthRatio?: number;
   scale?: number;
+  scaleX?: number;
+  scaleY?: number;
   rotation?: number;
   opacity?: number;
 }
@@ -198,6 +200,7 @@ export interface CaptionStyle {
   textTransform?: 'none' | 'uppercase';
   displayMode?: 'stacked' | 'inline';
   wordsPerPage?: number;
+  maxLines?: number;
   wholeLine?: boolean;
   background?: string;
   backgroundOpacity?: number;
