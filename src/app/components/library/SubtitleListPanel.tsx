@@ -35,8 +35,10 @@ import {
   filterCuesByQuery,
   findActiveCueIndex,
   formatCueMs,
+  frameToCueStartMs,
   parseCueTimeMs,
   realCueId,
+  resolveCueSeekFrame,
 } from '../../utils/subtitleListUtils';
 import { extractEditableCuesForTrack } from '../timeline/timelineUtils';
 
@@ -73,7 +75,7 @@ interface SubtitleCueRowProps {
   disabled: boolean;
   canSplit: boolean;
   registerRowEl: (cueId: string, el: HTMLDivElement | null) => void;
-  onSelectAndSeek: (cueId: string, startMs: number) => void;
+  onSelectAndSeek: (cueId: string, startMs: number, endMs?: number) => void;
   onStartEditText: (cueId: string) => void;
   onCommitEditText: (cueId: string, cueIndex: number, nextText: string, prevText: string) => void;
   onCancelEditText: () => void;
@@ -178,6 +180,9 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
     if (e.key === 'Enter') {
       e.preventDefault();
       e.stopPropagation();
+      if (!isActive) {
+        onSelectAndSeek(cueId, startMs, endMs);
+      }
       onStartEditText(cueId);
     }
   };
@@ -187,7 +192,7 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
       ref={(el) => registerRowEl(cueId, el)}
       className={`zrjd-sublist-row${isSelected ? ' is-selected' : ''}${isActive ? ' is-active' : ''}`}
       tabIndex={0}
-      onClick={() => onSelectAndSeek(cueId, startMs)}
+      onClick={() => onSelectAndSeek(cueId, startMs, endMs)}
       onKeyDown={handleRowKeyDown}
     >
       <div className="zrjd-sublist-row-head">
@@ -256,6 +261,9 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
             onClick={(e) => {
               e.stopPropagation();
               if (actionsDisabled) return;
+              if (!isSelected || !isActive) {
+                onSelectAndSeek(cueId, startMs, endMs);
+              }
               onStartEditTime(cueId);
             }}
           >
@@ -352,15 +360,18 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
           onClick={(e) => {
             e.stopPropagation();
             if (isSelected && !actionsDisabled) {
+              if (!isActive) {
+                onSelectAndSeek(cueId, startMs, endMs);
+              }
               onStartEditText(cueId);
             } else {
-              onSelectAndSeek(cueId, startMs);
+              onSelectAndSeek(cueId, startMs, endMs);
             }
           }}
           onDoubleClick={(e) => {
             if (actionsDisabled) return;
             e.stopPropagation();
-            onSelectAndSeek(cueId, startMs);
+            onSelectAndSeek(cueId, startMs, endMs);
             onStartEditText(cueId);
           }}
         >
@@ -432,7 +443,7 @@ export function SubtitleListPanel({
     [cues],
   );
 
-  const playheadMs = Math.round((playheadFrame / fps) * 1000);
+  const playheadMs = (playheadFrame * 1000) / fps;
   const activeCueIdx = useMemo(() => findActiveCueIndex(cues, playheadMs), [cues, playheadMs]);
   const activeCueId = activeCueIdx >= 0 ? cues[activeCueIdx]!.id : null;
 
@@ -505,10 +516,10 @@ export function SubtitleListPanel({
   );
 
   const handleSelectAndSeek = useCallback(
-    (cueId: string, startMs: number) => {
+    (cueId: string, startMs: number, endMs?: number) => {
       suppressNextSelectedScrollRef.current = true;
       onSelectCue?.(cueId);
-      const targetFrame = Math.max(0, Math.round((startMs / 1000) * fps));
+      const targetFrame = resolveCueSeekFrame(startMs, endMs, fps);
       onSeekFrame?.(targetFrame);
     },
     [fps, onSeekFrame, onSelectCue],
@@ -589,8 +600,11 @@ export function SubtitleListPanel({
           ],
         },
       });
+      if (playheadMs < parsedStart || playheadMs >= nextEnd) {
+        onSeekFrame?.(resolveCueSeekFrame(parsedStart, nextEnd, fps));
+      }
     },
-    [activeTrackId, minCueMs, onToast, onUpdateCaptions, tt],
+    [activeTrackId, fps, minCueMs, onSeekFrame, onToast, onUpdateCaptions, playheadMs, tt],
   );
 
   const handleSplitCue = useCallback(
@@ -648,7 +662,7 @@ export function SubtitleListPanel({
 
   const handleAddAtPlayhead = () => {
     if (disabled || locked) return;
-    const startMs = Math.max(0, Math.round(playheadFrame * frameMs));
+    const startMs = frameToCueStartMs(playheadFrame, fps);
     void onUpdateCaptions({
       action: 'cue_add',
       captionTrackId: activeTrackId,

@@ -1,4 +1,5 @@
-import { createDefaultTimelineDoc } from '../src/core/schema';
+import { createDefaultTimelineDoc, createEmptyProjectDoc } from '../src/core/schema';
+import { planFrame } from '../src/renderer/planFrame';
 import { applyCaptionsAction } from '../src/server/authoringHelpers';
 import {
   DEFAULT_SUBTITLE_WARN_CHARS,
@@ -8,7 +9,9 @@ import {
   filterCuesByQuery,
   findActiveCueIndex,
   formatCueMs,
+  frameToCueStartMs,
   parseCueTimeMs,
+  resolveCueSeekFrame,
   type SubtitleListCueLike,
 } from '../src/app/utils/subtitleListUtils';
 import { assert } from './test-helpers';
@@ -84,6 +87,40 @@ function runPureUtilTests(): void {
   const shortCues: SubtitleListCueLike[] = [{ id: 's1', index: 0, text: 'short', startMs: 100, endMs: 250 }];
   const shiftClamp = buildTimeShiftUpdates(shortCues, -500, 150);
   assert(shiftClamp.updates[0]!.startMs === 0 && shiftClamp.updates[0]!.endMs === 150, 'shift preserves minDurationMs');
+
+  // resolveCueSeekFrame: non-frame-aligned cues must seek to first frame >= startMs (never 1 frame earlier)
+  assert(resolveCueSeekFrame(10_280, 13_700, 30) === 309, 'resolveCueSeekFrame(10280, 13700, 30) === 309');
+  assert(
+    (309 * 1000) / 30 >= 10_280 && (309 * 1000) / 30 < 13_700,
+    'frame 309 lands inside [10280, 13700) at 30fps',
+  );
+  assert(resolveCueSeekFrame(0, 2000, 30) === 0, 'resolveCueSeekFrame start=0 -> frame 0');
+  assert(resolveCueSeekFrame(1000, 3000, 30) === 30, 'exact frame boundary 1000ms@30fps -> frame 30');
+  assert(resolveCueSeekFrame(10_300, 13_700, 30) === 309, 'exact frame boundary 10300ms@30fps -> frame 309');
+  assert(resolveCueSeekFrame(10_267, 12_000, 30) === 309, '10267ms just past frame 308 (10266.67ms) -> frame 309');
+  // Sub-frame cue guard: cue between frame 308 (10266.67ms) and frame 309 (10300ms)
+  const subFrameSeek = resolveCueSeekFrame(10_270, 10_290, 30);
+  assert(subFrameSeek === 308, `sub-frame cue seeks nearest frame 308, got ${subFrameSeek}`);
+
+  for (const fpsVal of [24, 25, 29.97, 30, 60]) {
+    const f = resolveCueSeekFrame(10_280, 13_700, fpsVal);
+    const msAtFrame = (f * 1000) / fpsVal;
+    assert(
+      msAtFrame >= 10_280 && msAtFrame < 13_700,
+      `resolveCueSeekFrame@${fpsVal}fps: frame ${f} (${msAtFrame}ms) within [10280, 13700)`,
+    );
+    for (let fr = 0; fr <= 100; fr += 1) {
+      const cueMs = frameToCueStartMs(fr, fpsVal);
+      assert(
+        (fr * 1000) / fpsVal >= cueMs,
+        `frameToCueStartMs(${fr}, ${fpsVal})=${cueMs} must be <= frame time ${(fr * 1000) / fpsVal}`,
+      );
+      assert(
+        resolveCueSeekFrame(cueMs, cueMs + 2000, fpsVal) === fr,
+        `round-trip resolveCueSeekFrame(frameToCueStartMs(${fr}, ${fpsVal})) === ${fr}`,
+      );
+    }
+  }
 }
 
 function runCaptionsIntegrationTests(): void {
@@ -213,6 +250,59 @@ function runCaptionsIntegrationTests(): void {
     '锁定',
     'locked caption track rejection',
   );
+
+  // Integration with planFrame: every cue seek frame must render that cue and highlight it in SubtitleList
+  const proj = createEmptyProjectDoc({ id: 'sub-seek-proj', name: 'sub-seek-proj', fps: 30, width: 1920, height: 1080 });
+  let seekTl = createDefaultTimelineDoc({ id: 'main', name: 'main', fps: 30, width: 1920, height: 1080 });
+  // Test non-overlapping SRT cues with planFrame + findActiveCueIndex (including non-frame-aligned 10.28s and 14.267s)
+  const cleanSrt = [
+    '1',
+    '00:00:03,700 --> 00:00:06,900',
+    '围绕着中华人民共和国七十多年的历史',
+    '',
+    '2',
+    '00:00:07,300 --> 00:00:09,900',
+    '舆论场上始终存在着一场激烈的交锋',
+    '',
+    '3',
+    '00:00:10,280 --> 00:00:13,700',
+    '长期以来，资产阶级与修正主义的御用文人',
+    '',
+    '4',
+    '00:00:14,267 --> 00:00:16,500',
+    '紧邻帧边界测试字幕',
+  ].join('\n');
+  seekTl = applyCaptionsAction(seekTl, {
+    action: 'import_srt',
+    captionTrackId: 'C1',
+    json: { srt: cleanSrt, mode: 'replace' },
+  }).timeline;
+  proj.timelines.main = seekTl;
+
+  const importedWords = seekTl.tracks.C1!.captions!.words!;
+  const importedCues: SubtitleListCueLike[] = importedWords.map((w, idx) => ({
+    id: w.id ?? `cue-idx-${idx}`,
+    index: idx,
+    text: w.text,
+    startMs: w.start,
+    endMs: w.end,
+  }));
+
+  importedCues.forEach((cue, idx) => {
+    const seekFrame = resolveCueSeekFrame(cue.startMs, cue.endMs, seekTl.fps);
+    const plan = planFrame(proj, 'main', seekFrame);
+    const pageText = plan.captions?.activePages.map((p) => p.words.map((w) => w.text).join('')).join(' ') ?? '';
+    assert(
+      pageText.includes(cue.text),
+      `planFrame at seekFrame=${seekFrame} must render cue #${idx + 1} "${cue.text}", got "${pageText}"`,
+    );
+    const playheadMs = (seekFrame * 1000) / seekTl.fps;
+    const activeIdx = findActiveCueIndex(importedCues, playheadMs);
+    assert(
+      activeIdx === idx,
+      `findActiveCueIndex at playheadMs=${playheadMs} must match cue idx=${idx}, got ${activeIdx}`,
+    );
+  });
 }
 
 function runPerformanceCheck(): void {

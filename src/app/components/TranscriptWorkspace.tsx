@@ -1634,7 +1634,9 @@ export function TranscriptWorkspace({
                         style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, padding: '2px 6px' }}
                         onClick={() => {
                           if (targetItem && onSeekFrame) {
-                            onSeekFrame(Math.max(0, Math.round(sourceMsToTimelineFrame(targetItem, phrase.startMs, fps))));
+                            onSeekFrame(
+                              Math.max(0, Math.ceil(sourceMsToTimelineFrame(targetItem, phrase.startMs, fps) - 1e-9)),
+                            );
                           }
                         }}
                         title={tt('跳到画面位置', 'Jump to time')}

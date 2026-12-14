@@ -232,7 +232,7 @@ function resolvePaths() {
       ? path.join(resourcesPath, 'public')
       : path.join(appRoot, 'public');
 
-  let appVersion = '0.1.7';
+  let appVersion = '0.2.1';
   const pkgPath = path.join(appRoot, 'package.json');
   if (existsSync(pkgPath)) {
     try {

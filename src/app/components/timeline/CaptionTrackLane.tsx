@@ -10,6 +10,7 @@ import {
 import { Combine, Pencil, Plus, Scissors, Trash2 } from 'lucide-react';
 import type { TimelineDoc, TrackId } from '../../../core/types';
 import { useT } from '../../i18n/locale';
+import { frameToCueStartMs } from '../../utils/subtitleListUtils';
 import {
   extractEditableCuesForTrack,
   findNearestSnap,
@@ -349,7 +350,7 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
 
   const addCueAtFrame = async (frame: number) => {
     if (disabled || locked || !onRunTool) return;
-    const startMs = Math.max(0, Math.round(frame * frameMs));
+    const startMs = frameToCueStartMs(frame, fps);
     await onRunTool('edit_captions', {
       action: 'cue_add',
       captionTrackId: trackId,

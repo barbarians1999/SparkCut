@@ -64,6 +64,7 @@ import type { ProxyStatus } from '../../media/ProxyManager';
 import { useT } from '../i18n/locale';
 import { setPlaybackActivity, usePlaybackBusy } from '../renderer/playbackActivity';
 import { formatAspectLabel } from '../utils/format';
+import { frameToCueStartMs } from '../utils/subtitleListUtils';
 import { ClipContextMenu } from './timeline/ClipContextMenu';
 import { MarkerPopover } from './timeline/MarkerPopover';
 import type { DroppedAssetPayload } from './timeline/NewTrackDropZone';
@@ -4411,13 +4412,14 @@ export function TimelinePanel({
               onRunTool || onInsertAudioAtTrack || onAddAssetToTrack
                 ? () => {
                     if (kind === 'caption') {
+                      const cueStartMs = frameToCueStartMs(playheadFrame, fps);
                       void runTool('edit_captions', {
                         action: 'cue_add',
                         captionTrackId: tid,
                         json: {
                           text: tt('新建字幕', 'New caption'),
-                          startMs: Math.round((playheadFrame / fps) * 1000),
-                          endMs: Math.round((playheadFrame / fps) * 1000) + 2000,
+                          startMs: cueStartMs,
+                          endMs: cueStartMs + 2000,
                         },
                       });
                     } else if (kind === 'audio') {

@@ -41,6 +41,44 @@ export function formatCueMs(ms: number): string {
   return `${pad2(totalMin)}:${pad2(sec)}.${tenths}`;
 }
 
+/**
+ * Resolves the first timeline frame whose timestamp `(frame * 1000) / fps`
+ * lands inside `[startMs, endMs)` so seeking to a cue lands on a visible frame.
+ */
+export function resolveCueSeekFrame(
+  startMs: number,
+  endMs: number | undefined,
+  fps: number,
+): number {
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const safeStart = Number.isFinite(startMs) ? Math.max(0, startMs) : 0;
+  if (safeStart === 0) return 0;
+
+  let frame = Math.max(0, Math.ceil((safeStart * safeFps) / 1000 - 1e-9));
+  if ((frame * 1000) / safeFps < safeStart) {
+    frame += 1;
+  }
+  if (
+    typeof endMs === 'number' &&
+    Number.isFinite(endMs) &&
+    endMs > safeStart &&
+    (frame * 1000) / safeFps >= endMs
+  ) {
+    return Math.max(0, Math.round((((safeStart + endMs) / 2) * safeFps) / 1000));
+  }
+  return frame;
+}
+
+/**
+ * Converts a timeline frame to a cue `startMs` floored to integer ms so
+ * `(frame * 1000) / fps >= startMs` always holds at that frame.
+ */
+export function frameToCueStartMs(frame: number, fps: number): number {
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const safeFrame = Number.isFinite(frame) ? Math.max(0, Math.round(frame)) : 0;
+  return Math.max(0, Math.floor((safeFrame * 1000) / safeFps));
+}
+
 export function parseCueTimeMs(input: string): number | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
