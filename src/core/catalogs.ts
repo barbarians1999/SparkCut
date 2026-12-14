@@ -1085,6 +1085,7 @@ export const TEXT_STYLE_PRESETS: readonly TextStylePreset[] = [
     label: '简洁',
     patch: {
       fontFamily: 'sans-serif',
+      fontWeight: 400,
       fontStyle: 'normal',
       textDecoration: 'none',
       lineHeight: 1.2,
@@ -1475,7 +1476,7 @@ export const ASPECT_PRESETS: readonly AspectPreset[] = [
 
 export const CAPTION_STYLES: readonly CaptionStyle[] = [
   { id: 'plain', label: 'Plain', labelZh: '简洁白字', hint: '白字无底，适合口播', fontFamily: 'Inter', fontSize: 0.042, fontWeight: 400, color: '#fff', highlightColor: '#fff', strokeColor: '#000', strokeWidth: 0, textShadow: 'none' },
-  { id: 'black-bar', label: 'Subtitle Bar', labelZh: '黑底白字', hint: '整句黑底条，经典字幕（默认）', fontFamily: 'Noto Sans SC', fontSize: 0.04, fontWeight: 700, color: '#fff', highlightColor: '#fff', strokeColor: '#000', strokeWidth: 0, textShadow: 'none', wholeLine: true, background: '#000000c9' },
+  { id: 'black-bar', label: 'Subtitle Bar', labelZh: '黑底白字', hint: '整句黑底条，经典字幕（默认）', fontFamily: 'Noto Sans SC', fontSize: 0.04, fontWeight: 400, color: '#fff', highlightColor: '#fff', strokeColor: '#000', strokeWidth: 0, textShadow: 'none', wholeLine: true, background: '#000000c9' },
   { id: 'netflix', label: 'Netflix', labelZh: '影院白字', hint: '轻阴影，像正片字幕', fontFamily: 'Roboto', fontSize: 0.039, fontWeight: 400, color: '#fff', highlightColor: '#fff', strokeColor: '#000', strokeWidth: 0, textShadow: '2px 2px 3px #000b' },
   { id: 'bili', label: 'Bili Clean', labelZh: '清爽高亮', hint: '青底高亮当前词，中文友好', fontFamily: 'Noto Sans SC', fontSize: 0.04, fontWeight: 800, color: '#F8FAFC', highlightColor: '#07121F', highlightBackground: '#6EE7F9', strokeColor: '#000c', strokeWidth: 1, textShadow: 'none' },
   { id: 'tiktok', label: 'TikTok Pop', labelZh: '短视频撞色', hint: '粉红高亮，适合竖屏', fontFamily: 'Noto Sans SC', fontSize: 0.043, fontWeight: 900, color: '#FFFDF7', highlightColor: '#fff', highlightBackground: '#FF2E63', strokeColor: '#2B2118', strokeWidth: 2.5, textShadow: '0 3px 7px #000b' },

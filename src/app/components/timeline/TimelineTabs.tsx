@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ChevronDown, Copy, Plus, Smartphone, Trash2 } from 'lucide-react';
 import type { ProjectDoc, TimelineDoc } from '../../../core/types';
 import { useT } from '../../i18n/locale';
+import { SegmentedTabsContainer } from '../ui/SegmentedTabs';
 import { formatAspectRatioText, sequenceReferencesTo } from './timelineUtils';
 
 export interface TimelineTabsProps {
@@ -155,7 +156,7 @@ export function TimelineTabs({
         </button>
       )}
 
-      <div className="zrjd-tl-tabs-scroll">
+      <SegmentedTabsContainer activeKey={activeTimeline.id} className="zrjd-tl-tabs-scroll">
         {timelines.map((tl) => {
           const isActive = tl.id === activeTimeline.id;
           return (
@@ -219,7 +220,7 @@ export function TimelineTabs({
             </div>
           );
         })}
-      </div>
+      </SegmentedTabsContainer>
 
       {onRunTool && (
         <div className="zrjd-tl-draft-menu-wrap" ref={menuWrapRef}>

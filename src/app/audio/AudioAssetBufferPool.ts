@@ -155,6 +155,81 @@ export class AudioAssetBufferPool {
     return this.baseUrl.length > 0;
   }
 
+  hasCachedBlock(src: string, sampleRate: number, blockIndex: number): boolean {
+    if (!src || !Number.isFinite(blockIndex) || blockIndex < 0) return false;
+    const sr = Math.max(8000, Math.round(sampleRate));
+    return this.cache.has(makeBlockKey(src, sr, Math.floor(blockIndex)));
+  }
+
+  /**
+   * Clamp optional WSOLA edge padding so it uses within-block or already-cached
+   * adjacent audio blocks without triggering extra FFmpeg block fetches solely for padding.
+   */
+  clampPaddingToCachedBlocks(
+    src: string,
+    sourceStartSec: number,
+    sourceDurationSec: number,
+    padBeforeSec: number,
+    padAfterSec: number,
+    sampleRate = AUDIO_DEFAULT_SAMPLE_RATE,
+  ): { padBeforeSec: number; padAfterSec: number } {
+    const sr = Math.max(8000, Math.round(sampleRate));
+    const safeStart = Math.max(0, sourceStartSec);
+    const safeDur = Math.max(0, sourceDurationSec);
+    const reqBefore = Math.max(0, padBeforeSec);
+    const reqAfter = Math.max(0, padAfterSec);
+    if (!src || safeDur <= 0) {
+      return { padBeforeSec: 0, padAfterSec: 0 };
+    }
+
+    const blockFrames = AUDIO_BUFFER_BLOCK_SEC * sr;
+    const coreStartFrame = Math.max(0, Math.round(safeStart * sr));
+    const coreEndFrame = coreStartFrame + Math.max(1, Math.round(safeDur * sr));
+    const coreFirstBlock = Math.floor(coreStartFrame / blockFrames);
+    const coreLastBlock = Math.floor((coreEndFrame - 1) / blockFrames);
+
+    let allowedBeforeFrames = Math.min(coreStartFrame, Math.round(reqBefore * sr));
+    if (allowedBeforeFrames > 0) {
+      const padStartFrame = coreStartFrame - allowedBeforeFrames;
+      const padFirstBlock = Math.floor(padStartFrame / blockFrames);
+      if (padFirstBlock < coreFirstBlock) {
+        let allCached = true;
+        for (let b = padFirstBlock; b < coreFirstBlock; b += 1) {
+          if (!this.hasCachedBlock(src, sr, b)) {
+            allCached = false;
+            break;
+          }
+        }
+        if (!allCached) {
+          allowedBeforeFrames = Math.max(0, coreStartFrame - coreFirstBlock * blockFrames);
+        }
+      }
+    }
+
+    let allowedAfterFrames = Math.round(reqAfter * sr);
+    if (allowedAfterFrames > 0) {
+      const padEndFrame = coreEndFrame + allowedAfterFrames;
+      const padLastBlock = Math.floor((padEndFrame - 1) / blockFrames);
+      if (padLastBlock > coreLastBlock) {
+        let allCached = true;
+        for (let b = coreLastBlock + 1; b <= padLastBlock; b += 1) {
+          if (!this.hasCachedBlock(src, sr, b)) {
+            allCached = false;
+            break;
+          }
+        }
+        if (!allCached) {
+          allowedAfterFrames = Math.max(0, (coreLastBlock + 1) * blockFrames - coreEndFrame);
+        }
+      }
+    }
+
+    return {
+      padBeforeSec: allowedBeforeFrames / sr,
+      padAfterSec: allowedAfterFrames / sr,
+    };
+  }
+
   getStats(): { entries: number; bytes: number; maxBytes: number; inFlight: number } {
     return {
       entries: this.cache.size,
@@ -353,13 +428,16 @@ export class AudioAssetBufferPool {
   ): Promise<PaddedStereoPcmSlice> {
     const sr = Math.max(8000, Math.round(sampleRate));
     const safeStart = Math.max(0, sourceStartSec);
-    const actualStartSec = Math.max(0, safeStart - Math.max(0, padBeforeSec));
+    const safeDur = Math.max(0, sourceDurationSec);
+    const { padBeforeSec: clampedBefore, padAfterSec: clampedAfter } =
+      this.clampPaddingToCachedBlocks(src, safeStart, safeDur, padBeforeSec, padAfterSec, sr);
+    const actualStartSec = Math.max(0, safeStart - clampedBefore);
     const actualPadBeforeSec = safeStart - actualStartSec;
-    const totalDurSec = actualPadBeforeSec + Math.max(0, sourceDurationSec) + Math.max(0, padAfterSec);
+    const totalDurSec = actualPadBeforeSec + safeDur + clampedAfter;
 
     const slice = await this.sliceAssetPcm(src, actualStartSec, totalDurSec, sr, signal);
     const actualPadBeforeFrames = Math.max(0, Math.round(actualPadBeforeSec * sr));
-    const coreFrames = Math.max(0, Math.round(Math.max(0, sourceDurationSec) * sr));
+    const coreFrames = Math.max(0, Math.round(safeDur * sr));
     const padAfterFrames = Math.max(0, slice.frameCount - actualPadBeforeFrames - coreFrames);
 
     return {

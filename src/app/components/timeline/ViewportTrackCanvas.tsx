@@ -28,6 +28,7 @@ import { parseDraggedAssetPayload, type DroppedAssetPayload } from './NewTrackDr
 import {
   ITEM_COLOR_BY_KIND,
   MARKER_HEX,
+  computeTimelineBlockWidthPx,
   computeVisibleFrameWindow,
   formatFramesTimecode,
   formatVolumeDbText,
@@ -388,28 +389,7 @@ export function expandGroupSelectionFast(
   return [...result];
 }
 
-export function insertFrameIntoSortedTargets(
-  sortedTargets: readonly number[],
-  frame: number,
-): number[] {
-  const safeFrame = Math.max(0, Math.round(frame));
-  let lo = 0;
-  let hi = sortedTargets.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (sortedTargets[mid]! < safeFrame) {
-      lo = mid + 1;
-    } else {
-      hi = mid;
-    }
-  }
-  if (sortedTargets[lo] === safeFrame) {
-    return sortedTargets as number[];
-  }
-  const copy = sortedTargets.slice();
-  copy.splice(lo, 0, safeFrame);
-  return copy;
-}
+export { insertFrameIntoSortedTargets } from './timelineUtils';
 
 interface VirtualizedTrackLaneProps {
   timeline: TimelineDoc;
@@ -424,6 +404,7 @@ interface VirtualizedTrackLaneProps {
   pxPerFrame: number;
   visibleWindow: TimelineFrameWindow;
   playheadFrame: number;
+  getPlayheadFrame?: () => number;
   disabled: boolean;
   activeTool: TimelineToolMode;
   effectiveSelectedIdSet: ReadonlySet<string>;
@@ -479,6 +460,7 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
   pxPerFrame,
   visibleWindow,
   playheadFrame,
+  getPlayheadFrame,
   disabled,
   activeTool,
   effectiveSelectedIdSet,
@@ -701,6 +683,7 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
           timeline={timeline}
           trackId={trackId}
           playheadFrame={playheadFrame}
+          getPlayheadFrame={getPlayheadFrame}
           pxPerFrame={pxPerFrame}
           visibleWindow={visibleWindow}
           locked={isLocked}
@@ -717,11 +700,14 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
       )}
 
       {/* Viewport-Culled Clips */}
-      {visibleEntries.map(({ id, start: effStart, end: effEnd, dur: effDur, item }) => {
+      {visibleEntries.map(({ id, start: effStart, end: effEnd, dur: effDur, item }, idx) => {
         const isDragged = Boolean(dragPreview?.overrides[id]);
         const isSelected = effectiveSelectedIdSet.has(id);
+        const nextEntry = !dragPreview && idx + 1 < visibleEntries.length ? visibleEntries[idx + 1] : undefined;
         const leftPx = effStart * pxPerFrame;
-        const widthPx = Math.max(2, effDur * pxPerFrame);
+        const rawWidthPx = Math.max(0, effDur * pxPerFrame);
+        const nextLeftPx = nextEntry ? nextEntry.start * pxPerFrame : undefined;
+        const widthPx = computeTimelineBlockWidthPx(leftPx, rawWidthPx, nextLeftPx, 2);
 
         const endLookup = dragVisibleEndpoints ? dragVisibleEndpoints.ends : trackData?.endFrameCounts;
         const startLookup = dragVisibleEndpoints ? dragVisibleEndpoints.starts : trackData?.startFrameCounts;
@@ -730,6 +716,7 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
 
         const isCompactClip = widthPx < 24;
         const isNarrowClip = widthPx < 10;
+        const isHairlineClip = widthPx < 4;
         const bg = ITEM_COLOR_BY_KIND[item.kind] ?? '#3b82f6';
         const kindText = kindLabel(item.kind);
         const inTr = transitionByIncomingId.get(id) ?? null;
@@ -785,6 +772,7 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
             isSelected={isSelected}
             isCompactClip={isCompactClip}
             isNarrowClip={isNarrowClip}
+            isHairlineClip={isHairlineClip}
             hasLeftNeighbor={hasLeftNeighbor}
             hasRightNeighbor={hasRightNeighbor}
             inTr={inTr}
@@ -869,6 +857,7 @@ export interface ViewportTrackCanvasProps {
   zoomPxPerSec: number;
   pxPerFrame: number;
   playheadFrame: number;
+  getPlayheadFrame?: () => number;
   isPlaying: boolean;
   previewAxis: boolean;
   previewAxisHoverFrame: number | null;
@@ -946,6 +935,7 @@ interface ClipNodeProps {
   isSelected: boolean;
   isCompactClip: boolean;
   isNarrowClip: boolean;
+  isHairlineClip: boolean;
   hasLeftNeighbor: boolean;
   hasRightNeighbor: boolean;
   inTr: TransitionItem | null;
@@ -1004,6 +994,7 @@ const ClipNode = memo(function ClipNode({
   isSelected,
   isCompactClip,
   isNarrowClip,
+  isHairlineClip,
   hasLeftNeighbor,
   hasRightNeighbor,
   inTr,
@@ -1054,6 +1045,7 @@ const ClipNode = memo(function ClipNode({
       data-adjacent-right={hasRightNeighbor ? 'true' : undefined}
       data-compact-clip={isCompactClip ? 'true' : undefined}
       data-narrow-clip={isNarrowClip ? 'true' : undefined}
+      data-hairline-clip={isHairlineClip ? 'true' : undefined}
       style={{
         left: `${leftPx}px`,
         width: `${widthPx}px`,
@@ -1170,15 +1162,17 @@ const ClipNode = memo(function ClipNode({
             isVisible={true}
           />
         )}
-        <div
-          className="zrjd-clip-handle left"
-          style={{
-            position: 'relative',
-            zIndex: 1,
-            ...(isNarrowClip ? { width: 2 } : {}),
-          }}
-          onMouseDown={(e) => onClipMouseDown(e, item, 'trim-left')}
-        />
+        {!isHairlineClip && (
+          <div
+            className="zrjd-clip-handle left"
+            style={{
+              position: 'relative',
+              zIndex: 1,
+              ...(isNarrowClip ? { width: 2 } : {}),
+            }}
+            onMouseDown={(e) => onClipMouseDown(e, item, 'trim-left')}
+          />
+        )}
         {!isNarrowClip && (
           <div className="zrjd-clip-body" style={{ position: 'relative', zIndex: 1 }}>
             {!isCompactClip && <span className="zrjd-clip-kind">{kindText}</span>}
@@ -1260,15 +1254,17 @@ const ClipNode = memo(function ClipNode({
             onMouseDown={(e) => onVolumeLineMouseDown(e, item, rowHeight)}
           />
         )}
-        <div
-          className="zrjd-clip-handle right"
-          style={{
-            position: 'relative',
-            zIndex: 1,
-            ...(isNarrowClip ? { width: 2 } : {}),
-          }}
-          onMouseDown={(e) => onClipMouseDown(e, item, 'trim-right')}
-        />
+        {!isHairlineClip && (
+          <div
+            className="zrjd-clip-handle right"
+            style={{
+              position: 'relative',
+              zIndex: 1,
+              ...(isNarrowClip ? { width: 2 } : {}),
+            }}
+            onMouseDown={(e) => onClipMouseDown(e, item, 'trim-right')}
+          />
+        )}
       </div>
     </div>
   );
@@ -1286,6 +1282,7 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
   zoomPxPerSec,
   pxPerFrame,
   playheadFrame,
+  getPlayheadFrame,
   isPlaying,
   previewAxis,
   previewAxisHoverFrame,
@@ -1502,7 +1499,8 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
               zoomPxPerSec={zoomPxPerSec}
               pxPerFrame={pxPerFrame}
               visibleWindow={visibleWindow}
-              playheadFrame={isCaptionTrack ? playheadFrame : 0}
+              playheadFrame={0}
+              getPlayheadFrame={isCaptionTrack ? getPlayheadFrame : undefined}
               disabled={disabled}
               activeTool={activeTool}
               effectiveSelectedIdSet={effectiveSelectedIdSet}

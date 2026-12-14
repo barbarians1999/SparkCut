@@ -1,5 +1,6 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderPlus, RefreshCw, Search, Star, Trash2, Type, X } from 'lucide-react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
+import { Check, ChevronDown, FolderPlus, RefreshCw, Search, Star, Trash2, Type, X } from 'lucide-react';
 import {
   normalizeFontKey,
   sharedFontRegistry,
@@ -9,12 +10,16 @@ import {
   type SystemFontEntry,
 } from '../../layers/FontRegistry';
 import { useT } from '../i18n/locale';
+import { formatFontWeightShort } from '../utils/fontWeight';
+import { SegmentedTabsContainer } from './ui/SegmentedTabs';
 
 export interface FontSelectionResult {
   fontFamily: string;
   fontAssetId?: string;
   displayName?: string;
   source?: 'builtin' | 'imported' | 'system';
+  weight?: number;
+  weightRange?: readonly [number, number];
 }
 
 export interface FontPickerModalProps {
@@ -22,10 +27,25 @@ export interface FontPickerModalProps {
   value?: string;
   fontAssetId?: string | null;
   sampleText?: string;
+  previewWeight?: number;
   onSelect: (choice: FontSelectionResult) => void;
   onClose: () => void;
   decodeBaseUrl?: string;
   decodeToken?: string;
+}
+
+export interface FontPickerDropdownProps {
+  value?: string;
+  fontAssetId?: string | null;
+  placeholder?: string;
+  sampleText?: string;
+  previewWeight?: number;
+  disabled?: boolean;
+  decodeBaseUrl?: string;
+  decodeToken?: string;
+  onSelect: (choice: FontSelectionResult) => void;
+  'aria-label'?: string;
+  [dataAttr: `data-${string}`]: string | undefined;
 }
 
 type FontTabId = Exclude<FontCategory, 'all'>;
@@ -69,6 +89,14 @@ const TABS: ReadonlyArray<{ id: FontTabId; zh: string; en: string }> = [
   { id: 'recent', zh: '最近使用', en: 'Recent' },
 ];
 
+const COMPACT_TABS: ReadonlyArray<{ id: FontTabId; zh: string; en: string }> = [
+  { id: 'builtin', zh: '内置', en: 'Built-in' },
+  { id: 'imported', zh: '已导入', en: 'Imported' },
+  { id: 'system', zh: '系统', en: 'System' },
+  { id: 'favorites', zh: '收藏', en: 'Fav' },
+  { id: 'recent', zh: '最近', en: 'Recent' },
+];
+
 function getFontBridge(): FontBridgeApi | undefined {
   if (typeof window === 'undefined') return undefined;
   return window.zrjdApi as unknown as FontBridgeApi | undefined;
@@ -96,44 +124,37 @@ function isEntrySelected(
   return entry.aliases.some((alias) => normalizeFontKey(alias) === targetNorm);
 }
 
-function formatWeightLabel(weight: number | undefined, tt: (zh: string, en: string) => string): string {
-  const w = weight ?? 400;
-  if (w <= 300) return tt('细体', 'Light');
-  if (w >= 700) return tt('粗体', 'Bold');
-  if (w >= 500) return tt('中粗', 'Medium');
-  return tt('常规', 'Regular');
-}
-
 interface FontPreviewCardProps {
   entry: FontSearchEntry;
   selected: boolean;
   favorite: boolean;
   sampleText: string;
+  previewWeight?: number;
   busy: boolean;
   onSelectEntry: (entry: FontSearchEntry) => void;
   onToggleFavorite: (entry: FontSearchEntry) => void;
   onDeleteImported?: (entry: FontSearchEntry) => void;
 }
 
-const FontPreviewCard = memo(function FontPreviewCard({
-  entry,
-  selected,
-  favorite,
-  sampleText,
-  busy,
-  onSelectEntry,
-  onToggleFavorite,
-  onDeleteImported,
-}: FontPreviewCardProps) {
-  const { tt } = useT();
+function useLazyFontPreview(
+  entry: FontSearchEntry,
+  previewWeight?: number,
+) {
   const cardRef = useRef<HTMLDivElement | null>(null);
   const [loaded, setLoaded] = useState(false);
+
+  const effectivePreviewWeight = entry.weightRange
+    ? Math.max(
+        entry.weightRange[0],
+        Math.min(entry.weightRange[1], previewWeight ?? entry.weight ?? 400),
+      )
+    : (entry.weight ?? 400);
 
   useEffect(() => {
     let active = true;
     const load = () => {
       void sharedFontRegistry
-        .ensureFontLoaded(entry.family, entry.weight ?? 400, entry.fontAssetId)
+        .ensureFontLoaded(entry.family, effectivePreviewWeight, entry.fontAssetId)
         .then(() => {
           if (active) setLoaded(true);
         })
@@ -162,11 +183,31 @@ const FontPreviewCard = memo(function FontPreviewCard({
       active = false;
       observer.disconnect();
     };
-  }, [entry.family, entry.weight, entry.fontAssetId]);
+  }, [entry.family, effectivePreviewWeight, entry.fontAssetId]);
 
   const previewFontFamily = useMemo(
     () => sharedFontRegistry.resolveCanvasFontFamily(entry.family, entry.fontAssetId),
     [entry.family, entry.fontAssetId],
+  );
+
+  return { cardRef, loaded, effectivePreviewWeight, previewFontFamily };
+}
+
+const FontPreviewCard = memo(function FontPreviewCard({
+  entry,
+  selected,
+  favorite,
+  sampleText,
+  previewWeight,
+  busy,
+  onSelectEntry,
+  onToggleFavorite,
+  onDeleteImported,
+}: FontPreviewCardProps) {
+  const { tt, locale } = useT();
+  const { cardRef, loaded, effectivePreviewWeight, previewFontFamily } = useLazyFontPreview(
+    entry,
+    previewWeight,
   );
 
   const sourceTag =
@@ -194,6 +235,7 @@ const FontPreviewCard = memo(function FontPreviewCard({
       role="option"
       aria-selected={selected}
       tabIndex={0}
+      className={`zrjd-font-modal-card${selected ? ' is-selected' : ''}`}
       onClick={() => {
         if (!busy) onSelectEntry(entry);
       }}
@@ -204,17 +246,7 @@ const FontPreviewCard = memo(function FontPreviewCard({
         }
       }}
       style={{
-        display: 'flex',
-        alignItems: 'center',
-        gap: 12,
-        padding: '11px 13px',
-        borderRadius: 12,
         cursor: busy ? 'wait' : 'pointer',
-        background: selected ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-        border: selected ? '2px solid var(--accent)' : '1px solid var(--border-subtle)',
-        transition: 'border-color 0.12s, background 0.12s',
-        contentVisibility: 'auto',
-        containIntrinsicSize: 'auto 76px',
       }}
     >
       <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -238,7 +270,12 @@ const FontPreviewCard = memo(function FontPreviewCard({
             {sourceTag}
           </span>
           <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-            {formatWeightLabel(entry.weight, tt)}
+            {entry.weightRange
+              ? tt('可调字重 {min}-{max}', 'Weights {min}-{max}', {
+                  min: Math.round(entry.weightRange[0]),
+                  max: Math.round(entry.weightRange[1]),
+                })
+              : formatFontWeightShort(entry.weight, locale)}
             {entry.style === 'italic' ? ` · ${tt('斜体', 'Italic')}` : ''}
             {formatTag ? ` · ${formatTag}` : ''}
           </span>
@@ -247,7 +284,7 @@ const FontPreviewCard = memo(function FontPreviewCard({
         <div
           style={{
             fontFamily: previewFontFamily,
-            fontWeight: entry.weight ?? 400,
+            fontWeight: effectivePreviewWeight,
             fontStyle: entry.style ?? 'normal',
             fontSize: 20,
             lineHeight: 1.35,
@@ -300,16 +337,149 @@ const FontPreviewCard = memo(function FontPreviewCard({
   );
 });
 
-export function FontPickerModal({
+const FontCompactRow = memo(function FontCompactRow({
+  entry,
+  selected,
+  favorite,
+  previewWeight,
+  busy,
+  onSelectEntry,
+  onToggleFavorite,
+  onDeleteImported,
+}: Omit<FontPreviewCardProps, 'sampleText'>) {
+  const { tt, locale } = useT();
+  const { cardRef, loaded, effectivePreviewWeight, previewFontFamily } = useLazyFontPreview(
+    entry,
+    previewWeight,
+  );
+
+  const sourceTag =
+    entry.category === 'builtin'
+      ? tt('内置', 'Built-in')
+      : entry.category === 'imported'
+        ? tt('已导入', 'Imported')
+        : tt('本机', 'System');
+
+  const formatTag =
+    entry.format === 'opentype'
+      ? 'OTF'
+      : entry.format === 'truetype'
+        ? 'TTF'
+        : entry.format === 'collection'
+          ? 'TTC'
+          : undefined;
+
+  const showSecondaryFamily =
+    normalizeFontKey(entry.displayName) !== normalizeFontKey(entry.family);
+
+  const weightLabel = entry.weightRange
+    ? tt('可调字重 {min}-{max}', 'Weights {min}-{max}', {
+        min: Math.round(entry.weightRange[0]),
+        max: Math.round(entry.weightRange[1]),
+      })
+    : formatFontWeightShort(entry.weight, locale);
+
+  const metaParts = [
+    showSecondaryFamily ? entry.family : null,
+    sourceTag,
+    `${weightLabel}${entry.style === 'italic' ? ` · ${tt('斜体', 'Italic')}` : ''}`,
+    formatTag ?? null,
+  ].filter(Boolean);
+
+  return (
+    <div
+      ref={cardRef}
+      role="option"
+      aria-selected={selected}
+      data-font-selected={selected ? 'true' : undefined}
+      tabIndex={0}
+      className={`zrjd-font-popover-row${selected ? ' is-selected' : ''}`}
+      style={{ cursor: busy ? 'wait' : 'pointer' }}
+      onClick={() => {
+        if (!busy) onSelectEntry(entry);
+      }}
+      onKeyDown={(e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && !busy) {
+          e.preventDefault();
+          onSelectEntry(entry);
+        }
+      }}
+    >
+      <div className="zrjd-font-popover-row-main">
+        <div
+          className="zrjd-font-popover-sample"
+          style={{
+            fontFamily: previewFontFamily,
+            fontWeight: effectivePreviewWeight,
+            fontStyle: entry.style ?? 'normal',
+            opacity: loaded || entry.category === 'system' ? 1 : 0.88,
+          }}
+        >
+          {entry.displayName}
+        </div>
+        <div className="zrjd-font-popover-meta">{metaParts.join(' · ')}</div>
+      </div>
+
+      <div className="zrjd-font-popover-row-actions">
+        {selected && <Check size={13} className="zrjd-font-popover-check" aria-hidden="true" />}
+        <button
+          type="button"
+          className="zrjd-icon-btn zrjd-font-popover-icon-btn"
+          aria-label={favorite ? tt('取消收藏', 'Remove from favorites') : tt('收藏字体', 'Add to favorites')}
+          aria-pressed={favorite}
+          title={favorite ? tt('取消收藏', 'Unfavorite') : tt('收藏字体', 'Favorite')}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleFavorite(entry);
+          }}
+          style={{
+            color: favorite ? 'var(--warn, #e6b84c)' : 'var(--text-muted)',
+          }}
+        >
+          <Star size={13} fill={favorite ? 'currentColor' : 'none'} />
+        </button>
+
+        {entry.category === 'imported' && entry.fontAssetId && onDeleteImported && (
+          <button
+            type="button"
+            className="zrjd-icon-btn zrjd-font-popover-icon-btn zrjd-btn-danger"
+            aria-label={tt('移除已导入字体', 'Delete imported font')}
+            title={tt('从全局字体库移除', 'Remove from imported library')}
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              onDeleteImported(entry);
+            }}
+          >
+            <Trash2 size={13} />
+          </button>
+        )}
+      </div>
+    </div>
+  );
+});
+
+interface UseFontPickerControllerArgs {
+  open: boolean;
+  value?: string;
+  fontAssetId?: string | null;
+  decodeBaseUrl?: string;
+  decodeToken?: string;
+  onSelect: (choice: FontSelectionResult) => void;
+  onClose: () => void;
+  closeOnSelect: boolean;
+}
+
+function useFontPickerController({
   open,
   value = '',
   fontAssetId,
-  sampleText,
-  onSelect,
-  onClose,
   decodeBaseUrl,
   decodeToken,
-}: FontPickerModalProps) {
+  onSelect,
+  onClose,
+  closeOnSelect,
+}: UseFontPickerControllerArgs) {
   const { tt } = useT();
   const [activeTab, setActiveTab] = useState<FontTabId>('builtin');
   const [query, setQuery] = useState('');
@@ -331,19 +501,6 @@ export function FontPickerModal({
 
   const effectiveBaseUrl = decodeBaseUrl ?? resolvedEndpoint.baseUrl;
   const effectiveToken = decodeToken ?? resolvedEndpoint.token;
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
 
   const refreshImportedFonts = useCallback(
     async (baseOverride?: string, tokenOverride?: string) => {
@@ -405,6 +562,7 @@ export function FontPickerModal({
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      setConfirmDeleteFont(null);
       return;
     }
     const justOpened = !wasOpenRef.current;
@@ -461,7 +619,7 @@ export function FontPickerModal({
     return () => {
       active = false;
     };
-  }, [open, decodeBaseUrl, decodeToken, refreshImportedFonts]);
+  }, [open, value, fontAssetId, decodeBaseUrl, decodeToken, refreshImportedFonts]);
 
   useEffect(() => {
     if (!open || systemLoaded || systemLoading) return;
@@ -573,10 +731,14 @@ export function FontPickerModal({
         ...(entry.fontAssetId ? { fontAssetId: entry.fontAssetId } : {}),
         displayName: entry.displayName,
         source: entry.category,
+        ...(typeof entry.weight === 'number' ? { weight: entry.weight } : {}),
+        ...(entry.weightRange ? { weightRange: entry.weightRange } : {}),
       });
-      onClose();
+      if (closeOnSelect) {
+        onClose();
+      }
     },
-    [onSelect, onClose],
+    [onSelect, onClose, closeOnSelect],
   );
 
   const isSearching = query.trim().length > 0;
@@ -615,6 +777,85 @@ export function FontPickerModal({
       recent: sharedFontRegistry.searchFonts('', 'recent').length,
     };
   }, [importedRevision, systemRevision, favorites, recent]);
+
+  return {
+    activeTab,
+    setActiveTab,
+    query,
+    setQuery,
+    systemLoading,
+    importing,
+    statusMessage,
+    errorMessage,
+    confirmDeleteFont,
+    setConfirmDeleteFont,
+    favorites,
+    isSearching,
+    entries,
+    tabCounts,
+    loadSystemFonts,
+    handleImportFiles,
+    handleDeleteImported,
+    handleToggleFavorite,
+    handleSelectEntry,
+  };
+}
+
+export function FontPickerModal({
+  open,
+  value = '',
+  fontAssetId,
+  sampleText,
+  previewWeight,
+  onSelect,
+  onClose,
+  decodeBaseUrl,
+  decodeToken,
+}: FontPickerModalProps) {
+  const { tt } = useT();
+  const {
+    activeTab,
+    setActiveTab,
+    query,
+    setQuery,
+    systemLoading,
+    importing,
+    statusMessage,
+    errorMessage,
+    confirmDeleteFont,
+    setConfirmDeleteFont,
+    favorites,
+    isSearching,
+    entries,
+    tabCounts,
+    loadSystemFonts,
+    handleImportFiles,
+    handleDeleteImported,
+    handleToggleFavorite,
+    handleSelectEntry,
+  } = useFontPickerController({
+    open,
+    value,
+    fontAssetId,
+    decodeBaseUrl,
+    decodeToken,
+    onSelect,
+    onClose,
+    closeOnSelect: true,
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -726,7 +967,7 @@ export function FontPickerModal({
               gap: 8,
             }}
           >
-            <div className="zrjd-chip-group" role="tablist" aria-label={tt('字体分类', 'Font Categories')}>
+            <SegmentedTabsContainer activeKey={isSearching ? '' : activeTab} className="zrjd-chip-group zrjd-seg-chip-group" role="tablist" aria-label={tt('字体分类', 'Font Categories')}>
               {TABS.map((tab) => {
                 const selected = !isSearching && activeTab === tab.id;
                 const count = tabCounts[tab.id];
@@ -748,7 +989,7 @@ export function FontPickerModal({
                   </button>
                 );
               })}
-            </div>
+            </SegmentedTabsContainer>
 
             {activeTab === 'system' && (
               <button
@@ -802,6 +1043,7 @@ export function FontPickerModal({
                 selected={isEntrySelected(entry, value, fontAssetId)}
                 favorite={isEntryFavorite(entry, favorites)}
                 sampleText={previewSample}
+                previewWeight={previewWeight}
                 busy={importing}
                 onSelectEntry={handleSelectEntry}
                 onToggleFavorite={handleToggleFavorite}
@@ -876,5 +1118,418 @@ export function FontPickerModal({
         </div>
       </div>
     </div>
+  );
+}
+
+export function FontPickerDropdown({
+  value = '',
+  fontAssetId,
+  placeholder,
+  previewWeight,
+  disabled = false,
+  decodeBaseUrl,
+  decodeToken,
+  onSelect,
+  'aria-label': ariaLabel,
+  ...restProps
+}: FontPickerDropdownProps) {
+  const { tt } = useT();
+  const [open, setOpen] = useState(false);
+  const [popoverPos, setPopoverPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+  }>({ top: 0, left: 0, width: 328, maxHeight: 420 });
+
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const dataProps: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(restProps)) {
+    if (k.startsWith('data-') && v !== undefined) {
+      dataProps[k] = v;
+    }
+  }
+
+  const closePopover = useCallback(() => {
+    setOpen(false);
+  }, []);
+
+  const {
+    activeTab,
+    setActiveTab,
+    query,
+    setQuery,
+    systemLoading,
+    importing,
+    statusMessage,
+    errorMessage,
+    confirmDeleteFont,
+    setConfirmDeleteFont,
+    favorites,
+    isSearching,
+    entries,
+    tabCounts,
+    loadSystemFonts,
+    handleImportFiles,
+    handleDeleteImported,
+    handleToggleFavorite,
+    handleSelectEntry,
+  } = useFontPickerController({
+    open,
+    value,
+    fontAssetId,
+    decodeBaseUrl,
+    decodeToken,
+    onSelect,
+    onClose: closePopover,
+    closeOnSelect: false,
+  });
+
+  const updatePopoverPosition = useCallback((closeIfOutOfView = false) => {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (closeIfOutOfView) {
+      if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) {
+        setOpen(false);
+        return;
+      }
+      let anc: HTMLElement | null = trigger.parentElement;
+      while (anc && anc !== document.body) {
+        const cs = getComputedStyle(anc);
+        if (/(auto|scroll|hidden|clip)/.test(cs.overflowY) || /(auto|scroll|hidden|clip)/.test(cs.overflowX)) {
+          const pr = anc.getBoundingClientRect();
+          if (
+            pr.width > 0 &&
+            pr.height > 0 &&
+            (rect.bottom <= pr.top || rect.top >= pr.bottom || rect.right <= pr.left || rect.left >= pr.right)
+          ) {
+            setOpen(false);
+            return;
+          }
+        }
+        anc = anc.parentElement;
+      }
+    }
+
+    const width = Math.min(vw - 16, Math.max(rect.width, 316), 360);
+    let left = rect.right - width;
+    if (left < 8) left = 8;
+    if (left + width > vw - 8) left = Math.max(8, vw - width - 8);
+
+    const spaceBelow = vh - rect.bottom - 10;
+    const spaceAbove = rect.top - 10;
+    const openUp = spaceBelow < 280 && spaceAbove > spaceBelow;
+    const maxHeight = Math.min(480, Math.max(220, openUp ? spaceAbove : spaceBelow));
+
+    const nextPos = openUp
+      ? { bottom: Math.max(8, vh - rect.top + 6), left, width, maxHeight }
+      : { top: Math.max(8, rect.bottom + 6), left, width, maxHeight };
+
+    setPopoverPos((prev) =>
+      prev.top === nextPos.top &&
+      prev.bottom === nextPos.bottom &&
+      prev.left === nextPos.left &&
+      prev.width === nextPos.width &&
+      prev.maxHeight === nextPos.maxHeight
+        ? prev
+        : nextPos,
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePopoverPosition(false);
+    const raf = requestAnimationFrame(() => {
+      updatePopoverPosition(false);
+      const selectedEl = popoverRef.current?.querySelector<HTMLElement>('[data-font-selected="true"]');
+      selectedEl?.scrollIntoView({ block: 'nearest' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [open, updatePopoverPosition]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const handleViewportChange = (e?: Event) => {
+      if (e && e.target instanceof Node && popoverRef.current?.contains(e.target)) {
+        return;
+      }
+      updatePopoverPosition(e?.type === 'scroll');
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('resize', handleViewportChange, { passive: true });
+    window.addEventListener('scroll', handleViewportChange, { capture: true, passive: true });
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('resize', handleViewportChange);
+      window.removeEventListener('scroll', handleViewportChange, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [open, updatePopoverPosition]);
+
+  const popoverStyle: CSSProperties = {
+    ...(popoverPos.top !== undefined ? { top: popoverPos.top } : {}),
+    ...(popoverPos.bottom !== undefined ? { bottom: popoverPos.bottom } : {}),
+    left: popoverPos.left,
+    width: popoverPos.width,
+    maxHeight: popoverPos.maxHeight,
+  };
+
+  const displayLabel = value?.trim() || placeholder || tt('选择字体', 'Choose Font');
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        disabled={disabled}
+        className={`zrjd-pill-select zrjd-select-sm zrjd-pill-select-sm zrjd-font-picker-trigger${open ? ' is-open' : ''}`}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        aria-label={ariaLabel ?? tt('选择字体', 'Choose Font')}
+        title={displayLabel}
+        onClick={() => {
+          if (!disabled) setOpen((prev) => !prev);
+        }}
+        {...dataProps}
+      >
+        <span className="zrjd-pill-select-value">{displayLabel}</span>
+        <ChevronDown size={13} className="zrjd-pill-select-chevron" aria-hidden="true" />
+      </button>
+
+      {open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            className="zrjd-popover zrjd-font-popover"
+            role="dialog"
+            aria-label={tt('选择字体', 'Choose Font')}
+            style={popoverStyle}
+          >
+            <div className="zrjd-font-popover-header">
+              <div className="zrjd-font-popover-search-wrap">
+                <Search
+                  size={13}
+                  style={{
+                    position: 'absolute',
+                    left: 9,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    color: 'var(--text-muted)',
+                    pointerEvents: 'none',
+                  }}
+                />
+                <input
+                  type="text"
+                  className="zrjd-input zrjd-font-popover-search"
+                  style={{ paddingRight: query ? 26 : 9 }}
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={tt('搜索字体名、别名…', 'Search fonts…')}
+                  aria-label={tt('搜索字体', 'Search fonts')}
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="zrjd-icon-btn"
+                    style={{
+                      position: 'absolute',
+                      right: 2,
+                      top: '50%',
+                      transform: 'translateY(-50%)',
+                      width: 22,
+                      height: 22,
+                    }}
+                    aria-label={tt('清空搜索', 'Clear search')}
+                    onClick={() => setQuery('')}
+                  >
+                    <X size={12} />
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-sm zrjd-font-popover-import-btn"
+                title={tt('批量导入字体 (.ttf / .otf / .ttc)', 'Import Fonts (.ttf / .otf / .ttc)')}
+                disabled={importing}
+                onClick={() => void handleImportFiles()}
+              >
+                <FolderPlus size={13} />
+                <span>{importing ? tt('导入中…', 'Importing…') : tt('导入', 'Import')}</span>
+              </button>
+
+              <button
+                type="button"
+                className="zrjd-icon-btn zrjd-font-popover-close-btn"
+                onClick={closePopover}
+                title={tt('关闭', 'Close')}
+                aria-label={tt('关闭', 'Close')}
+              >
+                <X size={13} />
+              </button>
+            </div>
+
+            <div className="zrjd-font-popover-tabs-row">
+              <SegmentedTabsContainer activeKey={isSearching ? '' : activeTab} className="zrjd-font-popover-tabs zrjd-seg-chip-group" role="tablist" aria-label={tt('字体分类', 'Font Categories')}>
+                {COMPACT_TABS.map((tab) => {
+                  const selected = !isSearching && activeTab === tab.id;
+                  const count = tabCounts[tab.id];
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      className={`zrjd-chip zrjd-font-popover-tab${selected ? ' active' : ''}`}
+                      style={{ fontWeight: selected ? 600 : 500 }}
+                      onClick={() => {
+                        if (isSearching) setQuery('');
+                        setActiveTab(tab.id);
+                      }}
+                    >
+                      {tt(tab.zh, tab.en)}
+                      {count > 0 ? ` (${count})` : ''}
+                    </button>
+                  );
+                })}
+              </SegmentedTabsContainer>
+
+              {activeTab === 'system' && (
+                <button
+                  type="button"
+                  className="zrjd-icon-btn zrjd-font-popover-icon-btn"
+                  disabled={systemLoading}
+                  title={tt('刷新本机字体', 'Refresh System Fonts')}
+                  aria-label={tt('刷新本机字体', 'Refresh System Fonts')}
+                  onClick={() => void loadSystemFonts(true)}
+                >
+                  <RefreshCw size={12} className={systemLoading ? 'zrjd-icon-spin' : undefined} />
+                </button>
+              )}
+            </div>
+
+            {statusMessage && (
+              <div className="zrjd-export-note" role="status" style={{ padding: '5px 8px', fontSize: 11.5 }}>
+                {statusMessage}
+              </div>
+            )}
+
+            {errorMessage && (
+              <div className="zrjd-warn-hint" role="alert" style={{ padding: '5px 8px', fontSize: 11.5 }}>
+                {errorMessage}
+              </div>
+            )}
+
+            <div
+              className="zrjd-font-popover-list"
+              role="listbox"
+              aria-label={tt('字体列表', 'Font List')}
+            >
+              {activeTab === 'system' && systemLoading && entries.length === 0 && (
+                <div className="zrjd-empty-hint" style={{ textAlign: 'center', padding: 24 }}>
+                  {tt('正在扫描本机已安装的字体…', 'Scanning installed system fonts…')}
+                </div>
+              )}
+
+              {entries.map((entry) => (
+                <FontCompactRow
+                  key={entry.id}
+                  entry={entry}
+                  selected={isEntrySelected(entry, value, fontAssetId)}
+                  favorite={isEntryFavorite(entry, favorites)}
+                  previewWeight={previewWeight}
+                  busy={importing}
+                  onSelectEntry={handleSelectEntry}
+                  onToggleFavorite={handleToggleFavorite}
+                  onDeleteImported={entry.category === 'imported' ? (item) => setConfirmDeleteFont(item) : undefined}
+                />
+              ))}
+
+              {!systemLoading && entries.length === 0 && (
+                <div className="zrjd-empty-hint" style={{ textAlign: 'center', padding: 24 }}>
+                  {query.trim()
+                    ? tt('未找到匹配字体', 'No matching fonts')
+                    : activeTab === 'imported'
+                      ? tt('暂无已导入字体', 'No imported fonts')
+                      : activeTab === 'favorites'
+                        ? tt('暂无收藏字体', 'No favorite fonts')
+                        : activeTab === 'recent'
+                          ? tt('暂无最近使用字体', 'No recent fonts')
+                          : tt('暂未发现可用的系统字体', 'No system fonts available')}
+                </div>
+              )}
+            </div>
+
+            {confirmDeleteFont && (
+              <div
+                role="alertdialog"
+                aria-label={tt('移除字体确认', 'Confirm Font Removal')}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  padding: '7px 9px',
+                  borderRadius: 8,
+                  background: 'var(--bg-elevated)',
+                  border: '1px solid var(--danger)',
+                  fontSize: 11.5,
+                  flexShrink: 0,
+                }}
+              >
+                <span style={{ color: 'var(--text-primary)', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {tt('移除「{name}」？', 'Remove "{name}"?', {
+                    name: confirmDeleteFont.displayName,
+                  })}
+                </span>
+                <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="zrjd-btn zrjd-btn-sm"
+                    onClick={() => setConfirmDeleteFont(null)}
+                  >
+                    {tt('取消', 'Cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className="zrjd-btn zrjd-btn-sm zrjd-btn-danger"
+                    onClick={() => {
+                      const target = confirmDeleteFont;
+                      setConfirmDeleteFont(null);
+                      void handleDeleteImported(target);
+                    }}
+                  >
+                    {tt('移除', 'Remove')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }

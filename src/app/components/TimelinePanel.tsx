@@ -62,6 +62,7 @@ import type {
 } from '../../core/types';
 import type { ProxyStatus } from '../../media/ProxyManager';
 import { useT } from '../i18n/locale';
+import { SegmentedTabsContainer } from './ui/SegmentedTabs';
 import { formatShortcutForDisplay } from '../shortcuts';
 import { setPlaybackActivity, usePlaybackBusy } from '../renderer/playbackActivity';
 import { formatAspectLabel } from '../utils/format';
@@ -84,7 +85,6 @@ import {
   expandGroupSelectionFast,
   findNearestSnapFast,
   hasSortedTrackCollision,
-  insertFrameIntoSortedTargets,
   querySortedTrackWindow,
   type DragPreviewState,
   type FadeDragPreviewState,
@@ -92,11 +92,17 @@ import {
   type VolumeDragPreviewState,
 } from './timeline/ViewportTrackCanvas';
 import {
+  TIMELINE_ZOOM_MAX,
+  TIMELINE_ZOOM_MIN,
   TRACK_ROW_MAX_HEIGHT,
   TRACK_ROW_MIN_HEIGHT,
   canMoveTrackInGroup,
   clampSlipSourceFrame,
+  clampTimelineZoom,
   collectSnapTargets,
+  computeAnchoredScrollLeft,
+  computeCursorZoomAnchor,
+  computePlayheadZoomAnchor,
   computeTrackDeletePlan,
   findOverlappingMainClip,
   formatFramesTimecode,
@@ -107,6 +113,7 @@ import {
   planTrackCollisionResolution,
   trackKindOfTimeline,
   type TimelineToolMode,
+  type TimelineZoomAnchor,
 } from './timeline/timelineUtils';
 
 export interface TimelinePanelProps {
@@ -181,6 +188,9 @@ export interface TimelinePanelProps {
   onPausePlayback?: () => void;
   onApplyEffect?: (assetId: string, targetItemId?: string) => Promise<void>;
   heightPx?: number;
+  zoomActionsRef?: {
+    current: { zoomIn: () => void; zoomOut: () => void; zoomFit: () => void } | null;
+  };
 }
 
 const P2_STYLE_ELEMENT_ID = 'zrjd-timeline-p2-styles';
@@ -330,6 +340,11 @@ const TIMELINE_P2_CSS = `
   flex-shrink: 0;
 }
 .zrjd-tl-tool-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+:not(.zrjd-seg-tabs-container.has-indicator) > .zrjd-tl-tool-btn.is-active {
   background: var(--accent-soft) !important;
   color: var(--accent) !important;
   font-weight: 600;
@@ -775,9 +790,13 @@ const TIMELINE_P2_CSS = `
 .zrjd-caption-cue-text {
   flex: 1;
   min-width: 0;
+  padding: 0 7px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.zrjd-caption-track-cue[data-compact-cue='true'] .zrjd-caption-cue-text {
+  padding: 0 2px;
 }
 .zrjd-caption-cue-handle {
   position: absolute;
@@ -870,6 +889,114 @@ html[data-skin='constructivism'] :is(
   .zrjd-slip-two-up-media
 ) {
   border-radius: 0 !important;
+}
+html[data-skin='prism'] .zrjd-timeline-tabs {
+  height: 34px;
+  min-height: 34px;
+  padding: 4px 10px 2px;
+  border-bottom: none;
+  background: var(--cc-panel);
+}
+html[data-skin='prism'] .zrjd-tl-tabs-scroll {
+  flex: 0 1 auto;
+  margin-right: auto;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--cc-inset);
+}
+html[data-skin='prism'] .zrjd-tl-tab {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: none;
+  transition: transform 0.3s var(--cc-spring-pop), scale 0.3s var(--cc-spring-pop), background-color 0.16s ease, color 0.16s ease;
+}
+html[data-skin='prism'] .zrjd-tl-tab:hover:not(.is-active) {
+  background: rgba(var(--cc-ink-rgb), 0.08);
+  color: var(--cc-text-strong);
+}
+html[data-skin='prism'] .zrjd-tl-tab:active {
+  scale: var(--cc-motion-press-scale);
+}
+html[data-skin='prism'] .zrjd-tl-tabs-scroll.has-indicator > .zrjd-tl-tab.is-active {
+  background: transparent !important;
+  border-color: transparent !important;
+  color: var(--cc-heading-ink) !important;
+  font-weight: 600;
+}
+html[data-skin='prism'] .zrjd-tl-tabs-scroll.has-indicator > .zrjd-tl-tab.is-active .zrjd-tl-tab-ratio {
+  background: rgba(255, 255, 255, 0.22);
+  color: var(--cc-heading-ink);
+}
+html[data-skin='prism'] .zrjd-tl-tab-ratio {
+  border-radius: 999px;
+  padding: 1px 6px;
+}
+html[data-skin='prism'] .zrjd-tl-breadcrumb-btn {
+  height: 24px !important;
+  border: none !important;
+  background: var(--cc-accent-soft) !important;
+  color: var(--cc-accent) !important;
+}
+html[data-skin='prism'] .zrjd-tl-draft-trigger {
+  height: 24px !important;
+  border: none !important;
+}
+html[data-skin='prism'] .zrjd-tl-tool-group .zrjd-btn-group-divider {
+  display: none;
+}
+html[data-skin='prism'] .zrjd-tl-tool-group.has-indicator > .zrjd-tl-tool-btn.is-active {
+  background: transparent !important;
+  color: var(--cc-heading-ink) !important;
+}
+html[data-skin='prism'] .zrjd-track-headers {
+  width: 182px;
+  min-width: 182px;
+  background: var(--cc-panel);
+}
+html[data-skin='prism'] .zrjd-track-header {
+  border-bottom: none;
+  margin: 1px 0;
+  padding: 0 6px;
+  border-radius: 10px;
+  transition: background-color 0.18s ease, transform 0.28s var(--cc-spring-pop);
+}
+html[data-skin='prism'] .zrjd-track-name-badge {
+  flex-shrink: 0;
+  border-radius: 6px;
+}
+html[data-skin='prism'] .zrjd-track-header:hover:not(.is-selected) {
+  background: rgba(var(--cc-ink-rgb), 0.045);
+}
+html[data-skin='prism'] .zrjd-track-header.is-selected {
+  background: var(--cc-accent-soft);
+  box-shadow: none;
+}
+html[data-skin='prism'] .zrjd-tl-menu-sep {
+  height: 4px;
+  background: transparent;
+  margin: 2px 0;
+}
+html[data-skin='prism'] .zrjd-tl-menu-item {
+  border-radius: 999px;
+  transition: background-color 0.14s ease, transform 0.24s var(--cc-spring-pop), scale 0.24s var(--cc-spring-pop), color 0.14s ease;
+}
+html[data-skin='prism'] .zrjd-tl-menu-item:hover:not(:disabled) {
+  background: var(--cc-accent-soft);
+  color: var(--cc-text-strong);
+}
+html[data-skin='prism'] .zrjd-tl-menu-item:active:not(:disabled) {
+  scale: 0.97;
+}
+html[data-skin='prism'] .zrjd-slip-two-up-media {
+  border: none;
+  border-radius: 10px;
+}
+html[data-skin='prism'] .zrjd-caption-inline-input {
+  border: none;
+  border-radius: 6px;
+  box-shadow: 0 0 0 2px rgba(var(--cc-accent-rgb), 0.45);
 }
 `;
 
@@ -1014,6 +1141,7 @@ export function TimelinePanel({
   onPausePlayback,
   onApplyEffect,
   heightPx,
+  zoomActionsRef,
 }: TimelinePanelProps) {
   const { tt } = useT();
   const paneRef = useRef<HTMLElement | null>(null);
@@ -1414,10 +1542,17 @@ export function TimelinePanel({
   const zoomRafRef = useRef<number | null>(null);
   const pendingZoomRef = useRef<{
     targetZoom: number;
-    anchorFrame: number;
-    cursorOffsetX: number;
+    anchor: TimelineZoomAnchor;
   } | null>(null);
   const zoomSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const markZoomActivity = useCallback(() => {
+    setPlaybackActivity({ zooming: true });
+    if (zoomSettleTimerRef.current !== null) clearTimeout(zoomSettleTimerRef.current);
+    zoomSettleTimerRef.current = setTimeout(() => {
+      zoomSettleTimerRef.current = null;
+      setPlaybackActivity({ zooming: false });
+    }, 100);
+  }, []);
   const previewAxisLastEmitRef = useRef<number>(0);
   const previewAxisTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewAxisLatestRef = useRef<number | null>(null);
@@ -1483,6 +1618,28 @@ export function TimelinePanel({
   playheadFrameRef.current = playheadFrame;
   const pxPerFrameRef = useRef(pxPerFrame);
   pxPerFrameRef.current = pxPerFrame;
+  const zoomPxPerSecRef = useRef(zoomPxPerSec);
+  zoomPxPerSecRef.current = zoomPxPerSec;
+  const fpsRef = useRef(fps);
+  fpsRef.current = fps;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const prevZoomPxPerSecRef = useRef(zoomPxPerSec);
+  const prevFpsRef = useRef(fps);
+  const lastKnownScrollLeftRef = useRef(0);
+  const queuedZoomTargetRef = useRef<number | null>(null);
+  const pendingScrollAnchorRef = useRef<
+    { kind: 'anchor'; anchor: TimelineZoomAnchor } | { kind: 'fit-zero' } | null
+  >(null);
+  const wheelAnchorSessionRef = useRef<{
+    anchor: TimelineZoomAnchor;
+    clientX: number;
+    lastAt: number;
+  } | null>(null);
+  const playheadAnchorSessionRef = useRef<{
+    anchor: TimelineZoomAnchor;
+    lastAt: number;
+  } | null>(null);
   const userScrolledDuringPlayRef = useRef(false);
   const lastProgramScrollAtRef = useRef(0);
   const prevIsPlayingRef = useRef(isPlaying);
@@ -1493,6 +1650,7 @@ export function TimelinePanel({
     const el = lanesRef.current;
     if (!el) return;
     lanesClientWidthRef.current = el.clientWidth;
+    lastKnownScrollLeftRef.current = el.scrollLeft;
     if (typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -1508,13 +1666,101 @@ export function TimelinePanel({
   const handleLanesScroll = useCallback(() => {
     const el = lanesRef.current;
     if (!el) return;
+    lastKnownScrollLeftRef.current = el.scrollLeft;
     if (performance.now() - lastProgramScrollAtRef.current < 150) return;
-    if (!isPlaying) return;
+    wheelAnchorSessionRef.current = null;
+    playheadAnchorSessionRef.current = null;
+    if (!isPlayingRef.current) return;
     const playheadPx = playheadFrameRef.current * pxPerFrameRef.current;
     const viewW = lanesClientWidthRef.current || el.clientWidth;
     const visible = playheadPx >= el.scrollLeft && playheadPx <= el.scrollLeft + viewW;
     userScrolledDuringPlayRef.current = !visible;
-  }, [isPlaying]);
+  }, []);
+
+  // Synchronous scrollLeft sync after zoom/fps changes so there is no 1-frame flash or drift
+  useLayoutEffect(() => {
+    const prevZoom = prevZoomPxPerSecRef.current;
+    const prevFps = prevFpsRef.current;
+    prevZoomPxPerSecRef.current = zoomPxPerSec;
+    prevFpsRef.current = fps;
+    queuedZoomTargetRef.current = null;
+
+    if (Math.abs(zoomPxPerSec - prevZoom) < 1e-6 && fps === prevFps) return;
+    const req = pendingScrollAnchorRef.current;
+    pendingScrollAnchorRef.current = null;
+
+    const el = lanesRef.current;
+    if (!el) return;
+
+    if (req?.kind === 'fit-zero') {
+      lastProgramScrollAtRef.current = performance.now();
+      el.scrollLeft = 0;
+      lastKnownScrollLeftRef.current = 0;
+      return;
+    }
+
+    const viewW = lanesClientWidthRef.current || el.clientWidth || 1000;
+    const anchor =
+      req?.kind === 'anchor'
+        ? req.anchor
+        : computePlayheadZoomAnchor(
+            playheadFrameRef.current,
+            lastKnownScrollLeftRef.current,
+            viewW,
+            prevZoom / Math.max(1, prevFps),
+          );
+    const nextPxPerFrame = zoomPxPerSec / fps;
+    const maxScrollLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+    const nextScrollLeft = computeAnchoredScrollLeft(anchor, nextPxPerFrame, maxScrollLeft);
+    lastProgramScrollAtRef.current = performance.now();
+    el.scrollLeft = nextScrollLeft;
+    lastKnownScrollLeftRef.current = el.scrollLeft;
+
+    if (isPlayingRef.current && anchor.source === 'cursor') {
+      const playheadPx = playheadFrameRef.current * nextPxPerFrame;
+      if (playheadPx < el.scrollLeft || playheadPx > el.scrollLeft + viewW) {
+        userScrolledDuringPlayRef.current = true;
+      }
+    }
+  }, [zoomPxPerSec, fps]);
+
+  const applyPlayheadAnchoredZoom = useCallback(
+    (nextZoomRaw: number) => {
+      const nextZoom = clampTimelineZoom(nextZoomRaw);
+      const baseZoom = queuedZoomTargetRef.current ?? zoomPxPerSecRef.current;
+      if (Math.abs(nextZoom - baseZoom) < 0.001) return;
+
+      wheelAnchorSessionRef.current = null;
+      const el = lanesRef.current;
+      const viewW = el ? lanesClientWidthRef.current || el.clientWidth || 1000 : 1000;
+      const scrollLeft = el ? el.scrollLeft : lastKnownScrollLeftRef.current;
+      const now = performance.now();
+      const session = playheadAnchorSessionRef.current;
+      let anchor: TimelineZoomAnchor;
+      if (
+        session &&
+        now - session.lastAt < 400 &&
+        session.anchor.anchorFrame === playheadFrameRef.current
+      ) {
+        anchor = session.anchor;
+        session.lastAt = now;
+      } else {
+        anchor = computePlayheadZoomAnchor(
+          playheadFrameRef.current,
+          scrollLeft,
+          viewW,
+          pxPerFrameRef.current,
+        );
+        playheadAnchorSessionRef.current = { anchor, lastAt: now };
+      }
+
+      pendingScrollAnchorRef.current = { kind: 'anchor', anchor };
+      queuedZoomTargetRef.current = nextZoom;
+      markZoomActivity();
+      onZoomChange(nextZoom);
+    },
+    [markZoomActivity, onZoomChange],
+  );
 
   // Page-follow playback + auto-locate when jumping outside viewport
   useEffect(() => {
@@ -1524,6 +1770,7 @@ export function TimelinePanel({
     prevIsPlayingRef.current = isPlaying;
     prevPlayheadForScrollRef.current = playheadFrame;
     if (!el) return;
+    if (isPlaying === wasPlaying && playheadFrame === prevFrame) return;
 
     const viewW = lanesClientWidthRef.current || el.clientWidth;
     if (viewW <= 0) return;
@@ -1537,6 +1784,9 @@ export function TimelinePanel({
         if (playheadPx < leftEdge || playheadPx >= rightEdge) {
           lastProgramScrollAtRef.current = performance.now();
           el.scrollLeft = Math.max(0, playheadPx - 24);
+          lastKnownScrollLeftRef.current = el.scrollLeft;
+          wheelAnchorSessionRef.current = null;
+          playheadAnchorSessionRef.current = null;
         }
         return;
       }
@@ -1549,7 +1799,13 @@ export function TimelinePanel({
       }
       if (playheadPx >= rightEdge || playheadPx < leftEdge) {
         lastProgramScrollAtRef.current = performance.now();
-        el.scrollLeft = Math.max(0, playheadPx - 24);
+        const movingLeft = playheadFrame < prevFrame && playheadPx < leftEdge;
+        el.scrollLeft = movingLeft
+          ? Math.max(0, playheadPx - Math.max(24, viewW - 48))
+          : Math.max(0, playheadPx - 24);
+        lastKnownScrollLeftRef.current = el.scrollLeft;
+        wheelAnchorSessionRef.current = null;
+        playheadAnchorSessionRef.current = null;
       }
       return;
     }
@@ -1559,6 +1815,9 @@ export function TimelinePanel({
       if (playheadPx < leftEdge || playheadPx > leftEdge + viewW - 12) {
         lastProgramScrollAtRef.current = performance.now();
         el.scrollLeft = Math.max(0, playheadPx - Math.min(80, viewW * 0.25));
+        lastKnownScrollLeftRef.current = el.scrollLeft;
+        wheelAnchorSessionRef.current = null;
+        playheadAnchorSessionRef.current = null;
       }
     }
   }, [isPlaying, playheadFrame, pxPerFrame]);
@@ -1676,10 +1935,7 @@ export function TimelinePanel({
     return collectSnapTargets(timeline, excluded, 0, timeline.markers);
   }, [dragExcludedKey, hasCaptionTrack, timeline]);
 
-  const snapTargets = useMemo(() => {
-    if (!hasCaptionTrack) return EMPTY_SNAP_TARGETS;
-    return insertFrameIntoSortedTargets(baseSnapTargets, playheadFrame);
-  }, [baseSnapTargets, hasCaptionTrack, playheadFrame]);
+  const getPlayheadFrame = useCallback(() => playheadFrameRef.current, []);
 
   // ── Ruler Scrub (rAF-throttled) ──
   const handleRulerMouseDownImpl = (e: ReactMouseEvent<HTMLDivElement>) => {
@@ -1718,20 +1974,44 @@ export function TimelinePanel({
     if (!el) return;
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
+      if (e.deltaY === 0) return;
+      playheadAnchorSessionRef.current = null;
+      const now = performance.now();
       if (!pendingZoomRef.current) {
-        const rect = el.getBoundingClientRect();
-        const cursorOffsetX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
-        const anchorFrame = (el.scrollLeft + cursorOffsetX) / pxPerFrame;
+        const session = wheelAnchorSessionRef.current;
+        let anchor: TimelineZoomAnchor;
+        let baseZoom: number;
+        if (
+          session &&
+          now - session.lastAt < 350 &&
+          Math.abs(e.clientX - session.clientX) <= 2
+        ) {
+          anchor = session.anchor;
+          baseZoom = queuedZoomTargetRef.current ?? zoomPxPerSecRef.current;
+          session.lastAt = now;
+        } else {
+          const rect = el.getBoundingClientRect();
+          const viewW = el.clientWidth || rect.width || 1000;
+          const cursorOffsetX = Math.max(0, Math.min(viewW, e.clientX - rect.left));
+          anchor = computeCursorZoomAnchor(
+            el.scrollLeft,
+            viewW,
+            cursorOffsetX,
+            pxPerFrameRef.current,
+          );
+          wheelAnchorSessionRef.current = { anchor, clientX: e.clientX, lastAt: now };
+          baseZoom = zoomPxPerSecRef.current;
+        }
         pendingZoomRef.current = {
-          targetZoom: zoomPxPerSec,
-          anchorFrame,
-          cursorOffsetX,
+          targetZoom: baseZoom,
+          anchor,
         };
+      } else if (wheelAnchorSessionRef.current) {
+        wheelAnchorSessionRef.current.lastAt = now;
       }
       const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-      pendingZoomRef.current.targetZoom = Math.max(
-        8,
-        Math.min(180, pendingZoomRef.current.targetZoom * factor),
+      pendingZoomRef.current.targetZoom = clampTimelineZoom(
+        pendingZoomRef.current.targetZoom * factor,
       );
       if (zoomRafRef.current === null) {
         zoomRafRef.current = requestAnimationFrame(() => {
@@ -1739,22 +2019,11 @@ export function TimelinePanel({
           const pending = pendingZoomRef.current;
           pendingZoomRef.current = null;
           if (!pending) return;
-          if (Math.abs(pending.targetZoom - zoomPxPerSec) < 0.001) return;
-          setPlaybackActivity({ zooming: true });
-          if (zoomSettleTimerRef.current !== null) clearTimeout(zoomSettleTimerRef.current);
-          zoomSettleTimerRef.current = setTimeout(() => {
-            zoomSettleTimerRef.current = null;
-            setPlaybackActivity({ zooming: false });
-          }, 100);
+          if (Math.abs(pending.targetZoom - zoomPxPerSecRef.current) < 0.001) return;
+          pendingScrollAnchorRef.current = { kind: 'anchor', anchor: pending.anchor };
+          queuedZoomTargetRef.current = pending.targetZoom;
+          markZoomActivity();
           onZoomChange(pending.targetZoom);
-          requestAnimationFrame(() => {
-            if (!lanesRef.current) return;
-            const nextPxPerFrame = pending.targetZoom / fps;
-            lanesRef.current.scrollLeft = Math.max(
-              0,
-              pending.anchorFrame * nextPxPerFrame - pending.cursorOffsetX,
-            );
-          });
         });
       }
       return;
@@ -1764,6 +2033,9 @@ export function TimelinePanel({
       if (delta !== 0 && el.scrollWidth > el.clientWidth) {
         e.preventDefault();
         el.scrollLeft = Math.max(0, el.scrollLeft + delta);
+        lastKnownScrollLeftRef.current = el.scrollLeft;
+        wheelAnchorSessionRef.current = null;
+        playheadAnchorSessionRef.current = null;
       }
       return;
     }
@@ -1771,12 +2043,43 @@ export function TimelinePanel({
 
   // ── Fit Timeline to Viewport (Shift+Z) ──
   const fitTimelineToViewport = useCallback(() => {
-    const vw = lanesRef.current?.clientWidth ?? 1000;
-    const durSec = Math.max(5, totalFrames / fps);
-    const targetZoom = Math.max(8, Math.min(180, (vw * 0.88) / durSec));
+    const el = lanesRef.current;
+    const vw = el?.clientWidth ?? 1000;
+    const durSec = Math.max(5, totalFrames / fpsRef.current);
+    const targetZoom = clampTimelineZoom((vw * 0.88) / durSec);
+    wheelAnchorSessionRef.current = null;
+    playheadAnchorSessionRef.current = null;
+    pendingZoomRef.current = null;
+    if (Math.abs(targetZoom - zoomPxPerSecRef.current) < 1e-6) {
+      if (el) {
+        lastProgramScrollAtRef.current = performance.now();
+        el.scrollLeft = 0;
+        lastKnownScrollLeftRef.current = 0;
+      }
+      return;
+    }
+    pendingScrollAnchorRef.current = { kind: 'fit-zero' };
+    queuedZoomTargetRef.current = targetZoom;
     onZoomChange(targetZoom);
-    if (lanesRef.current) lanesRef.current.scrollLeft = 0;
-  }, [fps, onZoomChange, totalFrames]);
+  }, [onZoomChange, totalFrames]);
+
+  useEffect(() => {
+    if (!zoomActionsRef) return;
+    zoomActionsRef.current = {
+      zoomIn: () =>
+        applyPlayheadAnchoredZoom(
+          (queuedZoomTargetRef.current ?? zoomPxPerSecRef.current) * 1.25,
+        ),
+      zoomOut: () =>
+        applyPlayheadAnchoredZoom(
+          (queuedZoomTargetRef.current ?? zoomPxPerSecRef.current) / 1.25,
+        ),
+      zoomFit: fitTimelineToViewport,
+    };
+    return () => {
+      zoomActionsRef.current = null;
+    };
+  }, [applyPlayheadAnchoredZoom, fitTimelineToViewport, zoomActionsRef]);
 
   // ── Track Actions ──
   const handleCreateTrackImpl = async (
@@ -2063,6 +2366,9 @@ export function TimelinePanel({
       const onMove = (ev: MouseEvent) => {
         container.scrollLeft = Math.max(0, origLeft - (ev.clientX - origX));
         container.scrollTop = Math.max(0, origTop - (ev.clientY - origY));
+        lastKnownScrollLeftRef.current = container.scrollLeft;
+        wheelAnchorSessionRef.current = null;
+        playheadAnchorSessionRef.current = null;
       };
       const onUp = () => {
         window.removeEventListener('mousemove', onMove);
@@ -2074,7 +2380,6 @@ export function TimelinePanel({
     }
 
     if (e.button !== 0) return;
-    onPausePlayback?.();
 
     const canvasRect = e.currentTarget.getBoundingClientRect();
     const startX = e.clientX - canvasRect.left;
@@ -2142,7 +2447,6 @@ export function TimelinePanel({
   ) => {
     if (e.button !== 0) return;
     e.stopPropagation();
-    onPausePlayback?.();
 
     const trackLocked = timeline.tracks[item.track]?.locked === true;
 
@@ -2215,16 +2519,14 @@ export function TimelinePanel({
       const originX = e.clientX;
       let latestDeltaFrames = 0;
       let slipScrubActive = false;
-      const initSlip = clampSlipSourceFrame(item, 0);
-      setSlipPreview({
-        item,
-        srcInFrame: initSlip.nextSrcInFrame,
-        sourceOutFrame: initSlip.sourceOutFrame,
-        appliedDeltaFrames: 0,
-        clamped: false,
-      });
+      let slipMoved = false;
 
       const onMove = (ev: MouseEvent) => {
+        if (!slipMoved) {
+          if (Math.abs(ev.clientX - originX) < 3) return;
+          slipMoved = true;
+          onPausePlayback?.();
+        }
         const deltaFrames = Math.round((ev.clientX - originX) / pxPerFrame);
         latestDeltaFrames = deltaFrames;
         const clamped = clampSlipSourceFrame(item, deltaFrames);
@@ -2254,6 +2556,7 @@ export function TimelinePanel({
         }
         setSlipPreview(null);
         if (slipScrubActive) setPlaybackActivity({ scrubbing: false });
+        if (!slipMoved) return;
         const clamped = clampSlipSourceFrame(item, latestDeltaFrames);
         if (clamped.appliedDelta !== 0 && onRunTool) {
           void runTool('edit_item', {
@@ -2323,6 +2626,7 @@ export function TimelinePanel({
     if (!Number.isFinite(minOrigStart)) minOrigStart = 0;
 
     const originX = e.clientX;
+    const originY = e.clientY;
     const origStart = item.startFrame;
     const origDur = item.durationInFrames;
     const thresholdFrames = Math.max(2, Math.round(8 / Math.max(0.01, pxPerFrame)));
@@ -2346,7 +2650,11 @@ export function TimelinePanel({
     emitPreviewAxisFrame(null);
 
     const onMove = (ev: MouseEvent) => {
-      if (Math.abs(ev.clientX - originX) >= 3) pointerMoved = true;
+      if (!pointerMoved) {
+        if (Math.hypot(ev.clientX - originX, ev.clientY - originY) < 3) return;
+        pointerMoved = true;
+        onPausePlayback?.();
+      }
       const rawDeltaFrames = Math.round((ev.clientX - originX) / pxPerFrame);
       let guide: number | null = null;
       let nextForbidden: typeof latestForbidden = null;
@@ -2770,7 +3078,6 @@ export function TimelinePanel({
   ) => {
     if (e.button !== 0) return;
     e.stopPropagation();
-    onPausePlayback?.();
     if (disabled || timeline.tracks[item.track]?.locked) return;
     if (!effectiveSelectedIdSet.has(item.id)) commitSelection([item.id]);
 
@@ -2782,16 +3089,14 @@ export function TimelinePanel({
         ? Math.max(0, item.durationInFrames - origFadeOut)
         : Math.max(0, item.durationInFrames - origFadeIn);
     let latestFrames = side === 'in' ? origFadeIn : origFadeOut;
-
-    setFadeDragPreview({
-      itemId: item.id,
-      side,
-      frames: latestFrames,
-      clientX: e.clientX,
-      clientY: e.clientY,
-    });
+    let dragStarted = false;
 
     const onMove = (ev: MouseEvent) => {
+      if (!dragStarted) {
+        if (Math.abs(ev.clientX - originX) < 3) return;
+        dragStarted = true;
+        onPausePlayback?.();
+      }
       const deltaFrames = Math.round((ev.clientX - originX) / pxPerFrame);
       const raw = side === 'in' ? origFadeIn + deltaFrames : origFadeOut - deltaFrames;
       latestFrames = Math.max(0, Math.min(maxAllowed, raw));
@@ -2833,7 +3138,6 @@ export function TimelinePanel({
   ) => {
     if (e.button !== 0) return;
     e.stopPropagation();
-    onPausePlayback?.();
     if (!effectiveSelectedIdSet.has(item.id)) commitSelection([item.id]);
     if (disabled || timeline.tracks[item.track]?.locked) return;
 
@@ -2841,15 +3145,14 @@ export function TimelinePanel({
     const origVol = Math.max(0, Math.min(2, item.volume ?? 1));
     const usableH = Math.max(20, rowHeight - 10);
     let latestVol = origVol;
-
-    setVolumeDragPreview({
-      itemId: item.id,
-      volume: latestVol,
-      clientX: e.clientX,
-      clientY: e.clientY,
-    });
+    let dragStarted = false;
 
     const onMove = (ev: MouseEvent) => {
+      if (!dragStarted) {
+        if (Math.abs(ev.clientY - originY) < 3) return;
+        dragStarted = true;
+        onPausePlayback?.();
+      }
       const dy = originY - ev.clientY;
       const deltaVol = (dy / usableH) * 2.0;
       latestVol = Math.round(Math.max(0, Math.min(2, origVol + deltaVol)) * 100) / 100;
@@ -3253,7 +3556,7 @@ export function TimelinePanel({
           </div>
 
           {/* Tool Modes (Select A / Blade B / Ripple N / Slip U) */}
-          <div className="zrjd-btn-group" role="group" aria-label={tt('剪辑工具模式', 'Edit Tools')}>
+          <SegmentedTabsContainer activeKey={activeTool} className="zrjd-btn-group zrjd-tl-tool-group" role="group" aria-label={tt('剪辑工具模式', 'Edit Tools')}>
             <button
               type="button"
               className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${activeTool === 'select' ? ' is-active' : ''}`}
@@ -3290,7 +3593,7 @@ export function TimelinePanel({
               <ArrowLeftRight size={13} />
               <span style={{ fontSize: 11, fontWeight: 600 }}>{tt('滑移', 'Slip')}</span>
             </button>
-          </div>
+          </SegmentedTabsContainer>
 
           {/* Clip Actions */}
           <div className="zrjd-btn-group" role="group" aria-label={tt('片段编辑', 'Clip Actions')}>
@@ -3983,7 +4286,7 @@ export function TimelinePanel({
           <button
             type="button"
             className="zrjd-icon-btn zrjd-btn-sm"
-            onClick={() => onZoomChange(Math.max(8, zoomPxPerSec * 0.75))}
+            onClick={() => applyPlayheadAnchoredZoom(zoomPxPerSecRef.current * 0.75)}
             title={tt('缩小时间轴视野', 'Zoom out timeline')}
             aria-label={tt('缩小时间轴', 'Zoom out')}
           >
@@ -3992,15 +4295,15 @@ export function TimelinePanel({
           <input
             type="range"
             aria-label={tt('时间轴缩放比例', 'Timeline zoom')}
-            min={8}
-            max={180}
+            min={TIMELINE_ZOOM_MIN}
+            max={TIMELINE_ZOOM_MAX}
             value={Math.round(zoomPxPerSec)}
-            onChange={(e) => onZoomChange(Number(e.target.value))}
+            onChange={(e) => applyPlayheadAnchoredZoom(Number(e.target.value))}
           />
           <button
             type="button"
             className="zrjd-icon-btn zrjd-btn-sm"
-            onClick={() => onZoomChange(Math.min(180, zoomPxPerSec * 1.33))}
+            onClick={() => applyPlayheadAnchoredZoom(zoomPxPerSecRef.current * 1.33)}
             title={tt('放大时间轴视野', 'Zoom in timeline')}
             aria-label={tt('放大时间轴', 'Zoom in')}
           >
@@ -4282,7 +4585,8 @@ export function TimelinePanel({
           selectedTransitionId={effectiveSelectedTransitionId}
           selectedCueId={selectedCueId}
           snapping={snapping}
-          snapTargets={snapTargets}
+          snapTargets={baseSnapTargets}
+          getPlayheadFrame={getPlayheadFrame}
           dragPreview={dragPreview}
           dragCollisionMode={dragCollisionMode}
           dropHoverTrackId={dropHoverTrackId}

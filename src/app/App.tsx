@@ -8,7 +8,15 @@ import type {
 } from '../core/contracts';
 import type { ProjectSummary } from '../core/projectStore';
 import { createDefaultTimelineDoc, timelineDurationFrames } from '../core/schema';
-import type { MediaAsset, ProjectDoc, TimelineItem, TimelineLinkGroup, TrackId } from '../core/types';
+import type {
+  MediaAsset,
+  ProjectDoc,
+  TimelineDoc,
+  TimelineItem,
+  TimelineLinkGroup,
+  TrackId,
+} from '../core/types';
+import { findActiveCueIndex } from './utils/subtitleListUtils';
 import { AudioPlaybackEngine } from './audio/AudioPlaybackEngine';
 import { sharedFontRegistry } from '../layers/FontRegistry';
 import type { HwPolicy } from '../platform/types';
@@ -22,6 +30,7 @@ import type { SettingsTab } from './components/SettingsModal';
 import { TimelinePanel } from './components/TimelinePanel';
 import { TopBar } from './components/TopBar';
 import { WindowCloseConfirmDialog } from './components/WindowCloseConfirmDialog';
+import { computeShuttleFrameStride, quantizeShuttleFrame } from './renderer/PreviewPrefetchController';
 
 const ExportModal = lazy(() =>
   import('./components/ExportModal').then((m) => ({ default: m.ExportModal })),
@@ -232,7 +241,7 @@ export function App() {
   const playheadFrameRef = useRef(0);
   playheadFrameRef.current = playheadFrame;
   const [libraryTab, setLibraryTab] = useState<LibraryTab>('media');
-  const [seekEvent, setSeekEvent] = useState<{ frame: number; seq: number } | null>(null);
+  const [seekEvent, setSeekEvent] = useState<{ frame: number; seq: number; audioSynced?: boolean } | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [shuttleSpeed, setShuttleSpeed] = useState(0);
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
@@ -242,6 +251,11 @@ export function App() {
   const [activeTool, setActiveTool] = useState<'select' | 'blade' | 'ripple' | 'slip'>('select');
   const [timelineNavStack, setTimelineNavStack] = useState<string[]>([]);
   const [zoomPxPerSec, setZoomPxPerSec] = useState(40);
+  const timelineZoomActionsRef = useRef<{
+    zoomIn: () => void;
+    zoomOut: () => void;
+    zoomFit: () => void;
+  } | null>(null);
   const [telemetry, setTelemetry] = useState<RenderTelemetry | null>(null);
   const [lockStatus, setLockStatus] = useState<ProjectLockStatus>({
     locked: false,
@@ -288,9 +302,10 @@ export function App() {
     document.addEventListener('pointerdown', onDown, true);
     return () => document.removeEventListener('pointerdown', onDown, true);
   }, [sourcePreviewAssetId]);
+  const effectivePlaying = isPlaying || shuttleSpeed !== 0;
   useEffect(() => {
-    if (isPlaying) setSourcePreviewAssetId(null);
-  }, [isPlaying]);
+    if (effectivePlaying) setSourcePreviewAssetId(null);
+  }, [effectivePlaying]);
   useEffect(() => {
     if (libraryTab !== 'media') setSourcePreviewAssetId(null);
   }, [libraryTab]);
@@ -476,13 +491,13 @@ export function App() {
   }, []);
 
   const handleSelectCue = useCallback(
-    (cueId: string | null) => {
+    (cueId: string | null, opts?: { fromPlaybackFollow?: boolean }) => {
       setSelectedCueId(cueId);
       if (cueId !== null) {
         setSelectedIds([]);
         setSelectedItemId(null);
         setSelectedSubTarget(null);
-        if (isNarrowViewport) {
+        if (isNarrowViewport && !opts?.fromPlaybackFollow) {
           setInspectorDrawerOpen(true);
         }
       }
@@ -944,35 +959,61 @@ export function App() {
     [activeTimeline],
   );
 
+  const playheadRef = useRef(playheadFrame);
+  playheadRef.current = playheadFrame;
+  const shuttleSpeedRef = useRef(shuttleSpeed);
+  shuttleSpeedRef.current = shuttleSpeed;
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const activeTimelineRef = useRef(activeTimeline);
+  activeTimelineRef.current = activeTimeline;
+  const seekSeqRef = useRef(0);
+  const seekEventRef = useRef(seekEvent);
+  seekEventRef.current = seekEvent;
+
   const seekToFrame = useCallback(
     (frame: number) => {
       const clamped = Math.max(0, Math.min(Math.max(0, totalFrames - 1), Math.round(frame)));
+      const seq = seekSeqRef.current + 1;
+      seekSeqRef.current = seq;
+      playheadFrameRef.current = clamped;
+      playheadRef.current = clamped;
+      const engine = AudioPlaybackEngine.getActiveInstance();
+      const fps = Math.max(1, activeTimelineRef.current?.fps ?? 30);
+      let audioSynced = false;
+      if (
+        engine &&
+        (isPlayingRef.current || shuttleSpeedRef.current !== 0 || engine.isShuttlePlaying())
+      ) {
+        engine.seek(clamped / fps);
+        audioSynced = true;
+      }
+      const nextEvent = { frame: clamped, seq, audioSynced };
+      seekEventRef.current = nextEvent;
       setPlayheadFrame(clamped);
-      setSeekEvent((prev) => ({ frame: clamped, seq: (prev?.seq ?? 0) + 1 }));
+      setSeekEvent(nextEvent);
     },
     [totalFrames],
   );
 
   useEffect(() => {
-    if (isPlaying) setHoverPreviewFrame(null);
-  }, [isPlaying]);
+    if (effectivePlaying) setHoverPreviewFrame(null);
+  }, [effectivePlaying]);
 
   useEffect(() => {
     setHoverPreviewFrame(null);
   }, [activeTimelineId]);
 
   // J/K/L shuttle playback loop (RAF + pitch-preserved WSOLA AudioPlaybackEngine)
-  const playheadRef = useRef(playheadFrame);
-  playheadRef.current = playheadFrame;
-  const shuttleSpeedRef = useRef(shuttleSpeed);
-  shuttleSpeedRef.current = shuttleSpeed;
+  const shuttleTimelineId = activeTimeline?.id ?? null;
+  const shuttleTimelineFps = activeTimeline?.fps ?? 0;
 
   useEffect(() => {
-    if (!activeTimeline) {
+    if (!shuttleTimelineId) {
       AudioPlaybackEngine.syncActiveShuttle(0, 0);
       return;
     }
-    const fps = Math.max(1, activeTimeline.fps);
+    const fps = Math.max(1, shuttleTimelineFps);
     if (shuttleSpeed === 0 || shuttleSpeed === 1) {
       if (shuttleSpeed === 0) {
         AudioPlaybackEngine.syncActiveShuttle(0, playheadRef.current / fps);
@@ -981,45 +1022,62 @@ export function App() {
     }
 
     const maxFrame = Math.max(0, totalFrames - 1);
-    const startFrame = playheadRef.current;
+    let startFrame = playheadRef.current;
     const startSec = startFrame / fps;
+    const stride = computeShuttleFrameStride(fps, shuttleSpeed);
     AudioPlaybackEngine.syncActiveShuttle(shuttleSpeed, startSec);
 
     let rafId = 0;
     let cancelled = false;
-    const startPerfMs = performance.now();
+    let startPerfMs = performance.now();
+    let lastSeenSeekSeq = seekEventRef.current?.seq ?? 0;
 
     const stepLoop = () => {
       if (cancelled) return;
+      const latestSeek = seekEventRef.current;
+      if (latestSeek && latestSeek.seq !== lastSeenSeekSeq) {
+        lastSeenSeekSeq = latestSeek.seq;
+        startFrame = latestSeek.frame;
+        startPerfMs = performance.now();
+      }
       const engine = AudioPlaybackEngine.getActiveInstance();
-      let nextFrame: number;
+      let rawFrame: number;
       if (engine && engine.isShuttlePlaying() && engine.getShuttleSpeed() === shuttleSpeed) {
         if (!engine.isClockAnchored()) {
           const heldFrame = Math.max(0, Math.min(maxFrame, Math.round(engine.getCurrentTimeSec() * fps)));
+          startFrame = heldFrame;
+          startPerfMs = performance.now();
           if (heldFrame !== playheadRef.current) {
             setPlayheadFrame(heldFrame);
           }
           rafId = requestAnimationFrame(stepLoop);
           return;
         }
-        nextFrame = Math.round(engine.getCurrentTimeSec() * fps);
+        rawFrame = engine.getCurrentTimeSec() * fps;
+        startFrame = rawFrame;
+        startPerfMs = performance.now();
       } else {
         const elapsedSec = (performance.now() - startPerfMs) / 1000;
-        nextFrame = Math.round(startFrame + elapsedSec * fps * shuttleSpeed);
+        rawFrame = startFrame + elapsedSec * fps * shuttleSpeed;
       }
-      if (nextFrame <= 0 && shuttleSpeed < 0) {
+      if (rawFrame <= 0 && shuttleSpeed < 0) {
         setPlayheadFrame(0);
         setShuttleSpeed(0);
         return;
       }
-      if (nextFrame >= maxFrame && shuttleSpeed > 0) {
+      if (rawFrame >= maxFrame && shuttleSpeed > 0) {
         setPlayheadFrame(maxFrame);
         setShuttleSpeed(0);
         return;
       }
-      const clamped = Math.max(0, Math.min(maxFrame, nextFrame));
-      if (clamped !== playheadRef.current) {
-        setPlayheadFrame(clamped);
+      const quantized = quantizeShuttleFrame(rawFrame, shuttleSpeed, fps, maxFrame);
+      const cur = playheadRef.current;
+      const isInitialGridBackstep =
+        stride > 1 &&
+        Math.abs(quantized - cur) < stride &&
+        ((shuttleSpeed > 0 && quantized < cur) || (shuttleSpeed < 0 && quantized > cur));
+      if (quantized !== cur && !isInitialGridBackstep) {
+        setPlayheadFrame(quantized);
       }
       engine?.tick();
       rafId = requestAnimationFrame(stepLoop);
@@ -1031,7 +1089,7 @@ export function App() {
       cancelAnimationFrame(rafId);
       AudioPlaybackEngine.syncActiveShuttle(0, playheadRef.current / fps);
     };
-  }, [shuttleSpeed, activeTimeline, totalFrames]);
+  }, [shuttleSpeed, shuttleTimelineId, shuttleTimelineFps, totalFrames]);
 
   const selectedItem: TimelineItem | null = useMemo(() => {
     if (!activeTimeline || !selectedItemId) return null;
@@ -1144,6 +1202,20 @@ export function App() {
     },
     [runUiToolWithResult],
   );
+
+  const handleUpdateCaptions = useCallback(
+    async (args: Record<string, unknown>) => {
+      const res = await runUiToolWithResult('edit_captions', args);
+      return res ?? false;
+    },
+    [runUiToolWithResult],
+  );
+
+  const handleOpenTranscriptWorkspace = useCallback(() => {
+    setShowTranscriptWorkspace(true);
+  }, []);
+
+  const getLivePlayheadFrame = useCallback(() => playheadFrameRef.current, []);
 
   const groupByItemId = useMemo(() => {
     const map = new Map<string, TimelineLinkGroup>();
@@ -2202,7 +2274,7 @@ export function App() {
       case 'shuttleBack': {
         if (e.repeat) return;
         const cur = shuttleSpeedRef.current;
-        const next = cur >= 0 ? -1 : cur === -1 ? -2 : -4;
+        const next = cur >= 0 ? -1 : cur === -1 ? -2 : cur === -2 ? -4 : -8;
         setIsPlaying(false);
         setShuttleSpeed(next);
         return;
@@ -2214,7 +2286,7 @@ export function App() {
       case 'shuttleForward': {
         if (e.repeat) return;
         const cur = shuttleSpeedRef.current;
-        const next = cur === 0 && isPlaying ? 2 : cur <= 0 ? 1 : cur === 1 ? 2 : 4;
+        const next = cur === 0 && isPlaying ? 2 : cur <= 0 ? 1 : cur === 1 ? 2 : cur === 2 ? 4 : 8;
         setIsPlaying(next === 1);
         setShuttleSpeed(next);
         return;
@@ -2268,17 +2340,29 @@ export function App() {
         return;
       }
       case 'zoomIn':
-        setZoomPxPerSec((z) => Math.min(180, z * 1.25));
+        if (timelineZoomActionsRef.current) {
+          timelineZoomActionsRef.current.zoomIn();
+        } else {
+          setZoomPxPerSec((z) => Math.min(180, z * 1.25));
+        }
         return;
       case 'zoomOut':
-        setZoomPxPerSec((z) => Math.max(8, z / 1.25));
+        if (timelineZoomActionsRef.current) {
+          timelineZoomActionsRef.current.zoomOut();
+        } else {
+          setZoomPxPerSec((z) => Math.max(8, z / 1.25));
+        }
         return;
       case 'zoomFit': {
-        const lanesEl = document.querySelector('.zrjd-lanes-scroll') as HTMLElement | null;
-        const vw = lanesEl?.clientWidth || 920;
-        const durSec = Math.max(5, totalFrames / Math.max(1, activeTimeline.fps));
-        setZoomPxPerSec(Math.max(8, Math.min(180, (vw * 0.88) / durSec)));
-        if (lanesEl) lanesEl.scrollLeft = 0;
+        if (timelineZoomActionsRef.current) {
+          timelineZoomActionsRef.current.zoomFit();
+        } else {
+          const lanesEl = document.querySelector('.zrjd-lanes-scroll') as HTMLElement | null;
+          const vw = lanesEl?.clientWidth || 920;
+          const durSec = Math.max(5, totalFrames / Math.max(1, activeTimeline.fps));
+          setZoomPxPerSec(Math.max(8, Math.min(180, (vw * 0.88) / durSec)));
+          if (lanesEl) lanesEl.scrollLeft = 0;
+        }
         return;
       }
       default:
@@ -2747,13 +2831,58 @@ export function App() {
     return items.some((it) => Boolean(it.keyframes && Object.keys(it.keyframes).length > 0));
   }, [selectedItems, selectedItem]);
 
+  const captionTrackCuesList = useMemo(() => {
+    if (!activeTimeline) return [];
+    const trackIds = activeTimeline.trackOrder.filter(
+      (id) => trackKindOfTimeline(activeTimeline, id) === 'caption',
+    );
+    const effectiveIds = trackIds.length > 0 ? trackIds : ['C1'];
+    return effectiveIds.map((trackId) => ({
+      trackId,
+      cues: extractEditableCuesForTrack(activeTimeline, trackId),
+    }));
+  }, [activeTimeline]);
+
+  const captionPlayheadStateRef = useRef<{
+    timeline: TimelineDoc | null;
+    cueKey: string;
+    frame: number;
+  }>({ timeline: null, cueKey: '', frame: 0 });
+
+  let activeCaptionCueKey = '';
+  if (effectivePlaying && activeTimeline && captionTrackCuesList.length > 0) {
+    const fps = Math.max(1, activeTimeline.fps);
+    const playheadMs = (playheadFrame * 1000) / fps;
+    const parts: string[] = [];
+    for (const entry of captionTrackCuesList) {
+      const idx = findActiveCueIndex(entry.cues, playheadMs);
+      parts.push(idx >= 0 ? entry.cues[idx]!.id : '');
+    }
+    activeCaptionCueKey = parts.join('|');
+  }
+  if (
+    !effectivePlaying ||
+    captionPlayheadStateRef.current.timeline !== activeTimeline ||
+    captionPlayheadStateRef.current.cueKey !== activeCaptionCueKey
+  ) {
+    captionPlayheadStateRef.current = {
+      timeline: activeTimeline,
+      cueKey: activeCaptionCueKey,
+      frame: playheadFrame,
+    };
+  }
+  const captionPlayheadFrame = captionPlayheadStateRef.current.frame;
+
   const inspectorPlayheadRef = useRef(0);
-  const inspectorLivePlayhead =
-    !isPlaying || selectedHasKeyframes || selectedItem?.kind === 'captions' || selectedCueId !== null;
+  const inspectorLivePlayhead = !effectivePlaying || selectedHasKeyframes;
   if (inspectorLivePlayhead) {
     inspectorPlayheadRef.current = playheadFrame;
   }
-  const inspectorPlayheadFrame = inspectorLivePlayhead ? playheadFrame : inspectorPlayheadRef.current;
+  const inspectorPlayheadFrame = inspectorLivePlayhead
+    ? playheadFrame
+    : selectedItem?.kind === 'captions' || selectedCueId !== null
+      ? captionPlayheadFrame
+      : inspectorPlayheadRef.current;
 
   if (!activeProject || !activeTimeline) {
     return (
@@ -3069,7 +3198,7 @@ export function App() {
           mediaPool={activeProject.media}
           timeline={activeTimeline}
           selectedItem={selectedItem}
-          playheadFrame={libraryTab === 'captions' ? playheadFrame : 0}
+          playheadFrame={libraryTab === 'captions' ? captionPlayheadFrame : 0}
           playheadFrameRef={playheadFrameRef}
           activeTab={libraryTab}
           onTabChange={setLibraryTab}
@@ -3308,14 +3437,12 @@ export function App() {
           onUpdateTextProps={async (itemId, propsPatch) => {
             await runUiTool('update_item_props', { itemId, props: propsPatch });
           }}
-          onUpdateCaptions={async (args) => {
-            return Boolean(await runUiToolWithResult('edit_captions', args));
-          }}
-          onOpenTranscriptWorkspace={() => setShowTranscriptWorkspace(true)}
+          onUpdateCaptions={handleUpdateCaptions}
+          onOpenTranscriptWorkspace={handleOpenTranscriptWorkspace}
           onSeekFrame={seekToFrame}
           selectedCueId={selectedCueId}
           onSelectCue={handleSelectCue}
-          isPlaying={isPlaying}
+          isPlaying={effectivePlaying}
           {...(libraryWatchProps as unknown as Partial<ComponentProps<typeof LibraryPanel>>)}
         />
 
@@ -3326,7 +3453,8 @@ export function App() {
           onCloseSourcePreview={() => setSourcePreviewAssetId(null)}
           project={activeProject}
           timeline={activeTimeline}
-          playheadFrame={hoverPreviewFrame !== null && !isPlaying ? hoverPreviewFrame : playheadFrame}
+          playheadFrame={hoverPreviewFrame !== null && !effectivePlaying ? hoverPreviewFrame : playheadFrame}
+          playheadFrameRef={playheadFrameRef}
           seekEvent={seekEvent}
           totalFrames={totalFrames}
           isPlaying={isPlaying}
@@ -3405,13 +3533,13 @@ export function App() {
           shuttleSpeed={shuttleSpeed}
           onShuttleBack={() => {
             const cur = shuttleSpeedRef.current;
-            const next = cur >= 0 ? -1 : cur === -1 ? -2 : -4;
+            const next = cur >= 0 ? -1 : cur === -1 ? -2 : cur === -2 ? -4 : -8;
             setIsPlaying(false);
             setShuttleSpeed(next);
           }}
           onShuttleForward={() => {
             const cur = shuttleSpeedRef.current;
-            const next = cur === 0 && isPlaying ? 2 : cur <= 0 ? 1 : cur === 1 ? 2 : 4;
+            const next = cur === 0 && isPlaying ? 2 : cur <= 0 ? 1 : cur === 1 ? 2 : cur === 2 ? 4 : 8;
             setIsPlaying(next === 1);
             setShuttleSpeed(next);
           }}
@@ -3492,7 +3620,8 @@ export function App() {
           selectedItem={selectedItem}
           selectedItems={selectedItems}
           playheadFrame={inspectorPlayheadFrame}
-          getPlayheadFrame={() => playheadFrameRef.current}
+          playheadFrameRef={playheadFrameRef}
+          getPlayheadFrame={getLivePlayheadFrame}
           disabled={externalLocked}
           decodeBaseUrl={runtimeConfig?.decodeBaseUrl}
           decodeToken={runtimeConfig?.decodeToken}
@@ -3560,11 +3689,9 @@ export function App() {
           onSelectSubTarget={setSelectedSubTarget}
           selectedCueId={selectedCueId}
           onSelectCue={handleSelectCue}
-          isPlaying={isPlaying}
-          onUpdateCaptions={async (args) => {
-            return Boolean(await runUiToolWithResult('edit_captions', args));
-          }}
-          onOpenTranscriptWorkspace={() => setShowTranscriptWorkspace(true)}
+          isPlaying={effectivePlaying}
+          onUpdateCaptions={handleUpdateCaptions}
+          onOpenTranscriptWorkspace={handleOpenTranscriptWorkspace}
           onSetZoom={async (itemId, zoom) => {
             if (!zoom) {
               await runUiTool('edit_item', {
@@ -3732,7 +3859,7 @@ export function App() {
         heightPx={timelineHeight}
         timeline={activeTimeline}
         playheadFrame={playheadFrame}
-        isPlaying={isPlaying}
+        isPlaying={effectivePlaying}
         totalFrames={totalFrames}
         selectedItemId={selectedItemId}
         onPausePlayback={() => {
@@ -3775,6 +3902,7 @@ export function App() {
         zoomPxPerSec={zoomPxPerSec}
         disabled={externalLocked}
         onZoomChange={setZoomPxPerSec}
+        zoomActionsRef={timelineZoomActionsRef}
         onSeekFrame={seekToFrame}
         onPreviewAxisFrame={setHoverPreviewFrame}
         onSelectItem={(id) => handleSelectItemIds(id ? [id] : [])}

@@ -260,7 +260,7 @@ export function resolveTextStyle(
     underlineLineTimesSec: parseUnderlineLineTimes(merged.underlineLineTimesSec),
     underlineDurationSec: num(merged.underlineDurationSec, 0.35, 0.05, 5),
     fontSize: num(merged.fontSize, 96, 24, 300),
-    fontWeight: num(merged.fontWeight, 700, 100, 900),
+    fontWeight: num(merged.fontWeight, 400, 100, 900),
     color: str(merged.color, '#ffffff'),
     text: String(merged.text ?? '文字'),
     align,

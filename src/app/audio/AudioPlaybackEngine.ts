@@ -9,7 +9,7 @@ import {
   type PlannedAudioSegment,
 } from '../../core/audioMixRules';
 import type { ProjectDoc } from '../../core/types';
-import { AudioAssetBufferPool } from './AudioAssetBufferPool';
+import { AUDIO_BUFFER_BLOCK_SEC, AudioAssetBufferPool } from './AudioAssetBufferPool';
 
 const CHUNK_DURATION_SEC = 8;
 const PREFETCH_LEAD_SEC = 4;
@@ -20,9 +20,43 @@ const GAIN_CURVE_CONTROL_HZ = 180;
 const METER_FLOOR_DB = -60;
 const METER_CLIP_DB = -0.2;
 const METER_FFT_SIZE = 1024;
+const WSOLA_HANN_CACHE = new Map<number, Float32Array>();
+
+function getWsolaHannWindow(winSize: number): Float32Array {
+  let cached = WSOLA_HANN_CACHE.get(winSize);
+  if (!cached) {
+    cached = new Float32Array(winSize);
+    for (let i = 0; i < winSize; i += 1) {
+      // Half-sample shifted Hann preserves exact 50% COLA (=1.0) while avoiding hann[0] === 0
+      cached[i] = 0.5 * (1 - Math.cos((2 * Math.PI * (i + 0.5)) / winSize));
+    }
+    if (WSOLA_HANN_CACHE.size >= 16) {
+      WSOLA_HANN_CACHE.clear();
+    }
+    WSOLA_HANN_CACHE.set(winSize, cached);
+  }
+  return cached;
+}
 
 function clampScalar(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
+}
+
+function computeShuttleChunkParams(absSpeed: number): {
+  chunkTimelineSec: number;
+  prefetchLeadTimelineSec: number;
+} {
+  const safeSpeed = Math.max(1, Number.isFinite(absSpeed) ? absSpeed : 1);
+  // Keep each shuttle chunk <= 1 AUDIO_BUFFER_BLOCK_SEC (8s):
+  // 2x -> 4s (0.5 block, 2.0s wall-time), 4x -> 8s (1 block, 2.0s wall-time),
+  // 8x -> 8s (1 block, 1.0s wall-time) so startup fetches at most 1 audio block
+  // and WSOLA bursts stay bounded.
+  const chunkTimelineSec = Math.min(
+    AUDIO_BUFFER_BLOCK_SEC,
+    Math.max(4, Math.round(2 * safeSpeed)),
+  );
+  const prefetchLeadTimelineSec = chunkTimelineSec * 0.85;
+  return { chunkTimelineSec, prefetchLeadTimelineSec };
 }
 
 /**
@@ -87,11 +121,7 @@ export function renderPitchPreservedShuttlePcm(
   const ha = hs * absSpeed;
   const tolerance = Math.min(hs, Math.max(16, Math.round(0.015 * sr)));
 
-  const hann = new Float32Array(winSize);
-  for (let i = 0; i < winSize; i += 1) {
-    // Half-sample shifted Hann preserves exact 50% COLA (=1.0) while avoiding hann[0] === 0
-    hann[i] = 0.5 * (1 - Math.cos((2 * Math.PI * (i + 0.5)) / winSize));
-  }
+  const hann = getWsolaHannWindow(winSize);
 
   const out = new Float32Array(outFrames * ch);
   const winSum = new Float32Array(outFrames);
@@ -99,6 +129,12 @@ export function renderPitchPreservedShuttlePcm(
   let mono: Float32Array;
   if (ch === 1) {
     mono = src;
+  } else if (ch === 2) {
+    mono = new Float32Array(totalFrames);
+    for (let f = 0; f < totalFrames; f += 1) {
+      const base = f << 1;
+      mono[f] = (src[base]! + src[base + 1]!) * 0.5;
+    }
   } else {
     mono = new Float32Array(totalFrames);
     const invCh = 1 / ch;
@@ -113,6 +149,25 @@ export function renderPitchPreservedShuttlePcm(
   const overlapAdd = (srcStart: number, dstStart: number) => {
     const count = Math.min(winSize, totalFrames - srcStart, outFrames - dstStart);
     if (count <= 0) return;
+    if (ch === 2) {
+      for (let i = 0; i < count; i += 1) {
+        const w = hann[i]!;
+        winSum[dstStart + i] = winSum[dstStart + i]! + w;
+        const sBase = (srcStart + i) << 1;
+        const dBase = (dstStart + i) << 1;
+        out[dBase] = out[dBase]! + src[sBase]! * w;
+        out[dBase + 1] = out[dBase + 1]! + src[sBase + 1]! * w;
+      }
+      return;
+    }
+    if (ch === 1) {
+      for (let i = 0; i < count; i += 1) {
+        const w = hann[i]!;
+        winSum[dstStart + i] = winSum[dstStart + i]! + w;
+        out[dstStart + i] = out[dstStart + i]! + src[srcStart + i]! * w;
+      }
+      return;
+    }
     for (let i = 0; i < count; i += 1) {
       const w = hann[i]!;
       winSum[dstStart + i] = winSum[dstStart + i]! + w;
@@ -139,43 +194,83 @@ export function renderPitchPreservedShuttlePcm(
     const cmpLen = Math.min(hs, totalFrames - naturalPos, totalFrames - searchHi);
 
     if (cmpLen >= 16 && searchHi > searchLo) {
+      const coarseStep = sr >= 24_000 && cmpLen >= 256 ? 8 : sr >= 24_000 ? 4 : 2;
       let refEnergy = 0;
-      for (let i = 0; i < cmpLen; i += 2) {
+      for (let i = 0; i < cmpLen; i += coarseStep) {
         const r = mono[naturalPos + i]!;
         refEnergy += r * r;
       }
       if (refEnergy > 1e-10) {
         let coarseBest = nominalTarget;
-        for (let pos = searchLo; pos <= searchHi; pos += 2) {
+        for (let pos = searchLo; pos <= searchHi; pos += coarseStep) {
           let dot = 0;
           let candEnergy = 0;
-          for (let i = 0; i < cmpLen; i += 2) {
+          for (let i = 0; i < cmpLen; i += coarseStep) {
             const r = mono[naturalPos + i]!;
             const s = mono[pos + i]!;
             dot += r * s;
             candEnergy += s * s;
           }
-          const score = candEnergy > 1e-10 ? dot / Math.sqrt(refEnergy * candEnergy) : -1;
+          // Monotonic with dot / sqrt(refEnergy * candEnergy), avoiding Math.sqrt in hot loop
+          const score =
+            candEnergy > 1e-10
+              ? dot >= 0
+                ? (dot * dot) / candEnergy
+                : -((dot * dot) / candEnergy)
+              : -1e30;
           if (score > bestScore) {
             bestScore = score;
             coarseBest = pos;
           }
         }
-        bestPos = coarseBest;
+        let medBest = coarseBest;
+        if (coarseStep > 2) {
+          bestScore = -Infinity;
+          const medLo = Math.max(searchLo, coarseBest - coarseStep);
+          const medHi = Math.min(searchHi, coarseBest + coarseStep);
+          const medInnerStep = cmpLen >= 256 ? 4 : 2;
+          for (let pos = medLo; pos <= medHi; pos += 2) {
+            let dot = 0;
+            let candEnergy = 0;
+            for (let i = 0; i < cmpLen; i += medInnerStep) {
+              const r = mono[naturalPos + i]!;
+              const s = mono[pos + i]!;
+              dot += r * s;
+              candEnergy += s * s;
+            }
+            const score =
+              candEnergy > 1e-10
+                ? dot >= 0
+                  ? (dot * dot) / candEnergy
+                  : -((dot * dot) / candEnergy)
+                : -1e30;
+            if (score > bestScore) {
+              bestScore = score;
+              medBest = pos;
+            }
+          }
+        }
+        bestPos = medBest;
         bestScore = -Infinity;
-        const fineLo = Math.max(searchLo, coarseBest - 2);
-        const fineHi = Math.min(searchHi, coarseBest + 2);
+        const fineRadius = coarseStep > 2 ? 2 : coarseStep;
+        const fineLo = Math.max(searchLo, medBest - fineRadius);
+        const fineHi = Math.min(searchHi, medBest + fineRadius);
+        const fineInnerStep = cmpLen >= 256 ? 2 : 1;
         for (let pos = fineLo; pos <= fineHi; pos += 1) {
           let dot = 0;
           let candEnergy = 0;
-          for (let i = 0; i < cmpLen; i += 1) {
+          for (let i = 0; i < cmpLen; i += fineInnerStep) {
             const r = mono[naturalPos + i]!;
             const s = mono[pos + i]!;
             dot += r * s;
             candEnergy += s * s;
           }
-          const denom = Math.sqrt(candEnergy);
-          const score = denom > 1e-10 ? dot / denom : -1;
+          const score =
+            candEnergy > 1e-10
+              ? dot >= 0
+                ? (dot * dot) / candEnergy
+                : -((dot * dot) / candEnergy)
+              : -1e30;
           if (score > bestScore) {
             bestScore = score;
             bestPos = pos;
@@ -352,6 +447,7 @@ export class AudioPlaybackEngine {
   private activeSources: ScheduledChunk[] = [];
   private scheduledUpToSec = 0;
   private prefetchingWindowStart: number | null = null;
+  private lastShuttleEdgeFadedAtSec: number | null = null;
   private playGeneration = 0;
   private playToken = 0;
   private muted = false;
@@ -821,12 +917,13 @@ export class AudioPlaybackEngine {
     if (!this.playing || !this.clockAnchored) return;
     const cur = this.getCurrentTimeSec();
     if (this.shuttleSpeed !== 0) {
+      const { prefetchLeadTimelineSec } = computeShuttleChunkParams(Math.abs(this.shuttleSpeed));
       if (this.shuttleSpeed > 0) {
         if (this.totalDurationSec <= 0 || cur >= this.totalDurationSec) {
           this.pause();
           return;
         }
-        if (this.scheduledUpToSec - cur <= PREFETCH_LEAD_SEC * Math.abs(this.shuttleSpeed)) {
+        if (this.scheduledUpToSec - cur <= prefetchLeadTimelineSec) {
           this.pumpShuttleChunks();
         }
       } else {
@@ -834,7 +931,7 @@ export class AudioPlaybackEngine {
           this.pause();
           return;
         }
-        if (cur - this.scheduledUpToSec <= PREFETCH_LEAD_SEC * Math.abs(this.shuttleSpeed)) {
+        if (cur - this.scheduledUpToSec <= prefetchLeadTimelineSec) {
           this.pumpShuttleChunks();
         }
       }
@@ -860,7 +957,7 @@ export class AudioPlaybackEngine {
     const speed = this.shuttleSpeed;
     if (speed !== 0) {
       const absSpeed = Math.abs(speed);
-      const span = Math.min(CHUNK_DURATION_SEC, Math.max(6, 4 * absSpeed));
+      const { chunkTimelineSec: span, prefetchLeadTimelineSec } = computeShuttleChunkParams(absSpeed);
       if (
         this.totalDurationSec <= 0 ||
         !this.projectId ||
@@ -873,9 +970,12 @@ export class AudioPlaybackEngine {
         return;
       }
       if (speed > 0) {
-        const windowStart = Math.max(0, anchorSec);
-        const remaining = Math.max(0.1, this.totalDurationSec - windowStart);
-        const dur = Math.min(span, remaining);
+        const rawStart = Math.max(0, anchorSec);
+        const remaining = Math.max(0.1, this.totalDurationSec - rawStart);
+        const rawEnd = Math.min(this.totalDurationSec, rawStart + Math.min(span, remaining));
+        const aligned = this.alignShuttleWindowToAudioBlocks(rawStart, rawEnd, speed);
+        const windowStart = aligned.startSec;
+        const dur = Math.max(0.02, aligned.endSec - aligned.startSec);
         this.prefetchingWindowStart = windowStart;
         await this.fetchAndScheduleShuttleChunk(windowStart, dur, speed, gen, true);
         if (
@@ -884,19 +984,22 @@ export class AudioPlaybackEngine {
           gen === this.playGeneration &&
           this.clockAnchored &&
           this.scheduledUpToSec < this.totalDurationSec &&
-          this.scheduledUpToSec - this.getCurrentTimeSec() <= PREFETCH_LEAD_SEC * absSpeed
+          this.scheduledUpToSec - this.getCurrentTimeSec() <= prefetchLeadTimelineSec
         ) {
           this.pumpShuttleChunks();
         }
       } else {
-        const windowEnd = Math.max(0, anchorSec);
-        const dur = Math.min(span, windowEnd);
-        if (dur <= 0.02) {
+        const rawEnd = Math.max(0, anchorSec);
+        const rawDur = Math.min(span, rawEnd);
+        if (rawDur <= 0.02) {
           this.anchorCtxTime = this.ctx.currentTime;
           this.clockAnchored = true;
           return;
         }
-        const windowStart = Math.max(0, windowEnd - dur);
+        const rawStart = Math.max(0, rawEnd - rawDur);
+        const aligned = this.alignShuttleWindowToAudioBlocks(rawStart, rawEnd, speed);
+        const windowStart = aligned.startSec;
+        const dur = Math.max(0.02, aligned.endSec - aligned.startSec);
         this.prefetchingWindowStart = windowStart;
         await this.fetchAndScheduleShuttleChunk(windowStart, dur, speed, gen, true);
         if (
@@ -905,7 +1008,7 @@ export class AudioPlaybackEngine {
           gen === this.playGeneration &&
           this.clockAnchored &&
           this.scheduledUpToSec > 0 &&
-          this.getCurrentTimeSec() - this.scheduledUpToSec <= PREFETCH_LEAD_SEC * absSpeed
+          this.getCurrentTimeSec() - this.scheduledUpToSec <= prefetchLeadTimelineSec
         ) {
           this.pumpShuttleChunks();
         }
@@ -989,6 +1092,127 @@ export class AudioPlaybackEngine {
     }
     this.activeSources = [];
     this.prefetchingWindowStart = null;
+    this.lastShuttleEdgeFadedAtSec = null;
+  }
+
+  /**
+   * Align a shuttle chunk's timeline [startSec, endSec] to whole timeline frames and
+   * uncached 8s source audio block boundaries. Prevents fractional-FPS timelines
+   * (29.97fps / 23.976fps), trimmed clips (srcInFrame > 0), and speed-ramped clips
+   * (playbackRate !== 1) from spilling across extra uncached 8s FFmpeg audio blocks.
+   */
+  private alignShuttleWindowToAudioBlocks(
+    rawStartSec: number,
+    rawEndSec: number,
+    speed: number,
+  ): { startSec: number; endSec: number } {
+    const safeStart = Math.max(0, rawStartSec);
+    const safeEnd = Math.min(this.totalDurationSec, rawEndSec);
+    const tl = this.projectDoc?.timelines[this.timelineId];
+    if (!tl || !this.bufferPool.hasEndpoint() || safeEnd <= safeStart + 1e-4) {
+      return { startSec: safeStart, endSec: safeEnd };
+    }
+    const fps = Math.max(1, tl.fps);
+    const sr = AUDIO_DEFAULT_SAMPLE_RATE;
+    const absSpeed = Math.max(1, Math.abs(speed));
+    const rawDur = safeEnd - safeStart;
+    const minAlignedSec = Math.min(rawDur, Math.max(1.0, 0.25 * absSpeed));
+    const maxTimelineFrame = Math.max(1, Math.ceil(this.totalDurationSec * fps - 1e-4));
+
+    // Quantize start/end to timeline frames without rounding outward across an 8s boundary
+    // on fractional-FPS timelines (e.g. 29.97fps: frame 239 = 7.975s, frame 240 = 8.008s).
+    const floorStart = Math.max(0, Math.floor(safeStart * fps + 1e-4));
+    const ceilStart = Math.min(maxTimelineFrame - 1, Math.max(0, Math.ceil(safeStart * fps - 1e-4)));
+    let startFrame = floorStart;
+    if (
+      ceilStart > floorStart &&
+      Math.floor(floorStart / fps / AUDIO_BUFFER_BLOCK_SEC) <
+        Math.floor(safeStart / AUDIO_BUFFER_BLOCK_SEC)
+    ) {
+      startFrame = ceilStart;
+    }
+
+    const floorEnd = Math.max(startFrame + 1, Math.floor(safeEnd * fps + 1e-4));
+    const ceilEnd = Math.min(maxTimelineFrame, Math.max(startFrame + 1, Math.ceil(safeEnd * fps - 1e-4)));
+    let endFrame = ceilEnd;
+    const atTimelineEnd = safeEnd >= this.totalDurationSec - 1e-4;
+    if (
+      !atTimelineEnd &&
+      floorEnd < ceilEnd &&
+      Math.floor(Math.max(0, ceilEnd / fps - 1e-6) / AUDIO_BUFFER_BLOCK_SEC) >
+        Math.floor(Math.max(0, safeEnd - 1e-6) / AUDIO_BUFFER_BLOCK_SEC)
+    ) {
+      endFrame = floorEnd;
+    }
+
+    const plan = planAudioMix(this.projectDoc!, this.timelineId, {
+      rangeStartFrame: startFrame,
+      rangeEndFrame: endFrame,
+      sampleRate: sr,
+    });
+
+    if (speed > 0) {
+      for (const seg of plan.segments) {
+        if (seg.timelineStartSec > startFrame / fps + 0.05) continue;
+        const rate = Math.max(1e-4, seg.playbackRate);
+        const segSrcEnd = seg.sourceStartSec + seg.sourceDurationSec;
+        const lastBlk = Math.floor(Math.max(0, segSrcEnd - 1e-6) / AUDIO_BUFFER_BLOCK_SEC);
+        let blk = Math.floor(Math.max(0, seg.sourceStartSec) / AUDIO_BUFFER_BLOCK_SEC);
+        while (blk <= lastBlk && this.bufferPool.hasCachedBlock(seg.src, sr, blk)) {
+          blk += 1;
+        }
+        if (blk > lastBlk) continue;
+        const nextBlkEnd = (blk + 1) * AUDIO_BUFFER_BLOCK_SEC;
+        if (segSrcEnd <= nextBlkEnd + 1e-5) continue;
+        if (this.bufferPool.hasCachedBlock(seg.src, sr, blk + 1)) continue;
+
+        const boundaryTimelineSec = seg.timelineStartSec + (nextBlkEnd - seg.sourceStartSec) / rate;
+        let candEnd = Math.floor(boundaryTimelineSec * fps + 1e-6);
+        while (
+          candEnd > startFrame + 1 &&
+          seg.sourceStartSec + (candEnd / fps - seg.timelineStartSec) * rate > nextBlkEnd + 1e-6
+        ) {
+          candEnd -= 1;
+        }
+        const candDur = (candEnd - startFrame) / fps;
+        if (candEnd < endFrame && candDur >= minAlignedSec) {
+          endFrame = candEnd;
+        }
+      }
+    } else {
+      for (const seg of plan.segments) {
+        if (seg.timelineEndSec < endFrame / fps - 0.05) continue;
+        const rate = Math.max(1e-4, seg.playbackRate);
+        const segSrcEnd = seg.sourceStartSec + seg.sourceDurationSec;
+        const firstBlk = Math.floor(Math.max(0, seg.sourceStartSec) / AUDIO_BUFFER_BLOCK_SEC);
+        let blk = Math.floor(Math.max(0, segSrcEnd - 1e-6) / AUDIO_BUFFER_BLOCK_SEC);
+        while (blk >= firstBlk && this.bufferPool.hasCachedBlock(seg.src, sr, blk)) {
+          blk -= 1;
+        }
+        if (blk < firstBlk) continue;
+        const prevBlkStart = blk * AUDIO_BUFFER_BLOCK_SEC;
+        if (seg.sourceStartSec >= prevBlkStart - 1e-5) continue;
+        if (blk <= 0 || this.bufferPool.hasCachedBlock(seg.src, sr, blk - 1)) continue;
+
+        const boundaryTimelineSec = seg.timelineEndSec - (segSrcEnd - prevBlkStart) / rate;
+        let candStart = Math.ceil(boundaryTimelineSec * fps - 1e-6);
+        while (
+          candStart < endFrame - 1 &&
+          segSrcEnd - (seg.timelineEndSec - candStart / fps) * rate < prevBlkStart - 1e-6
+        ) {
+          candStart += 1;
+        }
+        const candDur = (endFrame - candStart) / fps;
+        if (candStart > startFrame && candDur >= minAlignedSec) {
+          startFrame = candStart;
+        }
+      }
+    }
+
+    return {
+      startSec: startFrame / fps,
+      endSec: Math.min(this.totalDurationSec, endFrame / fps),
+    };
   }
 
   private pumpShuttleChunks(): void {
@@ -996,22 +1220,28 @@ export class AudioPlaybackEngine {
     if (this.prefetchingWindowStart !== null) return;
     const speed = this.shuttleSpeed;
     const absSpeed = Math.abs(speed);
-    const span = Math.min(CHUNK_DURATION_SEC, Math.max(6, 4 * absSpeed));
+    const { chunkTimelineSec: span } = computeShuttleChunkParams(absSpeed);
     const gen = this.playGeneration;
 
     if (speed > 0) {
       if (this.scheduledUpToSec >= this.totalDurationSec) return;
-      const windowStart = Math.max(0, this.scheduledUpToSec);
-      const remaining = Math.max(0.1, this.totalDurationSec - windowStart);
-      const dur = Math.min(span, remaining);
+      const rawStart = Math.max(0, this.scheduledUpToSec);
+      const remaining = Math.max(0.1, this.totalDurationSec - rawStart);
+      const rawEnd = Math.min(this.totalDurationSec, rawStart + Math.min(span, remaining));
+      const aligned = this.alignShuttleWindowToAudioBlocks(rawStart, rawEnd, speed);
+      const windowStart = aligned.startSec;
+      const dur = Math.max(0.02, aligned.endSec - aligned.startSec);
       this.prefetchingWindowStart = windowStart;
       void this.fetchAndScheduleShuttleChunk(windowStart, dur, speed, gen);
     } else {
       if (this.scheduledUpToSec <= 0) return;
-      const windowEnd = Math.max(0, this.scheduledUpToSec);
-      const dur = Math.min(span, windowEnd);
-      if (dur <= 0.02) return;
-      const windowStart = Math.max(0, windowEnd - dur);
+      const rawEnd = Math.max(0, this.scheduledUpToSec);
+      const rawDur = Math.min(span, rawEnd);
+      if (rawDur <= 0.02) return;
+      const rawStart = Math.max(0, rawEnd - rawDur);
+      const aligned = this.alignShuttleWindowToAudioBlocks(rawStart, rawEnd, speed);
+      const windowStart = aligned.startSec;
+      const dur = Math.max(0.02, aligned.endSec - aligned.startSec);
       this.prefetchingWindowStart = windowStart;
       void this.fetchAndScheduleShuttleChunk(windowStart, dur, speed, gen);
     }
@@ -1270,24 +1500,157 @@ export class AudioPlaybackEngine {
     this.scheduledUpToSec = Math.max(this.scheduledUpToSec, windowEndSec);
   }
 
+  private computeSafeShuttlePad(
+    doc: ProjectDoc,
+    timelineId: string,
+    desiredStart: number,
+    desiredEnd: number,
+    requestedPadSec: number,
+    sampleRate: number,
+  ): { padBeforeSec: number; padAfterSec: number } {
+    const tl = doc.timelines[timelineId];
+    if (!tl || requestedPadSec <= 0) {
+      return { padBeforeSec: 0, padAfterSec: 0 };
+    }
+    const fps = Math.max(1, tl.fps);
+    const coreStartFrame = Math.max(0, Math.floor(desiredStart * fps + 1e-4));
+    const coreEndFrame = Math.max(
+      coreStartFrame + 1,
+      Math.ceil(desiredEnd * fps - 1e-4),
+    );
+    const coreStartAligned = coreStartFrame / fps;
+    const coreEndAligned = Math.min(this.totalDurationSec, coreEndFrame / fps);
+    const corePlan = planAudioMix(doc, timelineId, {
+      rangeStartFrame: coreStartFrame,
+      rangeEndFrame: coreEndFrame,
+      sampleRate,
+    });
+    if (corePlan.segments.length === 0) {
+      return { padBeforeSec: 0, padAfterSec: 0 };
+    }
+
+    let maxBefore = Math.min(requestedPadSec, coreStartAligned);
+    let maxAfter = Math.min(requestedPadSec, Math.max(0, this.totalDurationSec - coreEndAligned));
+
+    for (const seg of corePlan.segments) {
+      const rate = Math.max(1e-4, seg.playbackRate);
+      const touchesStart = seg.timelineStartSec <= coreStartAligned + requestedPadSec + 1 / fps;
+      const touchesEnd = seg.timelineEndSec >= coreEndAligned - requestedPadSec - 1 / fps;
+      if (!touchesStart && !touchesEnd) continue;
+
+      const clamped = this.bufferPool.clampPaddingToCachedBlocks(
+        seg.src,
+        seg.sourceStartSec,
+        seg.sourceDurationSec,
+        touchesStart ? maxBefore * rate : 0,
+        touchesEnd ? maxAfter * rate : 0,
+        sampleRate,
+      );
+      if (touchesStart) {
+        maxBefore = Math.min(maxBefore, clamped.padBeforeSec / rate);
+      }
+      if (touchesEnd) {
+        maxAfter = Math.min(maxAfter, clamped.padAfterSec / rate);
+      }
+    }
+
+    // Quantize inward to whole timeline frames so prepareRealtimeWindow's floor/ceil
+    // alignment never rounds outward across an 8s audio block boundary.
+    const maxEndFrame = Math.max(coreEndFrame, Math.floor(this.totalDurationSec * fps + 1e-4));
+    let safeBeforeFrames = Math.min(coreStartFrame, Math.max(0, Math.floor(maxBefore * fps + 1e-6)));
+    let safeAfterFrames = Math.min(
+      Math.max(0, maxEndFrame - coreEndFrame),
+      Math.max(0, Math.floor(maxAfter * fps + 1e-6)),
+    );
+
+    // Avoid pulling an adjacent different clip into the padded window if its blocks aren't cached.
+    if (safeBeforeFrames > 0 || safeAfterFrames > 0) {
+      const coreItemIds = new Set(corePlan.segments.map((s) => s.itemId));
+      const expandedPlan = planAudioMix(doc, timelineId, {
+        rangeStartFrame: coreStartFrame - safeBeforeFrames,
+        rangeEndFrame: coreEndFrame + safeAfterFrames,
+        sampleRate,
+      });
+      const sr = Math.max(8000, Math.round(sampleRate));
+      const blockFrames = AUDIO_BUFFER_BLOCK_SEC * sr;
+      for (const seg of expandedPlan.segments) {
+        if (coreItemIds.has(seg.itemId)) continue;
+        const startFrame = Math.max(0, Math.round(seg.sourceStartSec * sr));
+        const endFrame = startFrame + Math.max(1, Math.round(seg.sourceDurationSec * sr));
+        const firstBlk = Math.floor(startFrame / blockFrames);
+        const lastBlk = Math.floor((endFrame - 1) / blockFrames);
+        let allCached = true;
+        for (let b = firstBlk; b <= lastBlk; b += 1) {
+          if (!this.bufferPool.hasCachedBlock(seg.src, sr, b)) {
+            allCached = false;
+            break;
+          }
+        }
+        if (!allCached) {
+          if (seg.timelineStartSec < coreStartAligned) safeBeforeFrames = 0;
+          if (seg.timelineEndSec > coreEndAligned) safeAfterFrames = 0;
+        }
+      }
+    }
+
+    return {
+      padBeforeSec: safeBeforeFrames / fps,
+      padAfterSec: safeAfterFrames / fps,
+    };
+  }
+
   private async mixRealtimeShuttlePcm(
     doc: ProjectDoc,
     timelineId: string,
     windowStartSec: number,
     windowDurationSec: number,
     sampleRate: number,
-  ): Promise<{ sampleRate: number; channels: number; data: Float32Array }> {
+    padTimelineSec = 0,
+  ): Promise<{
+    sampleRate: number;
+    channels: number;
+    data: Float32Array;
+    coreStartSec: number;
+    coreEndSec: number;
+    padBeforeSec: number;
+    padAfterSec: number;
+  }> {
+    const safePad = Math.max(0, padTimelineSec);
+    const desiredStart = Math.max(0, windowStartSec);
+    const desiredEnd = Math.min(this.totalDurationSec, desiredStart + windowDurationSec);
+    const { padBeforeSec, padAfterSec } = this.computeSafeShuttlePad(
+      doc,
+      timelineId,
+      desiredStart,
+      desiredEnd,
+      safePad,
+      sampleRate,
+    );
+    const paddedStart = Math.max(0, desiredStart - padBeforeSec);
+    const paddedEnd = Math.min(this.totalDurationSec, desiredEnd + padAfterSec);
+    const paddedDur = Math.max(0.001, paddedEnd - paddedStart);
+
     const prepared = await this.prepareRealtimeWindow(
       doc,
       timelineId,
-      windowStartSec,
-      windowDurationSec,
+      paddedStart,
+      paddedDur,
       sampleRate,
     );
+    const actualPadBeforeSec = Math.max(0, desiredStart - prepared.windowStartAlignedSec);
+    const actualPadAfterSec = Math.max(0, prepared.windowEndSec - desiredEnd);
     const totalWindowSec = Math.max(0.001, prepared.windowEndSec - prepared.windowStartAlignedSec);
     const totalOutFrames = Math.max(1, Math.round(totalWindowSec * sampleRate));
     if (prepared.segments.length === 0) {
-      return { sampleRate, channels: 2, data: new Float32Array(0) };
+      return {
+        sampleRate,
+        channels: 2,
+        data: new Float32Array(0),
+        coreStartSec: desiredStart,
+        coreEndSec: desiredEnd,
+        padBeforeSec: 0,
+        padAfterSec: 0,
+      };
     }
     const mixed = new Float32Array(totalOutFrames * 2);
     for (const item of prepared.segments) {
@@ -1298,16 +1661,56 @@ export class AudioPlaybackEngine {
       );
       const count = Math.min(item.frameCount, totalOutFrames - offsetFrames);
       if (count <= 0) continue;
+      const seg = item.seg;
+      const isConstantGain =
+        !(seg.fadeInSec > 0) &&
+        !(seg.fadeOutSec > 0) &&
+        !(seg.crossfades && seg.crossfades.length > 0) &&
+        !(seg.volumeKeyframes && seg.volumeKeyframes.length >= 2) &&
+        !(seg.duckIntervalsSec && seg.duckIntervalsSec.length > 0);
+      if (isConstantGain) {
+        const g = evaluateSegmentFullGainAtSec(seg, 0, prepared.fps);
+        if (g > 1e-6) {
+          const left = item.left;
+          const right = item.right;
+          for (let i = 0; i < count; i += 1) {
+            const dstIdx = (offsetFrames + i) * 2;
+            mixed[dstIdx] = mixed[dstIdx]! + (left[i] ?? 0) * g;
+            mixed[dstIdx + 1] = mixed[dstIdx + 1]! + (right[i] ?? 0) * g;
+          }
+        }
+        continue;
+      }
       const hints = { kf: { idx: 0 }, duck: { idx: 0 } };
-      for (let i = 0; i < count; i += 1) {
-        const localSec = (i / sampleRate) * (segDurSec / Math.max(1e-6, item.frameCount / sampleRate));
-        const g = evaluateSegmentFullGainAtSec(item.seg, localSec, prepared.fps, hints);
-        const dstIdx = (offsetFrames + i) * 2;
-        mixed[dstIdx] = mixed[dstIdx]! + (item.left[i] ?? 0) * g;
-        mixed[dstIdx + 1] = mixed[dstIdx + 1]! + (item.right[i] ?? 0) * g;
+      const secPerSample = segDurSec / Math.max(1e-6, item.frameCount);
+      const BLOCK = 64;
+      const left = item.left;
+      const right = item.right;
+      let g0 = evaluateSegmentFullGainAtSec(seg, 0, prepared.fps, hints);
+      for (let base = 0; base < count; base += BLOCK) {
+        const end = Math.min(count, base + BLOCK);
+        const span = end - base;
+        const g1 = evaluateSegmentFullGainAtSec(seg, end * secPerSample, prepared.fps, hints);
+        const dg = (g1 - g0) / Math.max(1, span);
+        let g = g0;
+        for (let i = base; i < end; i += 1) {
+          const dstIdx = (offsetFrames + i) * 2;
+          mixed[dstIdx] = mixed[dstIdx]! + (left[i] ?? 0) * g;
+          mixed[dstIdx + 1] = mixed[dstIdx + 1]! + (right[i] ?? 0) * g;
+          g += dg;
+        }
+        g0 = g1;
       }
     }
-    return { sampleRate, channels: 2, data: mixed };
+    return {
+      sampleRate,
+      channels: 2,
+      data: mixed,
+      coreStartSec: desiredStart,
+      coreEndSec: desiredEnd,
+      padBeforeSec: actualPadBeforeSec,
+      padAfterSec: actualPadAfterSec,
+    };
   }
 
   private async fetchAndScheduleShuttleChunk(
@@ -1319,7 +1722,17 @@ export class AudioPlaybackEngine {
   ): Promise<void> {
     const absSpeed = Math.abs(speed);
     try {
-      let pcm: { sampleRate: number; channels: number; data: Float32Array } | null = null;
+      // Pad WSOLA window context so chunk edges don't suffer tail-clamp amplitude/phase clicks
+      const padTimelineSec = Math.min(0.16, 0.04 * absSpeed);
+      let pcm: {
+        sampleRate: number;
+        channels: number;
+        data: Float32Array;
+        coreStartSec?: number;
+        coreEndSec?: number;
+        padBeforeSec?: number;
+        padAfterSec?: number;
+      } | null = null;
       if (this.projectDoc && this.bufferPool.hasEndpoint()) {
         try {
           pcm = await this.mixRealtimeShuttlePcm(
@@ -1328,6 +1741,7 @@ export class AudioPlaybackEngine {
             windowStartSec,
             windowDurationSec,
             AUDIO_DEFAULT_SAMPLE_RATE,
+            padTimelineSec,
           );
         } catch {
           pcm = null;
@@ -1347,33 +1761,97 @@ export class AudioPlaybackEngine {
 
       const channels = Math.max(1, pcm.channels || 2);
       const stretched = renderPitchPreservedShuttlePcm(pcm.data, pcm.sampleRate, speed, channels);
-      const frameCount = Math.floor(stretched.length / channels);
-      if (frameCount <= 0) {
+      const stretchedFrames = Math.floor(stretched.length / channels);
+      const coreStartSec = pcm.coreStartSec ?? windowStartSec;
+      const coreEndSec = pcm.coreEndSec ?? windowStartSec + windowDurationSec;
+      const coreDurSec = Math.max(0.001, coreEndSec - coreStartSec);
+      const hasPad = (pcm.padBeforeSec ?? 0) > 1e-4 || (pcm.padAfterSec ?? 0) > 1e-4;
+      const leadingPadSec = speed > 0 ? (pcm.padBeforeSec ?? 0) : (pcm.padAfterSec ?? 0);
+      const sliceOffsetFrames = hasPad
+        ? Math.min(
+            Math.max(0, stretchedFrames - 1),
+            Math.max(0, Math.round((leadingPadSec / absSpeed) * pcm.sampleRate)),
+          )
+        : 0;
+      const targetFrames = hasPad
+        ? Math.max(0, Math.min(stretchedFrames - sliceOffsetFrames, Math.round((coreDurSec / absSpeed) * pcm.sampleRate)))
+        : stretchedFrames;
+
+      if (targetFrames <= 0) {
         if (isStartupAnchor && !this.clockAnchored) {
           this.anchorCtxTime = this.ctx.currentTime;
           this.clockAnchored = true;
         }
         this.scheduledUpToSec =
           speed > 0
-            ? Math.max(this.scheduledUpToSec, windowStartSec + windowDurationSec)
-            : Math.min(this.scheduledUpToSec, windowStartSec);
+            ? Math.max(this.scheduledUpToSec, coreEndSec)
+            : Math.min(this.scheduledUpToSec, coreStartSec);
         return;
       }
 
-      const audioBuf = this.ctx.createBuffer(channels, frameCount, pcm.sampleRate);
-      for (let ch = 0; ch < channels; ch += 1) {
-        const chData = audioBuf.getChannelData(ch);
-        for (let i = 0; i < frameCount; i += 1) {
-          chData[i] = stretched[i * channels + ch] ?? 0;
+      const audioBuf = this.ctx.createBuffer(channels, targetFrames, pcm.sampleRate);
+      if (channels === 2) {
+        const ch0 = audioBuf.getChannelData(0);
+        const ch1 = audioBuf.getChannelData(1);
+        const baseOff = sliceOffsetFrames * 2;
+        for (let i = 0; i < targetFrames; i += 1) {
+          const idx = baseOff + i * 2;
+          ch0[i] = stretched[idx] ?? 0;
+          ch1[i] = stretched[idx + 1] ?? 0;
+        }
+      } else {
+        for (let ch = 0; ch < channels; ch += 1) {
+          const chData = audioBuf.getChannelData(ch);
+          for (let i = 0; i < targetFrames; i += 1) {
+            chData[i] = stretched[(sliceOffsetFrames + i) * channels + ch] ?? 0;
+          }
         }
       }
 
-      const chunkDur = frameCount / pcm.sampleRate;
+      // Apply a symmetrical 3ms half-Hann micro-declick fade whenever a chunk boundary
+      // lacked WSOLA padding (or when the preceding chunk faded out at this exact seam)
+      // so adjacent shuttle chunks never produce a step-jump click.
+      const leadEdgeSec = speed > 0 ? coreStartSec : coreEndSec;
+      const trailEdgeSec = speed > 0 ? coreEndSec : coreStartSec;
+      const prevEdgeFaded =
+        !isStartupAnchor &&
+        this.lastShuttleEdgeFadedAtSec !== null &&
+        Math.abs(this.lastShuttleEdgeFadedAtSec - leadEdgeSec) < 0.02;
+      const leadingUnpadded =
+        ((speed > 0 ? (pcm.padBeforeSec ?? 0) : (pcm.padAfterSec ?? 0)) <= 1e-4 &&
+          (speed > 0 ? coreStartSec > 1e-4 : coreEndSec < this.totalDurationSec - 1e-4)) ||
+        prevEdgeFaded;
+      const trailingUnpadded =
+        (speed > 0 ? (pcm.padAfterSec ?? 0) : (pcm.padBeforeSec ?? 0)) <= 1e-4 &&
+        (speed > 0 ? coreEndSec < this.totalDurationSec - 1e-4 : coreStartSec > 1e-4);
+      const fadeSamples = Math.min(Math.floor(targetFrames / 4), Math.round(pcm.sampleRate * 0.003));
+      if (fadeSamples >= 8 && (leadingUnpadded || trailingUnpadded)) {
+        for (let ch = 0; ch < channels; ch += 1) {
+          const chData = audioBuf.getChannelData(ch);
+          if (leadingUnpadded) {
+            for (let i = 0; i < fadeSamples; i += 1) {
+              const g = 0.5 * (1 - Math.cos((Math.PI * (i + 0.5)) / fadeSamples));
+              chData[i] = chData[i]! * g;
+            }
+          }
+          if (trailingUnpadded) {
+            const base = targetFrames - fadeSamples;
+            for (let i = 0; i < fadeSamples; i += 1) {
+              const g = 0.5 * (1 + Math.cos((Math.PI * (i + 0.5)) / fadeSamples));
+              chData[base + i] = chData[base + i]! * g;
+            }
+          }
+        }
+      }
+      this.lastShuttleEdgeFadedAtSec = fadeSamples >= 8 && trailingUnpadded ? trailEdgeSec : null;
+
+      const chunkDur = targetFrames / pcm.sampleRate;
       let startAt = 0;
       let startOffset = 0;
       let shouldStart = false;
       if (isStartupAnchor && !this.clockAnchored) {
         const anchorNow = this.ctx.currentTime;
+        this.anchorMediaSec = leadEdgeSec;
         this.anchorCtxTime = anchorNow;
         this.clockAnchored = true;
         startAt = anchorNow;
@@ -1381,8 +1859,8 @@ export class AudioPlaybackEngine {
       } else {
         const targetCtxStart =
           speed > 0
-            ? this.anchorCtxTime + (windowStartSec - this.anchorMediaSec) / absSpeed
-            : this.anchorCtxTime + (this.anchorMediaSec - (windowStartSec + windowDurationSec)) / absSpeed;
+            ? this.anchorCtxTime + (coreStartSec - this.anchorMediaSec) / absSpeed
+            : this.anchorCtxTime + (this.anchorMediaSec - coreEndSec) / absSpeed;
         const now = this.ctx.currentTime;
         if (targetCtxStart >= now) {
           startAt = targetCtxStart;
@@ -1404,7 +1882,7 @@ export class AudioPlaybackEngine {
         source.connect(this.gainNode);
         if (startOffset > 0) source.start(startAt, startOffset);
         else source.start(startAt);
-        this.activeSources.push({ windowStartSec, durationSec: chunkDur, source });
+        this.activeSources.push({ windowStartSec: coreStartSec, durationSec: chunkDur, source });
         source.onended = () => {
           this.activeSources = this.activeSources.filter((s) => s.source !== source);
           try {
@@ -1415,10 +1893,7 @@ export class AudioPlaybackEngine {
         };
       }
 
-      this.scheduledUpToSec =
-        speed > 0
-          ? windowStartSec + windowDurationSec
-          : windowStartSec;
+      this.scheduledUpToSec = trailEdgeSec;
     } catch {
       if (this.playing && gen === this.playGeneration) {
         if (isStartupAnchor && this.ctx && !this.clockAnchored) {

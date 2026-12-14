@@ -2,11 +2,13 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ChangeEvent,
   type KeyboardEvent,
+  type MutableRefObject,
 } from 'react';
 import {
   AlertTriangle,
@@ -37,11 +39,71 @@ import {
   findActiveCueIndex,
   formatCueMs,
   frameToCueStartMs,
+  joinCueTexts,
   parseCueTimeMs,
+  planCueSplitAtCaret,
+  planCueSplitByTime,
   realCueId,
   resolveCueSeekFrame,
 } from '../../utils/subtitleListUtils';
 import { extractEditableCuesForTrack } from '../timeline/timelineUtils';
+
+export type UpdateCaptionsResult = Record<string, unknown> | boolean | void;
+
+interface CaretRequest {
+  cueId: string;
+  offset: number;
+  seq: number;
+}
+
+type DocumentWithCaretLookup = Document & {
+  caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+  caretRangeFromPoint?: (x: number, y: number) => Range | null;
+};
+
+function resolveClickCaretOffset(
+  el: HTMLElement,
+  clientX: number,
+  clientY: number,
+  fallbackLength: number,
+): number {
+  if (typeof document === 'undefined') return fallbackLength;
+  const doc = document as DocumentWithCaretLookup;
+  let targetNode: Node | null = null;
+  let targetOffset = 0;
+
+  const caretPos = doc.caretPositionFromPoint?.(clientX, clientY);
+  if (caretPos?.offsetNode) {
+    targetNode = caretPos.offsetNode;
+    targetOffset = caretPos.offset;
+  } else {
+    const range = doc.caretRangeFromPoint?.(clientX, clientY);
+    if (range?.startContainer) {
+      targetNode = range.startContainer;
+      targetOffset = range.startOffset;
+    }
+  }
+
+  if (!targetNode || !el.contains(targetNode)) {
+    return fallbackLength;
+  }
+
+  if (targetNode.nodeType !== Node.TEXT_NODE) {
+    return Math.max(0, Math.min(fallbackLength, targetOffset === 0 ? 0 : fallbackLength));
+  }
+
+  let total = 0;
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let cur = walker.nextNode();
+  while (cur) {
+    if (cur === targetNode) {
+      return Math.max(0, Math.min(fallbackLength, total + targetOffset));
+    }
+    total += cur.nodeValue?.length ?? 0;
+    cur = walker.nextNode();
+  }
+  return fallbackLength;
+}
 
 export interface SubtitleListPanelProps {
   timeline: TimelineDoc;
@@ -50,12 +112,13 @@ export interface SubtitleListPanelProps {
   onChangeTrackId: (trackId: TrackId) => void;
   searchQuery: string;
   playheadFrame: number;
+  playheadFrameRef?: MutableRefObject<number>;
   isPlaying?: boolean;
   disabled: boolean;
   selectedCueId?: string | null;
-  onSelectCue?: (cueId: string | null) => void;
+  onSelectCue?: (cueId: string | null, opts?: { fromPlaybackFollow?: boolean }) => void;
   onSeekFrame?: (frame: number) => void;
-  onUpdateCaptions: (args: Record<string, unknown>) => Promise<boolean | void>;
+  onUpdateCaptions: (args: Record<string, unknown>) => Promise<UpdateCaptionsResult>;
   onOpenTranscriptWorkspace?: () => void;
   onToast?: (msg: string) => void;
 }
@@ -67,19 +130,40 @@ interface SubtitleCueRowProps {
   text: string;
   startMs: number;
   endMs: number;
+  prevCueId: string | null;
   nextCueId: string | null;
   isSelected: boolean;
   isActive: boolean;
   isEditingText: boolean;
+  isAnyEditingText: boolean;
   isEditingTime: boolean;
   readOnly: boolean;
   disabled: boolean;
   canSplit: boolean;
+  minHalfMs: number;
+  caretRequest: CaretRequest | null;
   registerRowEl: (cueId: string, el: HTMLDivElement | null) => void;
+  registerFlushTextEdit: (fn: (() => void) | null, expected?: () => void) => void;
   onSelectAndSeek: (cueId: string, startMs: number, endMs?: number) => void;
   onStartEditText: (cueId: string) => void;
+  onSwitchEditText: (cueId: string, startMs: number, endMs: number, caretOffset: number) => void;
   onCommitEditText: (cueId: string, cueIndex: number, nextText: string, prevText: string) => void;
   onCancelEditText: () => void;
+  onSplitAtCaret: (
+    cueId: string,
+    cueIndex: number,
+    leftText: string,
+    rightText: string,
+    splitMs: number,
+  ) => Promise<boolean>;
+  onMergeWithNeighborFromEdit: (
+    cueId: string,
+    cueIndex: number,
+    neighborCueId: string,
+    direction: 'prev' | 'next',
+    draftText: string,
+  ) => Promise<boolean>;
+  onNavigateAdjacentEdit: (targetCueId: string, caretOffset: number) => void;
   onStartEditTime: (cueId: string) => void;
   onCommitEditTime: (
     cueId: string,
@@ -90,10 +174,11 @@ interface SubtitleCueRowProps {
     origEndMs: number,
   ) => void;
   onCancelEditTime: () => void;
-  onSplit: (cueId: string, cueIndex: number) => void;
+  onSplit: (cueId: string, cueIndex: number, draftTextOverride?: string) => Promise<boolean>;
   onMergeNext: (cueId: string, cueIndex: number, nextCueId: string) => void;
   onInsertAfter: (endMs: number) => void;
   onDelete: (cueId: string, cueIndex: number) => void;
+  onToast?: (msg: string) => void;
 }
 
 const SubtitleCueRow = memo(function SubtitleCueRow({
@@ -103,19 +188,28 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
   text,
   startMs,
   endMs,
+  prevCueId,
   nextCueId,
   isSelected,
   isActive,
   isEditingText,
+  isAnyEditingText,
   isEditingTime,
   readOnly,
   disabled,
   canSplit,
+  minHalfMs,
+  caretRequest,
   registerRowEl,
+  registerFlushTextEdit,
   onSelectAndSeek,
   onStartEditText,
+  onSwitchEditText,
   onCommitEditText,
   onCancelEditText,
+  onSplitAtCaret,
+  onMergeWithNeighborFromEdit,
+  onNavigateAdjacentEdit,
   onStartEditTime,
   onCommitEditTime,
   onCancelEditTime,
@@ -123,6 +217,7 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
   onMergeNext,
   onInsertAfter,
   onDelete,
+  onToast,
 }: SubtitleCueRowProps) {
   const { tt } = useT();
   const [draftText, setDraftText] = useState(text);
@@ -135,13 +230,42 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
   const textComposingRef = useRef(false);
   const timeComposingRef = useRef(false);
   const timeWrapRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const appliedCaretSeqRef = useRef<number | null>(null);
+  const prevSyncedRef = useRef<{ editing: boolean; text: string; seq: number | null }>({
+    editing: false,
+    text,
+    seq: null,
+  });
 
-  useEffect(() => {
-    if (isEditingText) {
+  useLayoutEffect(() => {
+    const seq = caretRequest?.seq ?? null;
+    const prev = prevSyncedRef.current;
+    if (isEditingText && (!prev.editing || prev.text !== text || prev.seq !== seq)) {
       textCommittedRef.current = false;
       setDraftText(text);
     }
-  }, [isEditingText, text]);
+    prevSyncedRef.current = { editing: isEditingText, text, seq };
+  }, [isEditingText, text, caretRequest?.seq]);
+
+  useLayoutEffect(() => {
+    if (!isEditingText || !textareaRef.current) return;
+    const el = textareaRef.current;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(120, Math.max(30, el.scrollHeight))}px`;
+
+    if (
+      caretRequest &&
+      caretRequest.cueId === cueId &&
+      appliedCaretSeqRef.current !== caretRequest.seq &&
+      draftText === text
+    ) {
+      el.focus();
+      const pos = Math.max(0, Math.min(el.value.length, caretRequest.offset));
+      el.setSelectionRange(pos, pos);
+      appliedCaretSeqRef.current = caretRequest.seq;
+    }
+  }, [isEditingText, draftText, text, cueId, caretRequest]);
 
   useEffect(() => {
     if (isEditingTime) {
@@ -159,11 +283,23 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
   const isOverLimit = charCount > DEFAULT_SUBTITLE_WARN_CHARS;
   const actionsDisabled = disabled || readOnly;
 
-  const commitTextOnce = () => {
+  const commitTextOnce = useCallback(() => {
     if (textCommittedRef.current) return;
     textCommittedRef.current = true;
     onCommitEditText(cueId, cueIndex, draftText, text);
-  };
+  }, [cueId, cueIndex, draftText, onCommitEditText, text]);
+
+  const commitTextOnceRef = useRef(commitTextOnce);
+  commitTextOnceRef.current = commitTextOnce;
+
+  useEffect(() => {
+    if (!isEditingText) return;
+    const flush = () => commitTextOnceRef.current();
+    registerFlushTextEdit(flush);
+    return () => {
+      registerFlushTextEdit(null, flush);
+    };
+  }, [isEditingText, registerFlushTextEdit]);
 
   const commitTimeOnce = () => {
     if (timeCommittedRef.current) return;
@@ -190,9 +326,16 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
     }
   };
 
+  const rowRefCallback = useCallback(
+    (el: HTMLDivElement | null) => {
+      registerRowEl(cueId, el);
+    },
+    [cueId, registerRowEl],
+  );
+
   return (
     <div
-      ref={(el) => registerRowEl(cueId, el)}
+      ref={rowRefCallback}
       className={`zrjd-sublist-row${isSelected ? ' is-selected' : ''}${isActive ? ' is-active' : ''}`}
       tabIndex={0}
       onClick={() => onSelectAndSeek(cueId, startMs, endMs)}
@@ -309,8 +452,47 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
               type="button"
               className="zrjd-sublist-icon-btn"
               disabled={!canSplit}
-              title={tt('拆分为两句', 'Split cue')}
-              onClick={() => onSplit(cueId, cueIndex)}
+              title={tt('按光标或播放头位置拆分为两句', 'Split cue at text cursor or playhead')}
+              onMouseDown={(e) => {
+                if (isEditingText) e.preventDefault();
+              }}
+              onClick={() => {
+                if (isEditingText && textareaRef.current) {
+                  const selStart = textareaRef.current.selectionStart ?? draftText.length;
+                  const selEnd = textareaRef.current.selectionEnd ?? selStart;
+                  const plan = planCueSplitAtCaret(
+                    draftText,
+                    startMs,
+                    endMs,
+                    selStart,
+                    selEnd,
+                    minHalfMs,
+                  );
+                  if (plan.kind === 'split') {
+                    textCommittedRef.current = true;
+                    void onSplitAtCaret(
+                      cueId,
+                      cueIndex,
+                      plan.leftText,
+                      plan.rightText,
+                      plan.splitMs,
+                    ).then((ok) => {
+                      if (!ok) textCommittedRef.current = false;
+                    });
+                    return;
+                  }
+                  if (plan.kind === 'too_short') {
+                    onToast?.(tt('当前字幕太短，无法继续拆分', 'Caption cue is too short to split'));
+                    return;
+                  }
+                  textCommittedRef.current = true;
+                  void onSplit(cueId, cueIndex, draftText).then((ok) => {
+                    if (!ok) textCommittedRef.current = false;
+                  });
+                  return;
+                }
+                void onSplit(cueId, cueIndex);
+              }}
             >
               <Scissors size={12} />
             </button>
@@ -319,8 +501,21 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
               className="zrjd-sublist-icon-btn"
               disabled={!nextCueId}
               title={tt('与下一句合并', 'Merge with next')}
+              onMouseDown={(e) => {
+                if (isEditingText) e.preventDefault();
+              }}
               onClick={() => {
-                if (nextCueId) onMergeNext(cueId, cueIndex, nextCueId);
+                if (!nextCueId) return;
+                if (isEditingText) {
+                  textCommittedRef.current = true;
+                  void onMergeWithNeighborFromEdit(cueId, cueIndex, nextCueId, 'next', draftText).then(
+                    (ok) => {
+                      if (!ok) textCommittedRef.current = false;
+                    },
+                  );
+                  return;
+                }
+                onMergeNext(cueId, cueIndex, nextCueId);
               }}
             >
               <Combine size={12} />
@@ -347,8 +542,9 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
 
       {isEditingText ? (
         <textarea
+          ref={textareaRef}
           className="zrjd-textarea zrjd-sublist-inline-textarea"
-          rows={Math.min(4, Math.max(2, draftText.split('\n').length))}
+          rows={1}
           autoFocus
           value={draftText}
           onClick={(e) => e.stopPropagation()}
@@ -363,13 +559,83 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
           onKeyDown={(e) => {
             e.stopPropagation();
             if (e.nativeEvent.isComposing || textComposingRef.current || e.keyCode === 229) return;
-            if (e.key === 'Enter' && !e.shiftKey) {
+            const noMods = !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+            const selStart = e.currentTarget.selectionStart ?? draftText.length;
+            const selEnd = e.currentTarget.selectionEnd ?? draftText.length;
+
+            if (e.key === 'Enter' && noMods) {
               e.preventDefault();
-              commitTextOnce();
+              if (e.repeat) return;
+              const plan = planCueSplitAtCaret(draftText, startMs, endMs, selStart, selEnd, minHalfMs);
+              if (plan.kind === 'split') {
+                textCommittedRef.current = true;
+                void onSplitAtCaret(cueId, cueIndex, plan.leftText, plan.rightText, plan.splitMs).then(
+                  (ok) => {
+                    if (!ok) textCommittedRef.current = false;
+                  },
+                );
+              } else if (plan.kind === 'too_short') {
+                onToast?.(tt('当前字幕太短，无法继续拆分', 'Caption cue is too short to split'));
+              } else {
+                commitTextOnce();
+              }
             } else if (e.key === 'Escape') {
               e.preventDefault();
               textCommittedRef.current = true;
               onCancelEditText();
+            } else if (e.key === 'Backspace' && noMods && selStart === 0 && selEnd === 0) {
+              if (e.repeat) {
+                e.preventDefault();
+                return;
+              }
+              if (prevCueId) {
+                e.preventDefault();
+                textCommittedRef.current = true;
+                void onMergeWithNeighborFromEdit(cueId, cueIndex, prevCueId, 'prev', draftText).then(
+                  (ok) => {
+                    if (!ok) textCommittedRef.current = false;
+                  },
+                );
+              }
+            } else if (
+              e.key === 'Delete' &&
+              noMods &&
+              selStart === draftText.length &&
+              selEnd === draftText.length
+            ) {
+              if (e.repeat) {
+                e.preventDefault();
+                return;
+              }
+              if (nextCueId) {
+                e.preventDefault();
+                textCommittedRef.current = true;
+                void onMergeWithNeighborFromEdit(cueId, cueIndex, nextCueId, 'next', draftText).then(
+                  (ok) => {
+                    if (!ok) textCommittedRef.current = false;
+                  },
+                );
+              }
+            } else if (
+              (e.key === 'ArrowLeft' || e.key === 'ArrowUp') &&
+              noMods &&
+              selStart === 0 &&
+              selEnd === 0 &&
+              prevCueId
+            ) {
+              e.preventDefault();
+              commitTextOnce();
+              onNavigateAdjacentEdit(prevCueId, Number.MAX_SAFE_INTEGER);
+            } else if (
+              (e.key === 'ArrowRight' || e.key === 'ArrowDown') &&
+              noMods &&
+              selStart === draftText.length &&
+              selEnd === draftText.length &&
+              nextCueId
+            ) {
+              e.preventDefault();
+              commitTextOnce();
+              onNavigateAdjacentEdit(nextCueId, 0);
             }
           }}
         />
@@ -379,24 +645,30 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
           title={
             actionsDisabled
               ? text
-              : tt('单击定位，双击修改文字（Enter 保存 / Shift+Enter 换行）', 'Click to seek, double-click to edit text')
+              : tt(
+                  '单击选中，再次点击或双击编辑（光标处按 Enter 拆句，句首 Backspace / 句尾 Delete 合并，Shift+Enter 换行）',
+                  'Click to seek, click again or double-click to edit (Enter splits at cursor, Backspace at start / Delete at end merges, Shift+Enter newline)',
+                )
           }
+          onMouseDown={(e) => {
+            if (e.button !== 0 || actionsDisabled) return;
+            if (!isSelected && !isAnyEditingText) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const offset = resolveClickCaretOffset(e.currentTarget, e.clientX, e.clientY, text.length);
+            onSwitchEditText(cueId, startMs, endMs, offset);
+          }}
           onClick={(e) => {
             e.stopPropagation();
-            if (isSelected && !actionsDisabled) {
-              if (!isActive) {
-                onSelectAndSeek(cueId, startMs, endMs);
-              }
-              onStartEditText(cueId);
-            } else {
+            if (!isSelected && !isAnyEditingText) {
               onSelectAndSeek(cueId, startMs, endMs);
             }
           }}
           onDoubleClick={(e) => {
-            if (actionsDisabled) return;
+            if (actionsDisabled || isEditingText) return;
             e.stopPropagation();
-            onSelectAndSeek(cueId, startMs, endMs);
-            onStartEditText(cueId);
+            const offset = resolveClickCaretOffset(e.currentTarget, e.clientX, e.clientY, text.length);
+            onSwitchEditText(cueId, startMs, endMs, offset);
           }}
         >
           {text}
@@ -406,13 +678,14 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
   );
 });
 
-export function SubtitleListPanel({
+export const SubtitleListPanel = memo(function SubtitleListPanel({
   timeline,
   activeTrackId,
   captionTracks,
   onChangeTrackId,
   searchQuery,
   playheadFrame,
+  playheadFrameRef,
   isPlaying = false,
   disabled,
   selectedCueId = null,
@@ -425,6 +698,7 @@ export function SubtitleListPanel({
   const { tt } = useT();
   const fps = Math.max(1, timeline.fps);
   const frameMs = 1000 / fps;
+  const minHalfMs = Math.max(20, Math.round(frameMs));
   const minCueMs = Math.max(40, Math.ceil(2 * frameMs));
 
   const trackCfg = timeline.tracks[activeTrackId];
@@ -454,6 +728,14 @@ export function SubtitleListPanel({
     return map;
   }, [cues]);
 
+  const prevCueById = useMemo(() => {
+    const map = new Map<string, string | null>();
+    cues.forEach((c, idx) => {
+      map.set(c.id, idx > 0 ? cues[idx - 1]!.id : null);
+    });
+    return map;
+  }, [cues]);
+
   const nextCueById = useMemo(() => {
     const map = new Map<string, string | null>();
     cues.forEach((c, idx) => {
@@ -462,12 +744,24 @@ export function SubtitleListPanel({
     return map;
   }, [cues]);
 
+  const visibleCueIdSet = useMemo(() => new Set(filteredCues.map((c) => c.id)), [filteredCues]);
+
   const overLimitCount = useMemo(
     () => cues.filter((c) => countCueVisibleChars(c.text) > DEFAULT_SUBTITLE_WARN_CHARS).length,
     [cues],
   );
 
   const playheadMs = (playheadFrame * 1000) / fps;
+  const livePlayheadFrameRef = useRef(playheadFrame);
+  livePlayheadFrameRef.current = playheadFrame;
+  const getLivePlayheadFrame = useCallback(
+    () => playheadFrameRef?.current ?? livePlayheadFrameRef.current,
+    [playheadFrameRef],
+  );
+  const getLivePlayheadMs = useCallback(
+    () => (getLivePlayheadFrame() * 1000) / fps,
+    [fps, getLivePlayheadFrame],
+  );
   const activeCueIdx = useMemo(() => findActiveCueIndex(cues, playheadMs), [cues, playheadMs]);
   const activeCueId = activeCueIdx >= 0 ? cues[activeCueIdx]!.id : null;
 
@@ -479,12 +773,38 @@ export function SubtitleListPanel({
   const [shiftSecInput, setShiftSecInput] = useState('0.5');
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [editingTimeId, setEditingTimeId] = useState<string | null>(null);
+  const [caretRequest, setCaretRequest] = useState<CaretRequest | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const rowElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevExternalSelectedRef = useRef<string | null>(null);
   const prevAutoScrollActiveRef = useRef<string | null>(null);
   const suppressNextSelectedScrollRef = useRef(false);
+  const isPlayingRef = useRef(isPlaying);
+  isPlayingRef.current = isPlaying;
+  const activeCueIdRef = useRef(activeCueId);
+  activeCueIdRef.current = activeCueId;
+  const onUpdateCaptionsRef = useRef(onUpdateCaptions);
+  onUpdateCaptionsRef.current = onUpdateCaptions;
+  const selectedCueIdRef = useRef(selectedCueId);
+  selectedCueIdRef.current = selectedCueId;
+  const onSelectCueRef = useRef(onSelectCue);
+  onSelectCueRef.current = onSelectCue;
+  const onToastRef = useRef(onToast);
+  onToastRef.current = onToast;
+  const cuesRef = useRef(cues);
+  cuesRef.current = cues;
+  const visibleCueIdSetRef = useRef(visibleCueIdSet);
+  visibleCueIdSetRef.current = visibleCueIdSet;
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
+  const prevPlaybackSyncRef = useRef<{ isPlaying: boolean; activeCueId: string | null }>({
+    isPlaying: false,
+    activeCueId: null,
+  });
+  const caretSeqRef = useRef(0);
+  const mutatingRef = useRef(false);
+  const flushActiveTextEditRef = useRef<(() => void) | null>(null);
 
   const registerRowEl = useCallback((cueId: string, el: HTMLDivElement | null) => {
     if (el) {
@@ -494,10 +814,19 @@ export function SubtitleListPanel({
     }
   }, []);
 
+  const registerFlushTextEdit = useCallback((fn: (() => void) | null, expected?: () => void) => {
+    if (fn) {
+      flushActiveTextEditRef.current = fn;
+    } else if (!expected || flushActiveTextEditRef.current === expected) {
+      flushActiveTextEditRef.current = null;
+    }
+  }, []);
+
   // Reset inline editing when switching caption tracks
   useEffect(() => {
     setEditingTextId(null);
     setEditingTimeId(null);
+    setCaretRequest(null);
   }, [activeTrackId]);
 
   // Scroll to cue when selected from the timeline
@@ -506,13 +835,21 @@ export function SubtitleListPanel({
       prevExternalSelectedRef.current = selectedCueId ?? null;
       return;
     }
+    const wasInitial = prevExternalSelectedRef.current === null;
     prevExternalSelectedRef.current = selectedCueId;
     if (suppressNextSelectedScrollRef.current) {
       suppressNextSelectedScrollRef.current = false;
       return;
     }
+    if (isPlayingRef.current && selectedCueId === activeCueIdRef.current) {
+      return;
+    }
     const el = rowElsRef.current.get(selectedCueId);
-    el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    el?.scrollIntoView({
+      block: 'center',
+      inline: 'nearest',
+      behavior: wasInitial ? 'auto' : 'smooth',
+    });
   }, [selectedCueId]);
 
   // Auto-follow active cue during playback when not editing or filtering
@@ -531,8 +868,53 @@ export function SubtitleListPanel({
     if (prevAutoScrollActiveRef.current === activeCueId) return;
     prevAutoScrollActiveRef.current = activeCueId;
     const el = rowElsRef.current.get(activeCueId);
-    el?.scrollIntoView({ block: 'nearest' });
+    el?.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
   }, [followPlayhead, isPlaying, activeCueId, editingTextId, editingTimeId, searchQuery]);
+
+  // Sync selected cue with the active cue during playback so there aren't two separate highlights
+  useEffect(() => {
+    const prev = prevPlaybackSyncRef.current;
+    prevPlaybackSyncRef.current = { isPlaying, activeCueId };
+    if (!isPlaying) return;
+    const enteredPlayback = !prev.isPlaying;
+    const activeCueChanged = prev.activeCueId !== activeCueId;
+    if (!enteredPlayback && !activeCueChanged) return;
+    if (
+      !onSelectCue ||
+      !activeCueId ||
+      !selectedCueId ||
+      selectedCueId === activeCueId ||
+      editingTextId ||
+      editingTimeId
+    ) {
+      return;
+    }
+    if (searchQuery.trim() && !visibleCueIdSet.has(activeCueId)) return;
+    if (captionTracks.length > 1 && !rowNumberById.has(selectedCueId)) return;
+    suppressNextSelectedScrollRef.current = true;
+    onSelectCue(activeCueId, { fromPlaybackFollow: true });
+    if (typeof document !== 'undefined') {
+      const activeEl = document.activeElement as HTMLElement | null;
+      const focusedRow = activeEl?.closest?.('.zrjd-sublist-row') ?? null;
+      const nextRow = rowElsRef.current.get(activeCueId) ?? null;
+      const isEditableFocus =
+        activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'TEXTAREA';
+      if (focusedRow && nextRow && focusedRow !== nextRow && !isEditableFocus) {
+        nextRow.focus({ preventScroll: true });
+      }
+    }
+  }, [
+    activeCueId,
+    captionTracks.length,
+    editingTextId,
+    editingTimeId,
+    isPlaying,
+    onSelectCue,
+    rowNumberById,
+    searchQuery,
+    selectedCueId,
+    visibleCueIdSet,
+  ]);
 
   const replacePreview = useMemo(
     () => buildReplaceUpdates(cues, findText, replaceText),
@@ -549,21 +931,31 @@ export function SubtitleListPanel({
     [fps, onSeekFrame, onSelectCue],
   );
 
+  const requestEditWithCaret = useCallback((cueId: string, offset: number) => {
+    caretSeqRef.current += 1;
+    setEditingTimeId(null);
+    setEditingTextId(cueId);
+    setCaretRequest({ cueId, offset, seq: caretSeqRef.current });
+  }, []);
+
   const handleStartEditText = useCallback((cueId: string) => {
     setEditingTimeId(null);
+    setCaretRequest(null);
     setEditingTextId(cueId);
   }, []);
 
   const handleCancelEditText = useCallback(() => {
     setEditingTextId(null);
+    setCaretRequest(null);
   }, []);
 
   const handleCommitEditText = useCallback(
     (cueId: string, cueIndex: number, nextText: string, prevText: string) => {
       setEditingTextId((cur) => (cur === cueId ? null : cur));
+      setCaretRequest((cur) => (cur?.cueId === cueId ? null : cur));
       const trimmed = nextText.trim();
       if (!trimmed || trimmed === prevText.trim()) return;
-      void onUpdateCaptions({
+      void onUpdateCaptionsRef.current({
         action: 'cue_update',
         captionTrackId: activeTrackId,
         json: {
@@ -571,11 +963,160 @@ export function SubtitleListPanel({
         },
       });
     },
-    [activeTrackId, onUpdateCaptions],
+    [activeTrackId],
+  );
+
+  const handleSwitchEditText = useCallback(
+    (cueId: string, startMs: number, endMs: number, caretOffset: number) => {
+      if (editingTextId && editingTextId !== cueId) {
+        flushActiveTextEditRef.current?.();
+      }
+      handleSelectAndSeek(cueId, startMs, endMs);
+      requestEditWithCaret(cueId, caretOffset);
+    },
+    [editingTextId, handleSelectAndSeek, requestEditWithCaret],
+  );
+
+  const handleSplitAtCaret = useCallback(
+    async (
+      cueId: string,
+      cueIndex: number,
+      leftText: string,
+      rightText: string,
+      splitMs: number,
+    ): Promise<boolean> => {
+      if (mutatingRef.current || disabled || readOnly) return false;
+      mutatingRef.current = true;
+      try {
+        const res = await onUpdateCaptionsRef.current({
+          action: 'cue_split',
+          captionTrackId: activeTrackId,
+          json: {
+            cueId: realCueId(cueId),
+            index: cueIndex,
+            leftText,
+            rightText,
+            splitMs,
+          },
+        });
+        if (!res) return false;
+        const rightCue =
+          typeof res === 'object'
+            ? (res.rightCue as { id?: string; start?: number; end?: number } | undefined)
+            : undefined;
+        if (rightCue?.id) {
+          const nextId = rightCue.id;
+          suppressNextSelectedScrollRef.current = true;
+          onSelectCueRef.current?.(nextId);
+          if (typeof rightCue.start === 'number') {
+            onSeekFrame?.(resolveCueSeekFrame(rightCue.start, rightCue.end, fps));
+          }
+          requestEditWithCaret(nextId, 0);
+          requestAnimationFrame(() => {
+            rowElsRef.current.get(nextId)?.scrollIntoView({ block: 'center', inline: 'nearest' });
+          });
+        } else {
+          setEditingTextId(null);
+          setCaretRequest(null);
+        }
+        return true;
+      } finally {
+        mutatingRef.current = false;
+      }
+    },
+    [activeTrackId, disabled, fps, onSeekFrame, readOnly, requestEditWithCaret],
+  );
+
+  const handleMergeWithNeighborFromEdit = useCallback(
+    async (
+      cueId: string,
+      cueIndex: number,
+      neighborCueId: string,
+      direction: 'prev' | 'next',
+      draftText: string,
+    ): Promise<boolean> => {
+      if (mutatingRef.current || disabled || readOnly) return false;
+      if (searchQueryRef.current.trim() && !visibleCueIdSetRef.current.has(neighborCueId)) {
+        onToastRef.current?.(
+          tt(
+            '当前处于搜索筛选状态，相邻字幕未显示，请先清空搜索再合并',
+            'Adjacent cue is hidden by search filter; clear search to merge',
+          ),
+        );
+        return false;
+      }
+      const curCues = cuesRef.current;
+      const curCue = curCues.find((c) => c.id === cueId) ?? curCues[cueIndex];
+      const neighborCue = curCues.find((c) => c.id === neighborCueId);
+      if (!curCue || !neighborCue) return false;
+
+      const firstCue = direction === 'prev' ? neighborCue : curCue;
+      const secondCue = direction === 'prev' ? curCue : neighborCue;
+      const leftRaw = direction === 'prev' ? neighborCue.text : draftText;
+      const rightRaw = direction === 'prev' ? draftText : neighborCue.text;
+      const joined = joinCueTexts(leftRaw, rightRaw);
+      if (!joined.mergedText) return false;
+
+      mutatingRef.current = true;
+      try {
+        const idA = realCueId(firstCue.id);
+        const idB = realCueId(secondCue.id);
+        const res = await onUpdateCaptionsRef.current({
+          action: 'cue_merge',
+          captionTrackId: activeTrackId,
+          json: {
+            ...(idA && idB ? { cueIds: [idA, idB] } : { index: firstCue.index }),
+            mergedText: joined.mergedText,
+          },
+        });
+        if (!res) return false;
+        const mergedCue =
+          typeof res === 'object'
+            ? (res.mergedCue as { id?: string; start?: number; end?: number } | undefined)
+            : undefined;
+        const targetId = mergedCue?.id ?? firstCue.id;
+        const caretOffset =
+          direction === 'prev' ? joined.joinCaretForBackward : joined.joinCaretForForward;
+        suppressNextSelectedScrollRef.current = true;
+        onSelectCueRef.current?.(targetId);
+        const curPlayheadMs = getLivePlayheadMs();
+        if (
+          mergedCue &&
+          typeof mergedCue.start === 'number' &&
+          typeof mergedCue.end === 'number' &&
+          (curPlayheadMs < mergedCue.start || curPlayheadMs >= mergedCue.end)
+        ) {
+          onSeekFrame?.(resolveCueSeekFrame(mergedCue.start, mergedCue.end, fps));
+        }
+        requestEditWithCaret(targetId, caretOffset);
+        requestAnimationFrame(() => {
+          rowElsRef.current.get(targetId)?.scrollIntoView({ block: 'center', inline: 'nearest' });
+        });
+        return true;
+      } finally {
+        mutatingRef.current = false;
+      }
+    },
+    [activeTrackId, disabled, fps, getLivePlayheadMs, onSeekFrame, readOnly, requestEditWithCaret, tt],
+  );
+
+  const handleNavigateAdjacentEdit = useCallback(
+    (targetCueId: string, caretOffset: number) => {
+      if (searchQueryRef.current.trim() && !visibleCueIdSetRef.current.has(targetCueId)) return;
+      const targetCue = cuesRef.current.find((c) => c.id === targetCueId);
+      if (!targetCue) return;
+      handleSelectAndSeek(targetCue.id, targetCue.startMs, targetCue.endMs);
+      requestEditWithCaret(targetCue.id, caretOffset);
+      requestAnimationFrame(() => {
+        rowElsRef.current.get(targetCue.id)?.scrollIntoView({ block: 'center', inline: 'nearest' });
+      });
+    },
+    [handleSelectAndSeek, requestEditWithCaret],
   );
 
   const handleStartEditTime = useCallback((cueId: string) => {
     setEditingTextId(null);
+    setCaretRequest(null);
     setEditingTimeId(cueId);
   }, []);
 
@@ -596,7 +1137,7 @@ export function SubtitleListPanel({
       const parsedStart = parseCueTimeMs(startStr);
       const parsedEnd = parseCueTimeMs(endStr);
       if (parsedStart === null || parsedEnd === null) {
-        onToast?.(
+        onToastRef.current?.(
           tt(
             '时间格式无效，请输入如 01:23.4、00:01:23,400 或纯秒数',
             'Invalid time format. Use 01:23.4, 00:01:23,400, or seconds',
@@ -605,12 +1146,12 @@ export function SubtitleListPanel({
         return;
       }
       if (parsedEnd <= parsedStart) {
-        onToast?.(tt('结束时间必须晚于开始时间', 'End time must be after start time'));
+        onToastRef.current?.(tt('结束时间必须晚于开始时间', 'End time must be after start time'));
         return;
       }
       const nextEnd = Math.max(parsedStart + minCueMs, parsedEnd);
       if (parsedStart === origStartMs && nextEnd === origEndMs) return;
-      void onUpdateCaptions({
+      void onUpdateCaptionsRef.current({
         action: 'cue_timing',
         captionTrackId: activeTrackId,
         json: {
@@ -624,69 +1165,106 @@ export function SubtitleListPanel({
           ],
         },
       });
-      if (playheadMs < parsedStart || playheadMs >= nextEnd) {
+      const curPlayheadMs = getLivePlayheadMs();
+      if (curPlayheadMs < parsedStart || curPlayheadMs >= nextEnd) {
         onSeekFrame?.(resolveCueSeekFrame(parsedStart, nextEnd, fps));
       }
     },
-    [activeTrackId, fps, minCueMs, onSeekFrame, onToast, onUpdateCaptions, playheadMs, tt],
+    [activeTrackId, fps, getLivePlayheadMs, minCueMs, onSeekFrame, tt],
   );
 
   const handleSplitCue = useCallback(
-    (cueId: string, cueIndex: number) => {
-      const target = cues.find((c) => c.id === cueId);
-      if (target && target.endMs - target.startMs < minCueMs) {
-        onToast?.(tt('当前字幕太短，无法继续拆分', 'Caption cue is too short to split'));
-        return;
+    async (
+      cueId: string,
+      cueIndex: number,
+      draftTextOverride?: string,
+    ): Promise<boolean> => {
+      const curCues = cuesRef.current;
+      const target = curCues.find((c) => c.id === cueId) ?? curCues[cueIndex];
+      if (!target || disabled || readOnly) return false;
+      const sourceText = (draftTextOverride ?? target.text).trim() || target.text;
+      const plan = planCueSplitByTime(
+        sourceText,
+        target.startMs,
+        target.endMs,
+        getLivePlayheadMs(),
+        minHalfMs,
+      );
+      if (plan.kind === 'too_short') {
+        onToastRef.current?.(tt('当前字幕太短，无法继续拆分', 'Caption cue is too short to split'));
+        return false;
       }
-      void onUpdateCaptions({
-        action: 'cue_split',
-        captionTrackId: activeTrackId,
-        json: { cueId: realCueId(cueId), index: cueIndex },
-      });
+      if (draftTextOverride !== undefined) {
+        return handleSplitAtCaret(
+          cueId,
+          cueIndex,
+          plan.leftText,
+          plan.rightText,
+          plan.splitMs,
+        );
+      }
+      if (mutatingRef.current) return false;
+      mutatingRef.current = true;
+      try {
+        const res = await onUpdateCaptionsRef.current({
+          action: 'cue_split',
+          captionTrackId: activeTrackId,
+          json: {
+            cueId: realCueId(cueId),
+            index: cueIndex,
+            leftText: plan.leftText,
+            rightText: plan.rightText,
+            splitMs: plan.splitMs,
+          },
+        });
+        return Boolean(res);
+      } finally {
+        mutatingRef.current = false;
+      }
     },
-    [activeTrackId, cues, minCueMs, onToast, onUpdateCaptions, tt],
+    [activeTrackId, disabled, getLivePlayheadMs, handleSplitAtCaret, minHalfMs, readOnly, tt],
   );
 
   const handleMergeNext = useCallback(
     (cueId: string, cueIndex: number, nextCueId: string) => {
       const idA = realCueId(cueId);
       const idB = realCueId(nextCueId);
-      void onUpdateCaptions({
+      void onUpdateCaptionsRef.current({
         action: 'cue_merge',
         captionTrackId: activeTrackId,
         json: idA && idB ? { cueIds: [idA, idB] } : { index: cueIndex },
       });
     },
-    [activeTrackId, onUpdateCaptions],
+    [activeTrackId],
   );
 
   const handleInsertAfter = useCallback(
     (endMs: number) => {
       const startMs = Math.max(0, Math.round(endMs + 100));
-      void onUpdateCaptions({
+      void onUpdateCaptionsRef.current({
         action: 'cue_add',
         captionTrackId: activeTrackId,
         json: { text: tt('新建字幕', 'New caption'), startMs, endMs: startMs + 2000 },
       });
     },
-    [activeTrackId, onUpdateCaptions, tt],
+    [activeTrackId, tt],
   );
 
   const handleDeleteCue = useCallback(
     (cueId: string, cueIndex: number) => {
-      if (selectedCueId === cueId) onSelectCue?.(null);
-      void onUpdateCaptions({
+      if (selectedCueIdRef.current === cueId) onSelectCueRef.current?.(null);
+      void onUpdateCaptionsRef.current({
         action: 'cue_remove',
         captionTrackId: activeTrackId,
         json: { cueId: realCueId(cueId), index: cueIndex },
       });
     },
-    [activeTrackId, onSelectCue, onUpdateCaptions, selectedCueId],
+    [activeTrackId],
   );
 
   const handleAddAtPlayhead = () => {
     if (disabled || locked) return;
-    const startMs = frameToCueStartMs(playheadFrame, fps);
+    const startMs = frameToCueStartMs(getLivePlayheadFrame(), fps);
     void onUpdateCaptions({
       action: 'cue_add',
       captionTrackId: activeTrackId,
@@ -1103,18 +1681,27 @@ export function SubtitleListPanel({
               startMs={cue.startMs}
               endMs={cue.endMs}
               nextCueId={nextCueById.get(cue.id) ?? null}
+              prevCueId={prevCueById.get(cue.id) ?? null}
               isSelected={selectedCueId === cue.id}
               isActive={activeCueId === cue.id}
               isEditingText={editingTextId === cue.id}
+              isAnyEditingText={editingTextId !== null}
               isEditingTime={editingTimeId === cue.id}
               readOnly={readOnly}
               disabled={disabled}
-              canSplit={cue.endMs - cue.startMs >= minCueMs}
+              canSplit={cue.endMs - cue.startMs >= minHalfMs * 2}
+              minHalfMs={minHalfMs}
+              caretRequest={caretRequest?.cueId === cue.id ? caretRequest : null}
               registerRowEl={registerRowEl}
+              registerFlushTextEdit={registerFlushTextEdit}
               onSelectAndSeek={handleSelectAndSeek}
               onStartEditText={handleStartEditText}
+              onSwitchEditText={handleSwitchEditText}
               onCommitEditText={handleCommitEditText}
               onCancelEditText={handleCancelEditText}
+              onSplitAtCaret={handleSplitAtCaret}
+              onMergeWithNeighborFromEdit={handleMergeWithNeighborFromEdit}
+              onNavigateAdjacentEdit={handleNavigateAdjacentEdit}
               onStartEditTime={handleStartEditTime}
               onCommitEditTime={handleCommitEditTime}
               onCancelEditTime={handleCancelEditTime}
@@ -1122,10 +1709,11 @@ export function SubtitleListPanel({
               onMergeNext={handleMergeNext}
               onInsertAfter={handleInsertAfter}
               onDelete={handleDeleteCue}
+              onToast={onToast}
             />
           ))}
         </div>
       )}
     </div>
   );
-}
+});

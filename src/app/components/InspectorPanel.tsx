@@ -1,5 +1,5 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, Plus, RotateCcw, Sparkles, Trash2, Type, Volume2, X } from 'lucide-react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject, type ReactNode } from 'react';
+import { ChevronDown, ChevronLeft, ChevronRight, Plus, RotateCcw, Sparkles, Trash2, Volume2, X } from 'lucide-react';
 import {
   ASPECT_PRESETS,
   CAPTION_STYLES,
@@ -59,15 +59,20 @@ import {
   textPxToScale,
   textScaleToPx,
 } from '../utils/fontSizeScale';
+import {
+  buildFontWeightSelectOptions,
+  normalizeFontWeight,
+  resolveFontWeightForSelection,
+} from '../utils/fontWeight';
 import { formatAspectLabel } from '../utils/format';
 import type { ActiveSubSelection } from '../types';
-import { FontPickerModal, type FontSelectionResult } from './FontPickerModal';
+import { FontPickerDropdown } from './FontPickerModal';
 import { BackgroundFillControl } from './inspector/BackgroundFillControl';
 import { KeyframeCurveEditor } from './inspector/KeyframeCurveEditor';
 import { KeyframeRowControls, findAdjacentKeyframes } from './inspector/KeyframeRowControls';
 import { PictureAnimationControl } from './inspector/PictureAnimationControl';
 import { ScalarControl } from './inspector/ScalarControl';
-import { SubtitleListPanel } from './library/SubtitleListPanel';
+import { SubtitleListPanel, type UpdateCaptionsResult } from './library/SubtitleListPanel';
 import { extractEditableCuesForTrack, trackKindOfTimeline } from './timeline/timelineUtils';
 
 type InspectorTab = 'basic' | 'audio' | 'speed' | 'animation' | 'mask' | 'effects' | 'adjust';
@@ -172,7 +177,7 @@ function InspectorSection({
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
-    <div className="zrjd-insp-group">
+    <div className="zrjd-insp-group" data-open={open ? 'true' : 'false'}>
       <div className="zrjd-insp-section-head">
         <button
           type="button"
@@ -183,7 +188,7 @@ function InspectorSection({
           <span className="zrjd-insp-section-title">{title}</span>
           {badge && <span className="zrjd-badge">{badge}</span>}
           <span className="zrjd-insp-section-chevron" aria-hidden="true">
-            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            <ChevronDown size={13} />
           </span>
         </button>
         {onReset && (
@@ -200,7 +205,16 @@ function InspectorSection({
           </button>
         )}
       </div>
-      {open && <div className="zrjd-insp-section-body">{children}</div>}
+      <div
+        className="zrjd-insp-section-collapse"
+        data-open={open ? 'true' : 'false'}
+        aria-hidden={!open}
+        inert={!open ? true : undefined}
+      >
+        <div className="zrjd-insp-section-inner">
+          <div className="zrjd-insp-section-body">{children}</div>
+        </div>
+      </div>
     </div>
   );
 }
@@ -210,6 +224,7 @@ export interface InspectorPanelProps {
   selectedItem: TimelineItem | null;
   selectedItems?: TimelineItem[];
   playheadFrame?: number;
+  playheadFrameRef?: MutableRefObject<number>;
   getPlayheadFrame?: () => number;
   disabled: boolean;
   decodeBaseUrl?: string;
@@ -251,9 +266,9 @@ export interface InspectorPanelProps {
   selectedSubTarget?: ActiveSubSelection | null;
   onSelectSubTarget?: (target: ActiveSubSelection | null) => void;
   selectedCueId?: string | null;
-  onSelectCue?: (cueId: string | null) => void;
+  onSelectCue?: (cueId: string | null, opts?: { fromPlaybackFollow?: boolean }) => void;
   isPlaying?: boolean;
-  onUpdateCaptions?: (args: Record<string, unknown>) => Promise<boolean | void>;
+  onUpdateCaptions?: (args: Record<string, unknown>) => Promise<UpdateCaptionsResult>;
   onOpenTranscriptWorkspace?: () => void;
   onOpenEffectsLibrary?: () => void;
   drawerMode?: boolean;
@@ -266,6 +281,7 @@ export const InspectorPanel = memo(function InspectorPanel({
   selectedItem,
   selectedItems,
   playheadFrame,
+  playheadFrameRef,
   getPlayheadFrame,
   disabled,
   decodeBaseUrl,
@@ -322,15 +338,11 @@ export const InspectorPanel = memo(function InspectorPanel({
   const [captionInspectorTab, setCaptionInspectorTab] = useState<'list' | 'style'>('list');
   const [captionSearch, setCaptionSearch] = useState('');
   const [captionTrackOverride, setCaptionTrackOverride] = useState<TrackId | null>(null);
-  const [captionFontPickerOpen, setCaptionFontPickerOpen] = useState(false);
   const [draftStartFrame, setDraftStartFrame] = useState('');
   const [draftDuration, setDraftDuration] = useState('');
   const [saveStyleOpen, setSaveStyleOpen] = useState(false);
   const [saveStyleName, setSaveStyleName] = useState('');
   const [targetSecDraft, setTargetSecDraft] = useState('');
-  const [fontPickerTarget, setFontPickerTarget] = useState<
-    'text' | 'captions' | 'explainer' | 'explainer-batch' | null
-  >(null);
   const [openCurveProp, setOpenCurveProp] = useState<KeyframeProp | null>(null);
   const [normalizingLoudness, setNormalizingLoudness] = useState(false);
   const [watermarkTextDraft, setWatermarkTextDraft] = useState('');
@@ -671,6 +683,7 @@ export const InspectorPanel = memo(function InspectorPanel({
     const capOverride = activeCaps?.styleOverride ?? {};
     const capLayout = activeCaps?.layout ?? {};
     const capFontFamily = capOverride.fontFamily || baseCapStyle.fontFamily;
+    const capFontWeight = normalizeFontWeight(capOverride.fontWeight ?? baseCapStyle.fontWeight, 400);
     const rawCapFontSize = capOverride.fontSize ?? baseCapStyle.fontSize ?? 0.04;
     const capFontRatio =
       rawCapFontSize > 2 ? rawCapFontSize / Math.max(1, timeline.height || 1080) : rawCapFontSize;
@@ -751,13 +764,12 @@ export const InspectorPanel = memo(function InspectorPanel({
       Math.abs((capLayout.opacity ?? 1) - 1) > 1e-3;
 
     return (
-      <>
-        <aside
-          className="zrjd-panel zrjd-inspector"
-          data-inspector-drawer={drawerMode ? 'true' : 'false'}
-          data-drawer-open={drawerMode ? (drawerOpen ? 'true' : 'false') : 'true'}
-          aria-hidden={drawerMode && !drawerOpen ? true : undefined}
-        >
+      <aside
+        className="zrjd-panel zrjd-inspector"
+        data-inspector-drawer={drawerMode ? 'true' : 'false'}
+        data-drawer-open={drawerMode ? (drawerOpen ? 'true' : 'false') : 'true'}
+        aria-hidden={drawerMode && !drawerOpen ? true : undefined}
+      >
           <div className="zrjd-inspector-header">
             <div className="zrjd-inspector-header-top">
               <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -824,6 +836,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                   onChangeTrackId={setCaptionTrackOverride}
                   searchQuery={captionSearch}
                   playheadFrame={playheadFrame ?? 0}
+                  playheadFrameRef={playheadFrameRef}
                   isPlaying={isPlaying}
                   disabled={disabled}
                   selectedCueId={selectedCueId}
@@ -859,19 +872,34 @@ export const InspectorPanel = memo(function InspectorPanel({
                   </label>
                   <div className="zrjd-field">
                     <span>{tt('字幕字体', 'Caption Font')}</span>
-                    <button
-                      type="button"
-                      className="zrjd-btn zrjd-btn-sm"
-                      style={{ justifyContent: 'space-between', width: '100%' }}
+                    <FontPickerDropdown
+                      aria-label={tt('字幕字体', 'Caption Font')}
+                      value={capFontFamily}
+                      fontAssetId={capOverride.fontAssetId ?? null}
+                      placeholder={tt('选择字幕字体', 'Choose Caption Font')}
+                      previewWeight={capFontWeight}
                       disabled={capControlsDisabled}
-                      onClick={() => setCaptionFontPickerOpen(true)}
-                    >
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {capFontFamily || tt('选择字幕字体', 'Choose Caption Font')}
-                      </span>
-                      <Type size={13} />
-                    </button>
+                      decodeBaseUrl={decodeBaseUrl}
+                      decodeToken={decodeToken}
+                      onSelect={(choice) =>
+                        commitCaptionStyle({
+                          fontFamily: choice.fontFamily,
+                          fontAssetId: choice.fontAssetId ?? null,
+                          fontWeight: resolveFontWeightForSelection(choice, capFontWeight),
+                        })
+                      }
+                    />
                   </div>
+                  <label className="zrjd-field">
+                    <span>{tt('字重', 'Font Weight')}</span>
+                    <PillSelect
+                      disabled={capControlsDisabled}
+                      value={String(capFontWeight)}
+                      aria-label={tt('字重', 'Font Weight')}
+                      options={buildFontWeightSelectOptions(capFontWeight, locale)}
+                      onChange={(val) => commitCaptionStyle({ fontWeight: Number(val) })}
+                    />
+                  </label>
                   {captionScalarRow(
                     tt('字号', 'Font Size'),
                     capFontScale,
@@ -1019,23 +1047,6 @@ export const InspectorPanel = memo(function InspectorPanel({
             )}
           </div>
         </aside>
-
-        <FontPickerModal
-          open={captionFontPickerOpen}
-          value={capFontFamily}
-          fontAssetId={capOverride.fontAssetId ?? null}
-          decodeBaseUrl={decodeBaseUrl}
-          decodeToken={decodeToken}
-          onSelect={(choice) => {
-            commitCaptionStyle({
-              fontFamily: choice.fontFamily,
-              fontAssetId: choice.fontAssetId ?? null,
-            });
-            setCaptionFontPickerOpen(false);
-          }}
-          onClose={() => setCaptionFontPickerOpen(false)}
-        />
-      </>
     );
   }
 
@@ -1417,6 +1428,10 @@ export const InspectorPanel = memo(function InspectorPanel({
   const capStyleDef = capData ? captionStyleFor(capData.template) : null;
   const capRatio = capData?.styleOverride?.fontSize ?? capStyleDef?.fontSize ?? 0.04;
   const capScale = captionRatioToScale(capRatio);
+  const capClipFontWeight = normalizeFontWeight(
+    capData?.styleOverride?.fontWeight ?? capStyleDef?.fontWeight,
+    400,
+  );
 
   const audioTrackIds = timeline.trackOrder.filter(
     (tid) => timeline.tracks[tid]?.kind === 'audio' || tid.startsWith('A'),
@@ -1557,33 +1572,6 @@ export const InspectorPanel = memo(function InspectorPanel({
     for (const it of targets) {
       await onUpdateItemProps(it.id, propsPatch);
     }
-  };
-
-  const handleFontSelected = (choice: FontSelectionResult) => {
-    if (!primaryItem) return;
-    if (fontPickerTarget === 'text' || fontPickerTarget === 'explainer') {
-      void commitPropsPatch({
-        fontFamily: choice.fontFamily,
-        ...(choice.fontAssetId ? { fontAssetId: choice.fontAssetId } : { fontAssetId: undefined }),
-      });
-    } else if (fontPickerTarget === 'explainer-batch') {
-      void commitExplainerBatchProps({
-        fontFamily: choice.fontFamily,
-        ...(choice.fontAssetId ? { fontAssetId: choice.fontAssetId } : { fontAssetId: undefined }),
-      });
-    } else if (fontPickerTarget === 'captions' && capData) {
-      void onUpdateItemProps(primaryItem.id, {
-        captions: {
-          ...capData,
-          styleOverride: {
-            ...(capData.styleOverride ?? {}),
-            fontFamily: choice.fontFamily,
-            ...(choice.fontAssetId ? { fontAssetId: choice.fontAssetId } : {}),
-          },
-        },
-      });
-    }
-    setFontPickerTarget(null);
   };
 
   const renderBasicTransformSection = () => (
@@ -1849,7 +1837,8 @@ export const InspectorPanel = memo(function InspectorPanel({
       props.align === 'left' || props.align === 'right' || props.align === 'center'
         ? props.align
         : 'center';
-    const isBold = Number(props.fontWeight ?? 700) >= 700;
+    const textFontWeight = normalizeFontWeight(props.fontWeight, 400);
+    const isBold = textFontWeight >= 700;
     const isItalic = props.fontStyle === 'italic';
     const isUnderline = props.textDecoration === 'underline';
     const strokeW = Number(props.strokeWidth ?? 0);
@@ -1867,7 +1856,7 @@ export const InspectorPanel = memo(function InspectorPanel({
             fontSize: TEXT_DESIGN_PX_DEFAULT,
             color: '#ffffff',
             align: 'center',
-            fontWeight: 700,
+            fontWeight: 400,
             fontStyle: 'normal',
             textDecoration: 'none',
             letterSpacing: 0,
@@ -1930,19 +1919,36 @@ export const InspectorPanel = memo(function InspectorPanel({
 
         <div className="zrjd-field">
           <span>{tt('字体样式', 'Font Family')}</span>
-          <button
-            type="button"
-            className="zrjd-btn zrjd-btn-sm"
-            style={{ justifyContent: 'space-between', width: '100%' }}
+          <FontPickerDropdown
+            aria-label={tt('字体样式', 'Font Family')}
+            value={typeof props.fontFamily === 'string' ? props.fontFamily : ''}
+            fontAssetId={typeof props.fontAssetId === 'string' ? props.fontAssetId : null}
+            placeholder={tt('默认字体', 'Default Font')}
+            sampleText={typeof props.text === 'string' ? props.text : undefined}
+            previewWeight={textFontWeight}
             disabled={controlsDisabled}
-            onClick={() => setFontPickerTarget('text')}
-          >
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {String(props.fontFamily ?? tt('默认字体（点击切换）', 'Default Font (Choose…)'))}
-            </span>
-            <Type size={13} />
-          </button>
+            decodeBaseUrl={decodeBaseUrl}
+            decodeToken={decodeToken}
+            onSelect={(choice) =>
+              void commitPropsPatch({
+                fontFamily: choice.fontFamily,
+                fontAssetId: choice.fontAssetId ?? undefined,
+                fontWeight: resolveFontWeightForSelection(choice, textFontWeight),
+              })
+            }
+          />
         </div>
+
+        <label className="zrjd-field">
+          <span>{tt('字重', 'Font Weight')}</span>
+          <PillSelect
+            disabled={controlsDisabled}
+            value={String(textFontWeight)}
+            aria-label={tt('字重', 'Font Weight')}
+            options={buildFontWeightSelectOptions(textFontWeight, locale)}
+            onChange={(val) => void commitPropsPatch({ fontWeight: Number(val) })}
+          />
+        </label>
 
         {scalarRow(
           tt('字号', 'Font Size'),
@@ -2243,21 +2249,50 @@ export const InspectorPanel = memo(function InspectorPanel({
         <InspectorSection title={tt('字幕字体与字号', 'Caption Font & Size')}>
           <div className="zrjd-field">
             <span>{tt('字幕字体', 'Caption Font')}</span>
-            <button
-              type="button"
-              className="zrjd-btn zrjd-btn-sm"
-              style={{ justifyContent: 'space-between', width: '100%' }}
+            <FontPickerDropdown
+              aria-label={tt('字幕字体', 'Caption Font')}
+              value={capData.styleOverride?.fontFamily || capStyleDef?.fontFamily || ''}
+              fontAssetId={capData.styleOverride?.fontAssetId ?? null}
+              placeholder={tt('选择字幕字体', 'Choose Caption Font')}
+              previewWeight={capClipFontWeight}
               disabled={controlsDisabled}
-              onClick={() => setFontPickerTarget('captions')}
-            >
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {capData.styleOverride?.fontFamily ||
-                  capStyleDef?.fontFamily ||
-                  tt('选择字幕字体', 'Choose Caption Font')}
-              </span>
-              <Type size={13} />
-            </button>
+              decodeBaseUrl={decodeBaseUrl}
+              decodeToken={decodeToken}
+              onSelect={(choice) =>
+                void onUpdateItemProps(primaryItem.id, {
+                  captions: {
+                    ...capData,
+                    styleOverride: {
+                      ...(capData.styleOverride ?? {}),
+                      fontFamily: choice.fontFamily,
+                      fontAssetId: choice.fontAssetId ?? undefined,
+                      fontWeight: resolveFontWeightForSelection(choice, capClipFontWeight),
+                    },
+                  },
+                })
+              }
+            />
           </div>
+          <label className="zrjd-field">
+            <span>{tt('字重', 'Font Weight')}</span>
+            <PillSelect
+              disabled={controlsDisabled}
+              value={String(capClipFontWeight)}
+              aria-label={tt('字重', 'Font Weight')}
+              options={buildFontWeightSelectOptions(capClipFontWeight, locale)}
+              onChange={(val) =>
+                void onUpdateItemProps(primaryItem.id, {
+                  captions: {
+                    ...capData,
+                    styleOverride: {
+                      ...(capData.styleOverride ?? {}),
+                      fontWeight: Number(val),
+                    },
+                  },
+                })
+              }
+            />
+          </label>
           {scalarRow(
             tt('字号', 'Font Size'),
             capScale,
@@ -2624,19 +2659,21 @@ export const InspectorPanel = memo(function InspectorPanel({
 
             <div className="zrjd-field">
               <span>{tt('统一字体', 'Unified Font Family')}</span>
-              <button
-                type="button"
-                className="zrjd-btn zrjd-btn-sm"
+              <FontPickerDropdown
+                aria-label={tt('统一字体', 'Unified Font Family')}
                 data-batch-explainer-font="true"
-                style={{ justifyContent: 'space-between', width: '100%' }}
+                value={curFont}
+                fontAssetId={typeof refProps.fontAssetId === 'string' ? refProps.fontAssetId : null}
                 disabled={controlsDisabled}
-                onClick={() => setFontPickerTarget('explainer-batch')}
-              >
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {curFont}
-                </span>
-                <Type size={13} />
-              </button>
+                decodeBaseUrl={decodeBaseUrl}
+                decodeToken={decodeToken}
+                onSelect={(choice) =>
+                  void commitExplainerBatchProps({
+                    fontFamily: choice.fontFamily,
+                    fontAssetId: choice.fontAssetId ?? undefined,
+                  })
+                }
+              />
             </div>
 
             <button
@@ -2754,18 +2791,20 @@ export const InspectorPanel = memo(function InspectorPanel({
           </div>
           <div className="zrjd-field">
             <span>{tt('字体样式', 'Font Family')}</span>
-            <button
-              type="button"
-              className="zrjd-btn zrjd-btn-sm"
-              style={{ justifyContent: 'space-between', width: '100%' }}
+            <FontPickerDropdown
+              aria-label={tt('字体样式', 'Font Family')}
+              value={String(props.fontFamily ?? 'Noto Sans SC')}
+              fontAssetId={typeof props.fontAssetId === 'string' ? props.fontAssetId : null}
               disabled={controlsDisabled}
-              onClick={() => setFontPickerTarget('explainer')}
-            >
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {String(props.fontFamily ?? 'Noto Sans SC')}
-              </span>
-              <Type size={13} />
-            </button>
+              decodeBaseUrl={decodeBaseUrl}
+              decodeToken={decodeToken}
+              onSelect={(choice) =>
+                void commitPropsPatch({
+                  fontFamily: choice.fontFamily,
+                  fontAssetId: choice.fontAssetId ?? undefined,
+                })
+              }
+            />
           </div>
         </InspectorSection>
       )}
@@ -2853,15 +2892,7 @@ export const InspectorPanel = memo(function InspectorPanel({
       return (
         <div
           key={`${outgoingId}->${incomingId}`}
-          style={{
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 6,
-            padding: '6px 8px',
-            borderRadius: 8,
-            background: 'var(--cc-inset, #141519)',
-            border: '1px solid var(--border-subtle)',
-          }}
+          className="zrjd-insp-card-box"
         >
           <label className="zrjd-field">
             <span>{label}</span>
@@ -3863,7 +3894,6 @@ export const InspectorPanel = memo(function InspectorPanel({
   );
 
   return (
-    <>
       <aside
         className="zrjd-panel zrjd-inspector"
         data-inspector-drawer={drawerMode ? 'true' : 'false'}
@@ -3994,33 +4024,5 @@ export const InspectorPanel = memo(function InspectorPanel({
           </SlideTabPanel>
         </div>
       </aside>
-
-      <FontPickerModal
-        open={fontPickerTarget !== null}
-        value={
-          fontPickerTarget === 'captions'
-            ? capData?.styleOverride?.fontFamily ?? capStyleDef?.fontFamily
-            : typeof props.fontFamily === 'string'
-              ? props.fontFamily
-              : undefined
-        }
-        fontAssetId={
-          fontPickerTarget === 'captions'
-            ? capData?.styleOverride?.fontAssetId ?? null
-            : typeof props.fontAssetId === 'string'
-              ? props.fontAssetId
-              : null
-        }
-        sampleText={
-          fontPickerTarget === 'text' && typeof props.text === 'string'
-            ? props.text
-            : undefined
-        }
-        decodeBaseUrl={decodeBaseUrl}
-        decodeToken={decodeToken}
-        onSelect={handleFontSelected}
-        onClose={() => setFontPickerTarget(null)}
-      />
-    </>
   );
 });

@@ -53,11 +53,15 @@ import { planFrame } from '../../renderer/planFrame';
 import { computeFitRect } from '../../renderer/transform25d';
 import { createUnifiedCompositor, type UnifiedCompositor } from '../../renderer/UnifiedCompositor';
 import { PillSelect } from './ui/PillSelect';
+import { SegmentedTabsContainer } from './ui/SegmentedTabs';
 import { AudioPlaybackEngine } from '../audio/AudioPlaybackEngine';
 import { useT } from '../i18n/locale';
 import { BrowserLayerTextureProvider } from '../renderer/BrowserLayerTextureProvider';
 import { isPlaybackBusy, setPlaybackActivity } from '../renderer/playbackActivity';
-import { PreviewPrefetchController } from '../renderer/PreviewPrefetchController';
+import {
+  computeShuttleFrameStride,
+  PreviewPrefetchController,
+} from '../renderer/PreviewPrefetchController';
 import { RendererVideoPool, type PreviewQualityTier } from '../renderer/RendererVideoPool';
 import { isEditableTarget, isMacPlatform } from '../shortcuts';
 import type { ActiveSubSelection, RuntimeConfig } from '../types';
@@ -231,7 +235,8 @@ export interface PreviewCanvasProps {
   project: ProjectDoc;
   timeline: TimelineDoc;
   playheadFrame: number;
-  seekEvent: { frame: number; seq: number } | null;
+  playheadFrameRef?: React.MutableRefObject<number>;
+  seekEvent: { frame: number; seq: number; audioSynced?: boolean } | null;
   totalFrames: number;
   isPlaying: boolean;
   runtimeConfig: RuntimeConfig | null;
@@ -278,6 +283,7 @@ export function PreviewCanvas({
   project,
   timeline,
   playheadFrame,
+  playheadFrameRef: externalPlayheadFrameRef,
   seekEvent,
   totalFrames,
   isPlaying,
@@ -387,9 +393,18 @@ export function PreviewCanvas({
   isPlayingRef.current = isPlaying;
   const shuttleSpeedRef = useRef(shuttleSpeed);
   shuttleSpeedRef.current = shuttleSpeed;
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+  const smokeModeRef = useRef(smokeMode);
+  smokeModeRef.current = smokeMode;
+  const lastHandledSeekSeqRef = useRef<number>(seekEvent?.seq ?? 0);
   const smokeReportedRef = useRef(false);
-  const playheadFrameRef = useRef(playheadFrame);
-  playheadFrameRef.current = playheadFrame;
+  const localPlayheadFrameRef = useRef(playheadFrame);
+  localPlayheadFrameRef.current = playheadFrame;
+  const getLatestPlayheadFrame = () =>
+    externalPlayheadFrameRef ? externalPlayheadFrameRef.current : localPlayheadFrameRef.current;
+  const totalFramesRef = useRef(totalFrames);
+  totalFramesRef.current = totalFrames;
 
   const effectiveSelectedId =
     selectedItemId !== undefined ? selectedItemId : internalSelectedId;
@@ -465,16 +480,18 @@ export function PreviewCanvas({
   const liveTimeline = liveProject.timelines[timeline.id] ?? timeline;
   const liveProjectRef = useRef(liveProject);
   liveProjectRef.current = liveProject;
+  const liveTimelineRef = useRef(liveTimeline);
+  liveTimelineRef.current = liveTimeline;
   const liveTimelineIdRef = useRef(liveTimeline.id);
   liveTimelineIdRef.current = liveTimeline.id;
 
   // Close inline text editor and overlap menu when playback starts, timeline changes, or playhead moves
   useEffect(() => {
-    if (isPlaying) {
+    if (isPlaying || shuttleSpeed !== 0) {
       setInlineTarget(null);
       setOverlapMenu(null);
     }
-  }, [isPlaying]);
+  }, [isPlaying, shuttleSpeed]);
 
   useEffect(() => {
     setInlineTarget((prev) => (prev ? null : prev));
@@ -691,7 +708,10 @@ export function PreviewCanvas({
         }
         if (!smokeMode) {
           if (isPlayingRef.current || shuttleSpeedRef.current !== 0) {
-            prefetchControllerRef.current?.onPlaybackFrameRendered(doc, tlId, frame);
+            if (!pendingRenderRef.current) {
+              const activeSpeed = shuttleSpeedRef.current !== 0 ? shuttleSpeedRef.current : 1;
+              prefetchControllerRef.current?.onPlaybackFrameRendered(doc, tlId, frame, activeSpeed);
+            }
           } else {
             prefetchControllerRef.current?.onPausedFrame(doc, tlId, frame);
           }
@@ -705,6 +725,15 @@ export function PreviewCanvas({
         if (next) {
           pendingRenderRef.current = null;
           pumpRender(next.project, next.timelineId, next.frame);
+          if (!smokeMode && (isPlayingRef.current || shuttleSpeedRef.current !== 0)) {
+            const activeSpeed = shuttleSpeedRef.current !== 0 ? shuttleSpeedRef.current : 1;
+            prefetchControllerRef.current?.onPlaybackFrameInFlight(
+              next.project,
+              next.timelineId,
+              next.frame,
+              activeSpeed,
+            );
+          }
         } else {
           resolveRenderWaiters();
         }
@@ -754,64 +783,30 @@ export function PreviewCanvas({
     prefetchControllerRef.current?.onTimelineChanged();
   }, [liveTimeline.id]);
 
-  // Render whenever frame/liveProject/timeline updates
+  // Sync external timeline ruler / keyboard seeks BEFORE pumpRender so stale prefetches
+  // are aborted before the new target frame is rendered and its lookahead is queued.
   useEffect(() => {
-    if (!compositorReady || smokeMode) return;
-    pumpRender(liveProject, liveTimeline.id, playheadFrame);
-  }, [compositorReady, smokeMode, liveProject, liveTimeline.id, playheadFrame]);
-
-  // Sync preview quality tier (smooth proxy vs original) and re-render current frame
-  useEffect(() => {
-    const pool = videoPoolRef.current;
-    if (!pool) return;
-    pool.setQualityMode(effectiveQualityMode);
-    if (compositorReady && !smokeMode) {
-      pumpRender(liveProjectRef.current, liveTimelineIdRef.current, playheadFrameRef.current);
-    }
-  }, [effectiveQualityMode, compositorReady, smokeMode]);
-
-  // Evict decoded cache & refresh frame when a background proxy finishes generating
-  useEffect(() => {
-    const unsub = window.zrjdApi?.onProxyUpdated?.((ev) => {
-      if (!ev?.assetId) return;
-      videoPoolRef.current?.evictAsset(ev.assetId);
-      if (ev.status === 'ready' && compositorReady && !smokeMode) {
-        pumpRender(liveProjectRef.current, liveTimelineIdRef.current, playheadFrameRef.current);
+    if (!seekEvent || seekEvent.seq === lastHandledSeekSeqRef.current) return;
+    lastHandledSeekSeqRef.current = seekEvent.seq;
+    const curShuttleSpeed = shuttleSpeedRef.current;
+    const curIsPlaying = isPlayingRef.current;
+    const curTimeline = liveTimelineRef.current;
+    prefetchControllerRef.current?.onSeek();
+    if (curIsPlaying || curShuttleSpeed !== 0 || audioRef.current?.isShuttlePlaying()) {
+      if (!seekEvent.audioSynced) {
+        audioRef.current?.seek(seekEvent.frame / Math.max(1, curTimeline.fps));
       }
-    });
-    return () => {
-      unsub?.();
-    };
-  }, [compositorReady, smokeMode]);
-
-  // Coordinate playback activity so ProxyManager & ClipMediaLayers yield smoothly during playback
-  useEffect(() => {
-    setPlaybackActivity({ playing: isPlaying });
-    void window.zrjdApi?.setPlaybackBusy?.(isPlaying || isPlaybackBusy()).catch(() => {});
-    return () => {
-      setPlaybackActivity({ playing: false });
-    };
-  }, [isPlaying]);
-
-  // Sync external timeline ruler / keyboard seeks to AudioPlaybackEngine
-  useEffect(() => {
-    if (!seekEvent) return;
-    if (shuttleSpeed === 0) {
-      prefetchControllerRef.current?.onSeek();
-    }
-    if (isPlaying || shuttleSpeed !== 0 || audioRef.current?.isShuttlePlaying()) {
-      audioRef.current?.seek(seekEvent.frame / Math.max(1, timeline.fps));
       return;
     }
-    if (muted || smokeMode) return;
+    if (mutedRef.current || smokeModeRef.current) return;
     const f = seekEvent.frame;
     let maxGain = 0;
-    const anySolo = Object.values(liveTimeline.tracks).some((t) => t?.soloed === true);
-    for (const item of Object.values(liveTimeline.items)) {
+    const anySolo = Object.values(curTimeline.tracks).some((t) => t?.soloed === true);
+    for (const item of Object.values(curTimeline.items)) {
       if (item.disabled === true || item.pictureDisabled === true) continue;
       if (item.kind !== 'audio' && !(item.kind === 'video' && !item.audioDetached)) continue;
       if (f < item.startFrame || f >= item.startFrame + item.durationInFrames) continue;
-      const trk = liveTimeline.tracks[item.track];
+      const trk = curTimeline.tracks[item.track];
       if (trk?.hidden || trk?.muted) continue;
       if (anySolo && !trk?.soloed) continue;
       const vol = Math.max(0, Math.min(2, item.volume ?? 1));
@@ -821,44 +816,146 @@ export function PreviewCanvas({
       const db = Math.max(-42, Math.min(-2, -16 + 20 * Math.log10(maxGain)));
       audioRef.current?.triggerScrubBurstLevels(db, db, 160);
     }
-  }, [seekEvent?.seq, isPlaying, shuttleSpeed, muted, smokeMode, timeline.fps, liveTimeline]);
+  }, [seekEvent]);
+
+  // Render whenever frame/liveProject/timeline updates
+  useEffect(() => {
+    if (!compositorReady || smokeMode) return;
+    const active = activeRenderTargetRef.current;
+    const pending = pendingRenderRef.current;
+    const last = lastRenderedRef.current;
+    if (
+      (active &&
+        active.project === liveProject &&
+        active.timelineId === liveTimeline.id &&
+        active.frame === playheadFrame) ||
+      (pending &&
+        pending.project === liveProject &&
+        pending.timelineId === liveTimeline.id &&
+        pending.frame === playheadFrame) ||
+      (!renderInFlightRef.current &&
+        !pendingRenderRef.current &&
+        last &&
+        last.project === liveProject &&
+        last.timelineId === liveTimeline.id &&
+        last.frame === playheadFrame)
+    ) {
+      return;
+    }
+    pumpRender(liveProject, liveTimeline.id, playheadFrame);
+  }, [compositorReady, smokeMode, liveProject, liveTimeline.id, playheadFrame]);
+
+  // Sync preview quality tier (smooth proxy vs original) and re-render current frame
+  useEffect(() => {
+    const pool = videoPoolRef.current;
+    if (!pool) return;
+    pool.setQualityMode(effectiveQualityMode);
+    if (compositorReady && !smokeMode) {
+      pumpRender(liveProjectRef.current, liveTimelineIdRef.current, getLatestPlayheadFrame());
+    }
+  }, [effectiveQualityMode, compositorReady, smokeMode]);
+
+  // Evict decoded cache & refresh frame when a background proxy finishes generating
+  useEffect(() => {
+    const unsub = window.zrjdApi?.onProxyUpdated?.((ev) => {
+      if (!ev?.assetId) return;
+      videoPoolRef.current?.evictAsset(ev.assetId);
+      if (ev.status === 'ready' && compositorReady && !smokeMode) {
+        pumpRender(liveProjectRef.current, liveTimelineIdRef.current, getLatestPlayheadFrame());
+      }
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [compositorReady, smokeMode]);
+
+  // Coordinate playback activity so ProxyManager & ClipMediaLayers yield smoothly during playback & shuttle
+  const activePlaying = isPlaying || shuttleSpeed !== 0;
+  useEffect(() => {
+    setPlaybackActivity({ playing: activePlaying });
+    void window.zrjdApi?.setPlaybackBusy?.(activePlaying || isPlaybackBusy()).catch(() => {});
+    return () => {
+      setPlaybackActivity({ playing: false });
+    };
+  }, [activePlaying]);
+
+  // Prime stride-aligned prefetch & GPU decode stride hint immediately on shuttle start/speed-change
+  // (parallel with audio WSOLA) and settle paused prefetch cleanly when exiting shuttle playback.
+  const prevShuttleSpeedRef = useRef(shuttleSpeed);
+  useEffect(() => {
+    const prev = prevShuttleSpeedRef.current;
+    prevShuttleSpeedRef.current = shuttleSpeed;
+    const activeStride =
+      shuttleSpeed !== 0 && shuttleSpeed !== 1
+        ? computeShuttleFrameStride(liveTimelineRef.current.fps, shuttleSpeed)
+        : 1;
+    videoPoolRef.current?.setPlaybackStrideHint(activeStride);
+    if (shuttleSpeed !== 0 && shuttleSpeed !== 1 && compositorReadyRef.current && !smokeMode) {
+      prefetchControllerRef.current?.onPlaybackFrameRendered(
+        liveProjectRef.current,
+        liveTimelineIdRef.current,
+        getLatestPlayheadFrame(),
+        shuttleSpeed,
+      );
+      return;
+    }
+    if (prev !== 0 && shuttleSpeed === 0 && !isPlaying) {
+      prefetchControllerRef.current?.onPause();
+      if (compositorReadyRef.current && !smokeMode) {
+        prefetchControllerRef.current?.onPausedFrame(
+          liveProjectRef.current,
+          liveTimelineIdRef.current,
+          getLatestPlayheadFrame(),
+        );
+      }
+    }
+  }, [shuttleSpeed, isPlaying, smokeMode, liveTimeline.fps]);
 
   // Playback RAF loop synced to AudioPlaybackEngine master clock (two-phase startup: <=250ms initial video warm-up before audio.play)
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
     if (!isPlaying) {
-      prefetchControllerRef.current?.onPause();
-      audio.pause();
-      if (compositorReadyRef.current && !smokeMode) {
-        prefetchControllerRef.current?.onPausedFrame(
-          liveProjectRef.current,
-          liveTimelineIdRef.current,
-          playheadFrameRef.current,
-        );
+      if (shuttleSpeedRef.current === 0) {
+        prefetchControllerRef.current?.onPause();
+        audio.pause();
+        if (compositorReadyRef.current && !smokeMode) {
+          prefetchControllerRef.current?.onPausedFrame(
+            liveProjectRef.current,
+            liveTimelineIdRef.current,
+            getLatestPlayheadFrame(),
+          );
+        }
+      } else if (!audio.isShuttlePlaying()) {
+        audio.pause();
       }
       return;
     }
 
     const fps = Math.max(1, timeline.fps);
-    const maxFrame = Math.max(0, totalFrames - 1);
-    let startFrame = playheadFrameRef.current;
-    if (startFrame >= maxFrame && maxFrame > 0) {
+    const initMaxFrame = Math.max(0, totalFramesRef.current - 1);
+    let startFrame = getLatestPlayheadFrame();
+    if (startFrame >= initMaxFrame && initMaxFrame > 0) {
       startFrame = 0;
       onPlayheadChange(0);
     }
-    const startSec = startFrame / fps;
     let rafId = 0;
     let cancelled = false;
 
     void runTwoPhasePlayStartup({
       awaitInitialFrame: () =>
         ensureInitialFrameReady(liveProjectRef.current, liveTimelineIdRef.current, startFrame),
-      startAudio: () => audio.play(startSec),
+      startAudio: () => {
+        const curMax = Math.max(0, totalFramesRef.current - 1);
+        const latestFrame = Math.max(0, Math.min(curMax, getLatestPlayheadFrame()));
+        return audio.play(latestFrame / fps);
+      },
       isCancelled: () => cancelled,
       timeoutMs: STARTUP_VIDEO_WARMUP_TIMEOUT_MS,
     }).then((started) => {
       if (!started || cancelled) return;
+      let lastTickFrame = getLatestPlayheadFrame();
+      let lastSeenSeekSeq = lastHandledSeekSeqRef.current;
       const tick = () => {
         if (cancelled) return;
         audio.tick();
@@ -866,17 +963,31 @@ export function PreviewCanvas({
           onPlayingChange(false);
           return;
         }
+        if (lastHandledSeekSeqRef.current !== lastSeenSeekSeq) {
+          lastSeenSeekSeq = lastHandledSeekSeqRef.current;
+          lastTickFrame = -1;
+        }
+        const curMaxFrame = Math.max(0, totalFramesRef.current - 1);
         if (!audio.isClockAnchored()) {
           const sec = audio.getCurrentTimeSec();
-          const heldFrame = Math.min(maxFrame, Math.round(sec * fps));
-          onPlayheadChange(heldFrame);
+          const heldFrame = Math.min(curMaxFrame, Math.round(sec * fps));
+          if (heldFrame !== lastTickFrame) {
+            lastTickFrame = heldFrame;
+            onPlayheadChange(heldFrame);
+          }
           rafId = requestAnimationFrame(tick);
           return;
         }
         const sec = audio.getCurrentTimeSec();
-        const nextFrame = Math.min(maxFrame, Math.round(sec * fps));
-        onPlayheadChange(nextFrame);
-        if (nextFrame >= maxFrame) {
+        const nextFrame = Math.min(curMaxFrame, Math.round(sec * fps));
+        if (nextFrame !== lastTickFrame) {
+          lastTickFrame = nextFrame;
+          if (compositorReadyRef.current && !smokeMode) {
+            pumpRender(liveProjectRef.current, liveTimelineIdRef.current, nextFrame);
+          }
+          onPlayheadChange(nextFrame);
+        }
+        if (nextFrame >= curMaxFrame) {
           audio.pause();
           onPlayingChange(false);
           return;
@@ -892,7 +1003,7 @@ export function PreviewCanvas({
       prefetchControllerRef.current?.onPause();
       audio.pause();
     };
-  }, [isPlaying, timeline.fps, totalFrames, smokeMode]);
+  }, [isPlaying, timeline.fps, smokeMode]);
 
   // ZRJD_SMOKE=1 automated graphics render + scrub check
   useEffect(() => {
@@ -1732,8 +1843,9 @@ export function PreviewCanvas({
               <Camera size={14} />
             </button>
 
-            <div
-              className="zrjd-btn-group"
+            <SegmentedTabsContainer
+              activeKey={effectiveQualityMode}
+              className="zrjd-btn-group zrjd-preview-quality-toggle"
               role="group"
               aria-label={tt('预览画质模式', 'Preview Quality')}
               title={tt(
@@ -1749,20 +1861,9 @@ export function PreviewCanvas({
                   setInternalQualityMode('smooth');
                   onTogglePreviewQualityMode?.('smooth');
                 }}
-                style={{
-                  padding: '0 8px',
-                  fontSize: 11,
-                  borderRadius: 999,
-                  height: 24,
-                  background:
-                    effectiveQualityMode === 'smooth' ? 'var(--accent-soft)' : 'transparent',
-                  color:
-                    effectiveQualityMode === 'smooth' ? 'var(--accent)' : 'var(--text-secondary)',
-                }}
               >
                 {tt('流畅', 'Smooth')}
               </button>
-              <span className="zrjd-btn-group-divider" aria-hidden="true" />
               <button
                 type="button"
                 className="zrjd-btn zrjd-btn-sm"
@@ -1771,20 +1872,10 @@ export function PreviewCanvas({
                   setInternalQualityMode('original');
                   onTogglePreviewQualityMode?.('original');
                 }}
-                style={{
-                  padding: '0 8px',
-                  fontSize: 11,
-                  borderRadius: 999,
-                  height: 24,
-                  background:
-                    effectiveQualityMode === 'original' ? 'var(--accent-soft)' : 'transparent',
-                  color:
-                    effectiveQualityMode === 'original' ? 'var(--accent)' : 'var(--text-secondary)',
-                }}
               >
                 {tt('原片', 'Original')}
               </button>
-            </div>
+            </SegmentedTabsContainer>
 
             <div ref={meterWrapRef} style={{ position: 'relative', display: 'inline-flex' }}>
               <button

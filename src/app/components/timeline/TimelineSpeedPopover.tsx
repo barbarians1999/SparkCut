@@ -220,20 +220,12 @@ export function TimelineSpeedPopover({
       data-testid="timeline-speed-popover"
       role="dialog"
       aria-label={tt('片段变速', 'Clip Speed')}
+      className="zrjd-popover zrjd-speed-popover"
       style={{
         position: popoverOnly ? 'relative' : 'fixed',
         top: popoverOnly ? undefined : pos.top,
         left: popoverOnly ? undefined : pos.left,
         zIndex: popoverOnly ? 40 : 2150,
-        width: 268,
-        padding: 10,
-        borderRadius: 8,
-        border: '1px solid var(--cc-border-light, #3c3f4a)',
-        background: 'var(--cc-panel-alt, #24262c)',
-        boxShadow: '0 10px 28px rgba(0, 0, 0, 0.35)',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: 8,
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -255,20 +247,8 @@ export function TimelineSpeedPopover({
               type="button"
               disabled={!canSpeed}
               aria-pressed={active}
+              className={`zrjd-speed-chip${active ? ' is-active' : ''}`}
               onClick={() => applyRate(preset)}
-              style={{
-                height: 26,
-                borderRadius: 5,
-                border: `1px solid ${active ? 'var(--cc-accent, #3b9eff)' : 'var(--cc-border, #2c2e36)'}`,
-                background: active
-                  ? 'var(--cc-accent-soft, rgba(59, 158, 255, 0.14))'
-                  : 'var(--cc-inset, #141519)',
-                color: active ? 'var(--cc-accent, #3b9eff)' : 'var(--text-secondary)',
-                fontSize: 11,
-                fontWeight: active ? 600 : 500,
-                cursor: canSpeed ? 'pointer' : 'not-allowed',
-                opacity: canSpeed ? 1 : 0.45,
-              }}
             >
               {preset}×
             </button>
@@ -277,7 +257,7 @@ export function TimelineSpeedPopover({
       </div>
 
       {/* Target Seconds Input: "变速成 [xx] 秒" */}
-      <div style={{ paddingTop: 6, borderTop: '1px solid var(--cc-border, #2c2e36)' }}>
+      <div className="zrjd-speed-section">
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <span style={{ fontSize: 11, color: 'var(--text-secondary)', flexShrink: 0 }}>
             {tt('变速成', 'Target')}
@@ -334,7 +314,7 @@ export function TimelineSpeedPopover({
 
       {/* Stretch to fill gap to next clip */}
       {(timeline || onFillToNext) && (
-        <div style={{ paddingTop: 6, borderTop: '1px solid var(--cc-border, #2c2e36)' }}>
+        <div className="zrjd-speed-section">
           <button
             type="button"
             className="zrjd-btn zrjd-btn-sm"

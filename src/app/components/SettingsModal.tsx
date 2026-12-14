@@ -158,7 +158,7 @@ export function SettingsModal({
   >({});
   const [aiLoading, setAiLoading] = useState(false);
 
-  const [appVersion, setAppVersion] = useState('0.2.1');
+  const [appVersion, setAppVersion] = useState('0.2.2');
   const [repoOverrideInput, setRepoOverrideInput] = useState('');
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateDownloading, setUpdateDownloading] = useState(false);
@@ -615,7 +615,7 @@ export function SettingsModal({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <span style={{ fontSize: 12, fontWeight: 600 }}>{tt('明暗模式', 'Appearance Mode')}</span>
-                  <div className="zrjd-chip-group">
+                  <SegmentedTabsContainer activeKey={modePref} className="zrjd-chip-group zrjd-seg-chip-group">
                     {(
                       [
                         { id: 'system', label: tt('跟随系统', 'System'), icon: Monitor },
@@ -640,7 +640,7 @@ export function SettingsModal({
                         </button>
                       );
                     })}
-                  </div>
+                  </SegmentedTabsContainer>
                 </div>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -653,23 +653,10 @@ export function SettingsModal({
                         <button
                           key={item.id}
                           type="button"
+                          className={`zrjd-settings-skin-card${active ? ' is-active' : ''}`}
                           onClick={() => {
                             setFamily(item.id);
                             void persistAppSettings({ skinFamily: item.id });
-                          }}
-                          style={{
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 6,
-                            padding: 10,
-                            borderRadius: 8,
-                            textAlign: 'left',
-                            cursor: 'pointer',
-                            background: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
-                            border: active
-                              ? '1.5px solid var(--accent)'
-                              : '1px solid var(--border-subtle)',
-                            color: 'var(--text-primary)',
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -697,7 +684,7 @@ export function SettingsModal({
                     <Languages size={13} />
                     {tt('界面语言', 'Language')}
                   </span>
-                  <div className="zrjd-chip-group">
+                  <SegmentedTabsContainer activeKey={locale} className="zrjd-chip-group zrjd-seg-chip-group">
                     <button
                       type="button"
                       className={`zrjd-chip ${locale === 'zh' ? 'active' : ''}`}
@@ -718,12 +705,12 @@ export function SettingsModal({
                     >
                       English
                     </button>
-                  </div>
+                  </SegmentedTabsContainer>
                 </div>
 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <span style={{ fontSize: 12, fontWeight: 600 }}>{tt('关闭主窗口时', 'When Closing Window')}</span>
-                  <div className="zrjd-chip-group">
+                  <SegmentedTabsContainer activeKey={settings.closeBehavior ?? 'ask'} className="zrjd-chip-group zrjd-seg-chip-group">
                     {(
                       [
                         { id: 'ask', label: tt('每次询问', 'Always Ask') },
@@ -740,14 +727,14 @@ export function SettingsModal({
                         {opt.label}
                       </button>
                     ))}
-                  </div>
+                  </SegmentedTabsContainer>
                 </div>
               </div>
             )}
 
             {tab === 'shortcuts' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div className="zrjd-chip-group">
+                <SegmentedTabsContainer activeKey={preset} className="zrjd-chip-group zrjd-seg-chip-group">
                   {(
                     [
                       { id: 'jianying', label: tt('剪映方案', 'Jianying') },
@@ -764,7 +751,7 @@ export function SettingsModal({
                       {p.label}
                     </button>
                   ))}
-                </div>
+                </SegmentedTabsContainer>
                 {conflicts.length > 0 && (
                   <div className="zrjd-warn-hint">
                     {tt('当前存在 {n} 组按键冲突，建议打开快捷键窗口调整。', '{n} shortcut conflict(s) detected.', {

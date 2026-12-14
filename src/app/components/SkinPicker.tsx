@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { createPortal } from 'react-dom';
 import { Check, Languages, Monitor, Moon, Palette, Sun } from 'lucide-react';
 import { useT } from '../i18n/locale';
+import { SegmentedTabsContainer } from './ui/SegmentedTabs';
 import {
   SKIN_FAMILIES,
   type SkinModePref,
@@ -95,7 +96,8 @@ export function SkinPicker({ size = 'md' }: SkinPickerProps) {
               {tt('外观模式', 'Appearance')}
             </span>
           </div>
-          <div
+          <SegmentedTabsContainer
+            activeKey={modePref}
             role="group"
             aria-label={tt('外观模式', 'Appearance')}
             className="zrjd-skin-picker-mode-group"
@@ -121,7 +123,7 @@ export function SkinPicker({ size = 'md' }: SkinPickerProps) {
                 </button>
               );
             })}
-          </div>
+          </SegmentedTabsContainer>
         </div>
 
         <div className="zrjd-skin-picker-section">
@@ -189,7 +191,8 @@ export function SkinPicker({ size = 'md' }: SkinPickerProps) {
               {tt('界面语言', 'Language')}
             </span>
           </div>
-          <div
+          <SegmentedTabsContainer
+            activeKey={locale}
             role="group"
             aria-label={tt('界面语言', 'Language')}
             className="zrjd-skin-picker-lang-group"
@@ -220,7 +223,7 @@ export function SkinPicker({ size = 'md' }: SkinPickerProps) {
             >
               English
             </button>
-          </div>
+          </SegmentedTabsContainer>
         </div>
       </div>
     </>

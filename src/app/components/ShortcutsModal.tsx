@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Keyboard, RotateCcw, Search, X } from 'lucide-react';
 import { useT } from '../i18n/locale';
 import { PillSelect } from './ui/PillSelect';
+import { SegmentedTabsContainer } from './ui/SegmentedTabs';
 import {
   SHORTCUT_ACTIONS,
   SHORTCUT_ACTION_BY_ID,
@@ -195,7 +196,7 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
               border: '1px solid var(--border-subtle)',
             }}
           >
-            <div className="zrjd-chip-group" role="tablist" aria-label={tt('快捷键方案', 'Shortcut Presets')}>
+            <SegmentedTabsContainer activeKey={preset} className="zrjd-chip-group zrjd-seg-chip-group" role="tablist" aria-label={tt('快捷键方案', 'Shortcut Presets')}>
               {PRESET_OPTIONS.map((opt) => {
                 const selected = preset === opt.id;
                 const rawOptDesc = locale === 'en' ? opt.descEn : opt.descZh;
@@ -223,7 +224,7 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
                   </button>
                 );
               })}
-            </div>
+            </SegmentedTabsContainer>
           </div>
 
           {/* Search + Category filter row (40px uniform row tier) */}
@@ -274,7 +275,7 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
           </div>
 
           {/* Category filter pills */}
-          <div className="zrjd-chip-group" role="group" aria-label={tt('功能分类', 'Categories')}>
+          <SegmentedTabsContainer activeKey={activeCategory} className="zrjd-chip-group zrjd-seg-chip-group" role="group" aria-label={tt('功能分类', 'Categories')}>
             <button
               type="button"
               className={`zrjd-chip${activeCategory === 'all' ? ' active' : ''}`}
@@ -292,7 +293,7 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
                 {locale === 'en' ? cat.labelEn : cat.labelZh}
               </button>
             ))}
-          </div>
+          </SegmentedTabsContainer>
 
           {/* Global conflict notice */}
           {conflicts.length > 0 && (

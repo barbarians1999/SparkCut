@@ -62,6 +62,7 @@ export interface FontSearchEntry {
   sourceFilename?: string;
   fontAssetId?: string;
   weight?: number;
+  weightRange?: readonly [number, number];
   style?: 'normal' | 'italic';
   format?: 'truetype' | 'opentype' | 'woff2' | 'collection';
   importedRecord?: ImportedFontInput;
@@ -691,7 +692,9 @@ export class FontRegistry {
 
       const url = `${cleanBase}/api/fonts/${encodeURIComponent(record.id)}${querySuffix}`;
       this.registerCustomFontAsset(record.id, url, {
-        weight: String(record.weight || 400),
+        weight: record.weightRange
+          ? `${Math.round(record.weightRange[0])} ${Math.round(record.weightRange[1])}`
+          : String(record.weight || 400),
         style: record.style ?? 'normal',
         format: record.format,
       });
@@ -864,7 +867,8 @@ export class FontRegistry {
         category: 'builtin',
         aliases: [...spec.aliases, spec.importName, ...filenames],
         sourceFilename: filenames[0],
-        weight: spec.weightRange ? 400 : 400,
+        weight: 400,
+        ...(spec.weightRange ? { weightRange: spec.weightRange } : {}),
         style: 'normal',
         format: 'woff2',
       });
@@ -901,6 +905,7 @@ export class FontRegistry {
         sourceFilename: rec.sourceFilename,
         fontAssetId: rec.id,
         weight: rec.weight,
+        ...(rec.weightRange ? { weightRange: rec.weightRange } : {}),
         style: rec.style,
         format: rec.format,
         importedRecord: rec,

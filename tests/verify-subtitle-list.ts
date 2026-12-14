@@ -1,6 +1,16 @@
+import { AudioPlaybackEngine } from '../src/app/audio/AudioPlaybackEngine';
+import { captionStyleFor } from '../src/core/catalogs';
 import { createDefaultTimelineDoc, createEmptyProjectDoc } from '../src/core/schema';
+import { describeCaptionOverlayCacheState } from '../src/layers/captions';
+import { resolveTextStyle } from '../src/layers/textAndShapes';
 import { planFrame } from '../src/renderer/planFrame';
 import { applyCaptionsAction } from '../src/server/authoringHelpers';
+import {
+  buildFontWeightSelectOptions,
+  formatFontWeightShort,
+  normalizeFontWeight,
+  resolveFontWeightForSelection,
+} from '../src/app/utils/fontWeight';
 import {
   DEFAULT_SUBTITLE_WARN_CHARS,
   buildReplaceUpdates,
@@ -10,7 +20,10 @@ import {
   findActiveCueIndex,
   formatCueMs,
   frameToCueStartMs,
+  joinCueTexts,
   parseCueTimeMs,
+  planCueSplitAtCaret,
+  planCueSplitByTime,
   resolveCueSeekFrame,
   type SubtitleListCueLike,
 } from '../src/app/utils/subtitleListUtils';
@@ -121,6 +134,150 @@ function runPureUtilTests(): void {
       );
     }
   }
+
+  // planCueSplitAtCaret tests
+  const zhSplit = planCueSplitAtCaret('今天天气真好', 0, 3000, 4, 4, 33);
+  assert(
+    zhSplit.kind === 'split' &&
+      zhSplit.leftText === '今天天气' &&
+      zhSplit.rightText === '真好' &&
+      zhSplit.splitMs === 2000,
+    `zhSplit proportional: ${JSON.stringify(zhSplit)}`,
+  );
+
+  const enSplit = planCueSplitAtCaret('Hello, world!', 1000, 3000, 6, 6, 33);
+  assert(
+    enSplit.kind === 'split' && enSplit.leftText === 'Hello,' && enSplit.rightText === 'world!',
+    `enSplit trims space: ${JSON.stringify(enSplit)}`,
+  );
+
+  const rangeSplit = planCueSplitAtCaret('Hello, world!', 1000, 3000, 5, 7, 33);
+  assert(
+    rangeSplit.kind === 'split' && rangeSplit.leftText === 'Hello' && rangeSplit.rightText === 'world!',
+    `rangeSplit drops selection: ${JSON.stringify(rangeSplit)}`,
+  );
+
+  assert(
+    planCueSplitAtCaret('今天天气', 0, 2000, 0, 0, 33).kind === 'commit_only',
+    'split at caret 0 -> commit_only',
+  );
+  assert(
+    planCueSplitAtCaret('今天天气', 0, 2000, 4, 4, 33).kind === 'commit_only',
+    'split at caret end -> commit_only',
+  );
+  assert(
+    planCueSplitAtCaret('今天   ', 0, 2000, 2, 2, 33).kind === 'commit_only',
+    'split with whitespace-only right -> commit_only',
+  );
+  assert(
+    planCueSplitAtCaret('今天天气', 1000, 1050, 2, 2, 33).kind === 'too_short',
+    'split on < 2*minHalfMs cue -> too_short',
+  );
+  const clampedSplit = planCueSplitAtCaret(`a${'b'.repeat(50)}`, 1000, 1100, 1, 1, 33);
+  assert(
+    clampedSplit.kind === 'split' && clampedSplit.splitMs >= 1033 && clampedSplit.splitMs <= 1067,
+    `clampedSplit respects minHalfMs: ${JSON.stringify(clampedSplit)}`,
+  );
+
+  // joinCueTexts + round-trip tests
+  const zhJoin = joinCueTexts('今天天气', '真好');
+  assert(
+    zhJoin.mergedText === '今天天气真好' &&
+      zhJoin.joinCaretForBackward === 4 &&
+      zhJoin.joinCaretForForward === 4,
+    `zhJoin: ${JSON.stringify(zhJoin)}`,
+  );
+
+  const zhPunctJoin = joinCueTexts('长期以来，', '资产阶级');
+  assert(
+    zhPunctJoin.mergedText === '长期以来，资产阶级' &&
+      zhPunctJoin.joinCaretForBackward === 5 &&
+      zhPunctJoin.joinCaretForForward === 5,
+    `zhPunctJoin no extra space: ${JSON.stringify(zhPunctJoin)}`,
+  );
+
+  const zhDigitJoinA = joinCueTexts('一共10', '个人');
+  const zhDigitJoinB = joinCueTexts('第', '10个');
+  assert(zhDigitJoinA.mergedText === '一共10个人', 'digits + Chinese no space');
+  assert(zhDigitJoinB.mergedText === '第10个', 'Chinese + digits no space');
+
+  const enJoin = joinCueTexts('Hello', 'world');
+  assert(
+    enJoin.mergedText === 'Hello world' &&
+      enJoin.joinCaretForBackward === 6 &&
+      enJoin.joinCaretForForward === 5,
+    `enJoin: ${JSON.stringify(enJoin)}`,
+  );
+
+  // Round-trip: split at both join caret positions recovers original halves
+  const enRtBack = planCueSplitAtCaret(
+    enJoin.mergedText,
+    0,
+    4000,
+    enJoin.joinCaretForBackward,
+    enJoin.joinCaretForBackward,
+    33,
+  );
+  const enRtFwd = planCueSplitAtCaret(
+    enJoin.mergedText,
+    0,
+    4000,
+    enJoin.joinCaretForForward,
+    enJoin.joinCaretForForward,
+    33,
+  );
+  assert(
+    enRtBack.kind === 'split' &&
+      enRtBack.leftText === 'Hello' &&
+      enRtBack.rightText === 'world' &&
+      enRtFwd.kind === 'split' &&
+      enRtFwd.leftText === 'Hello' &&
+      enRtFwd.rightText === 'world',
+    'English join -> split round-trip recovers halves',
+  );
+
+  const emptyLeftJoin = joinCueTexts('   ', '只剩右边');
+  assert(
+    emptyLeftJoin.mergedText === '只剩右边' && emptyLeftJoin.joinCaretForBackward === 0,
+    'join with empty left',
+  );
+  const emptyRightJoin = joinCueTexts('只剩左边', '');
+  assert(
+    emptyRightJoin.mergedText === '只剩左边' && emptyRightJoin.joinCaretForForward === 4,
+    'join with empty right',
+  );
+
+  // planCueSplitByTime tests
+  const playheadSplit = planCueSplitByTime('一二三四五六', 1000, 4000, 2000, 33);
+  assert(
+    playheadSplit.kind === 'split' &&
+      playheadSplit.usedPlayhead === true &&
+      playheadSplit.splitMs === 2000 &&
+      playheadSplit.leftText === '一二' &&
+      playheadSplit.rightText === '三四五六',
+    `playheadSplit inside cue: ${JSON.stringify(playheadSplit)}`,
+  );
+
+  const outsideSplit = planCueSplitByTime('一二三四五六', 1000, 4000, 500, 33);
+  assert(
+    outsideSplit.kind === 'split' &&
+      outsideSplit.usedPlayhead === false &&
+      outsideSplit.splitMs === 2500 &&
+      outsideSplit.leftText === '一二三' &&
+      outsideSplit.rightText === '四五六',
+    `outsideSplit falls back to midpoint: ${JSON.stringify(outsideSplit)}`,
+  );
+
+  const edgeSplit = planCueSplitByTime('一二三四五六', 1000, 4000, 1000, 33);
+  assert(
+    edgeSplit.kind === 'split' && edgeSplit.usedPlayhead === false && edgeSplit.splitMs === 2500,
+    `edgeSplit at cue start falls back to midpoint: ${JSON.stringify(edgeSplit)}`,
+  );
+
+  assert(
+    planCueSplitByTime('一二三四五六', 1000, 1050, 1025, 33).kind === 'too_short',
+    'planCueSplitByTime short cue -> too_short',
+  );
 }
 
 function runCaptionsIntegrationTests(): void {
@@ -229,6 +386,63 @@ function runCaptionsIntegrationTests(): void {
   }).timeline;
   assert(tl.tracks.C1!.captions!.words!.length === 3, 'cue_merge restored 3 cues');
 
+  // Split with explicit leftText/rightText/splitMs (unsaved edit split)
+  const splitTargetId = tl.tracks.C1!.captions!.words![0]!.id!;
+  const explicitSplitRes = applyCaptionsAction(tl, {
+    action: 'cue_split',
+    captionTrackId: 'C1',
+    json: {
+      cueId: splitTargetId,
+      index: 0,
+      leftText: '修改后前半句，',
+      rightText: '后半句内容',
+      splitMs: 2100,
+    },
+  });
+  const splitWords = explicitSplitRes.timeline.tracks.C1!.captions!.words!;
+  assert(
+    splitWords[0]!.text === '修改后前半句，' &&
+      splitWords[0]!.end === 2100 &&
+      splitWords[1]!.text === '后半句内容' &&
+      splitWords[1]!.start === 2100,
+    'cue_split supports explicit leftText/rightText/splitMs',
+  );
+
+  // Merge without explicit mergedText preserves no-space after CJK punctuation
+  const spId0 = splitWords[0]!.id!;
+  const spId1 = splitWords[1]!.id!;
+  const mergedCjkRes = applyCaptionsAction(explicitSplitRes.timeline, {
+    action: 'cue_merge',
+    captionTrackId: 'C1',
+    json: { cueIds: [spId0, spId1] },
+  });
+  const mergedCjkWords = mergedCjkRes.timeline.tracks.C1!.captions!.words!;
+  assert(
+    mergedCjkWords[0]!.text === '修改后前半句，后半句内容',
+    `cue_merge CJK punctuation without extra space: got "${mergedCjkWords[0]!.text}"`,
+  );
+
+  // Split again and merge with explicit mergedText (unsaved edit merge)
+  const reSplit = applyCaptionsAction(mergedCjkRes.timeline, {
+    action: 'cue_split',
+    captionTrackId: 'C1',
+    json: { cueId: spId0, index: 0, leftText: '左半句', rightText: '右半句', splitMs: 2000 },
+  });
+  const reSplitWords = reSplit.timeline.tracks.C1!.captions!.words!;
+  const rs0 = reSplitWords[0]!.id!;
+  const rs1 = reSplitWords[1]!.id!;
+  const mergedExplicitRes = applyCaptionsAction(reSplit.timeline, {
+    action: 'cue_merge',
+    captionTrackId: 'C1',
+    json: { cueIds: [rs0, rs1], mergedText: '左半句刚改的右半句' },
+  });
+  const mergedExplicitWords = mergedExplicitRes.timeline.tracks.C1!.captions!.words!;
+  assert(
+    mergedExplicitWords[0]!.text === '左半句刚改的右半句',
+    'cue_merge supports explicit mergedText for unsaved edits',
+  );
+  tl = mergedExplicitRes.timeline;
+
   // Delete last cue
   const idLast = tl.tracks.C1!.captions!.words![2]!.id!;
   tl = applyCaptionsAction(tl, {
@@ -303,6 +517,115 @@ function runCaptionsIntegrationTests(): void {
       `findActiveCueIndex at playheadMs=${playheadMs} must match cue idx=${idx}, got ${activeIdx}`,
     );
   });
+
+  // Font weight helpers + caption styleOverride.fontWeight + cache key + resolveTextStyle
+  assert(normalizeFontWeight(undefined, 700) === 700, 'normalizeFontWeight undefined fallback');
+  assert(normalizeFontWeight('bold', 400) === 700, 'normalizeFontWeight bold -> 700');
+  assert(normalizeFontWeight('normal', 700) === 400, 'normalizeFontWeight normal -> 400');
+  assert(normalizeFontWeight('300', 700) === 300, 'normalizeFontWeight "300" -> 300');
+  assert(normalizeFontWeight(1500, 400) === 900, 'normalizeFontWeight clamps >900');
+  assert(normalizeFontWeight(20, 400) === 100, 'normalizeFontWeight clamps <100');
+  assert(normalizeFontWeight('invalid', 500) === 500, 'normalizeFontWeight invalid fallback');
+
+  assert(formatFontWeightShort(100, 'zh') === '极细', 'formatFontWeightShort 100 zh');
+  assert(formatFontWeightShort(400, 'en') === 'Regular', 'formatFontWeightShort 400 en');
+  assert(formatFontWeightShort(900, 'zh') === '超粗', 'formatFontWeightShort 900 zh');
+
+  const stdOptsZh = buildFontWeightSelectOptions(700, 'zh');
+  assert(stdOptsZh.length === 9 && stdOptsZh[0]!.value === '100' && stdOptsZh[8]!.value === '900', '9 standard weight options');
+  const customOptsEn = buildFontWeightSelectOptions(550, 'en');
+  assert(
+    customOptsEn.length === 10 && customOptsEn[5]!.value === '550' && customOptsEn[5]!.label === 'Custom (550)',
+    `custom weight 550 inserted in sorted order: ${JSON.stringify(customOptsEn)}`,
+  );
+
+  // Caption style action fontWeight normalization + cache invalidation
+  const weightProj = createEmptyProjectDoc({ id: 'w-proj', name: 'w-proj', fps: 30, width: 1920, height: 1080 });
+  const weightTl300 = applyCaptionsAction(seekTl, {
+    action: 'style',
+    captionTrackId: 'C1',
+    json: { fontWeight: 300 },
+  }).timeline;
+  assert(weightTl300.tracks.C1!.captions!.styleOverride?.fontWeight === 300, 'caption style fontWeight=300');
+  weightProj.timelines.main = weightTl300;
+  const planW300 = planFrame(weightProj, 'main', resolveCueSeekFrame(3700, 6900, 30));
+  const cacheW300 = JSON.stringify(describeCaptionOverlayCacheState(planW300.captions!));
+
+  const weightTl900 = applyCaptionsAction(weightTl300, {
+    action: 'style',
+    captionTrackId: 'C1',
+    json: { fontWeight: 900 },
+  }).timeline;
+  assert(weightTl900.tracks.C1!.captions!.styleOverride?.fontWeight === 900, 'caption style fontWeight=900');
+  weightProj.timelines.main = weightTl900;
+  const planW900 = planFrame(weightProj, 'main', resolveCueSeekFrame(3700, 6900, 30));
+  const cacheW900 = JSON.stringify(describeCaptionOverlayCacheState(planW900.captions!));
+  assert(cacheW300 !== cacheW900, 'caption overlay cache state changes when fontWeight changes');
+
+  const clampedMaxTl = applyCaptionsAction(weightTl900, {
+    action: 'style',
+    captionTrackId: 'C1',
+    json: { fontWeight: 1200 },
+  }).timeline;
+  assert(clampedMaxTl.tracks.C1!.captions!.styleOverride?.fontWeight === 900, 'caption style clamps 1200 -> 900');
+
+  const clampedMinTl = applyCaptionsAction(weightTl900, {
+    action: 'style',
+    captionTrackId: 'C1',
+    json: { fontWeight: '50' },
+  }).timeline;
+  assert(clampedMinTl.tracks.C1!.captions!.styleOverride?.fontWeight === 100, 'caption style clamps "50" -> 100');
+
+  const boldStrTl = applyCaptionsAction(weightTl900, {
+    action: 'style',
+    captionTrackId: 'C1',
+    json: { fontWeight: 'bold' },
+  }).timeline;
+  assert(boldStrTl.tracks.C1!.captions!.styleOverride?.fontWeight === 700, 'caption style normalizes "bold" -> 700');
+
+  // resolveTextStyle with default and custom fontWeight
+  assert(captionStyleFor('black-bar').fontWeight === 400, 'default caption template black-bar fontWeight is 400');
+  assert(resolveTextStyle({ text: 'A' }).fontWeight === 400, 'resolveTextStyle default fontWeight is 400');
+  assert(normalizeFontWeight(undefined) === 400, 'normalizeFontWeight default fallback is 400');
+  assert(
+    resolveFontWeightForSelection({ weight: 400 }, 800) === 400,
+    'single-weight 400 font resets heavy weight to avoid faux-bold',
+  );
+  assert(
+    resolveFontWeightForSelection({ weight: 700 }, 400) === 700,
+    'single-weight 700 font uses native weight 700',
+  );
+  assert(
+    resolveFontWeightForSelection({ weight: 400, weightRange: [100, 900] }, 600) === 600,
+    'variable font preserves weight within range',
+  );
+  assert(
+    resolveFontWeightForSelection({ weight: 400, weightRange: [400, 700] }, 900) === 700,
+    'variable font clamps weight to max range',
+  );
+  assert(resolveTextStyle({ text: 'A', fontWeight: 200 }).fontWeight === 200, 'resolveTextStyle fontWeight 200');
+  assert(resolveTextStyle({ text: 'A', fontWeight: 500 }).fontWeight === 500, 'resolveTextStyle fontWeight 500');
+  assert(resolveTextStyle({ text: 'A', fontWeight: 900 }).fontWeight === 900, 'resolveTextStyle fontWeight 900');
+  assert(resolveTextStyle({ text: 'A', fontWeight: 1200 }).fontWeight === 900, 'resolveTextStyle clamps 1200 -> 900');
+  assert(resolveTextStyle({ text: 'A', fontWeight: 20 }).fontWeight === 100, 'resolveTextStyle clamps 20 -> 100');
+
+  // AudioPlaybackEngine.seek() updates getCurrentTimeSec() synchronously without waiting for async buffering
+  const audioEngine = new AudioPlaybackEngine();
+  try {
+    audioEngine.setTimeline('p1', 'main', 120);
+    audioEngine.seek(42.5);
+    assert(
+      Math.abs(audioEngine.getCurrentTimeSec() - 42.5) < 1e-6,
+      `AudioPlaybackEngine.seek(42.5) updates getCurrentTimeSec() synchronously (got ${audioEngine.getCurrentTimeSec()})`,
+    );
+    audioEngine.seek(15.25);
+    assert(
+      Math.abs(audioEngine.getCurrentTimeSec() - 15.25) < 1e-6,
+      `AudioPlaybackEngine.seek(15.25) updates getCurrentTimeSec() synchronously (got ${audioEngine.getCurrentTimeSec()})`,
+    );
+  } finally {
+    audioEngine.dispose();
+  }
 }
 
 function runPerformanceCheck(): void {

@@ -249,7 +249,11 @@ export function PictureAnimationControl({
         </div>
 
         {tab !== 'combo' && !isText && (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }} aria-label={tt('动画分类', 'Animation Category')}>
+          <SegmentedTabsContainer
+            activeKey={group}
+            className="zrjd-anim-group-tabs"
+            aria-label={tt('动画分类', 'Animation Category')}
+          >
             {GROUPS.map((g) => {
               const active = group === g;
               return (
@@ -257,23 +261,14 @@ export function PictureAnimationControl({
                   key={g}
                   type="button"
                   aria-pressed={active}
+                  className={`zrjd-anim-group-chip${active ? ' is-active' : ''}`}
                   onClick={() => setGroup(g)}
-                  style={{
-                    height: 24,
-                    padding: '0 9px',
-                    borderRadius: 999,
-                    border: `1px solid ${active ? 'var(--cc-accent, #3b9eff)' : 'var(--cc-border, #2c2e36)'}`,
-                    background: active ? 'var(--cc-accent-soft, rgba(59,158,255,0.14))' : 'var(--cc-inset, #141519)',
-                    color: active ? 'var(--cc-accent, #3b9eff)' : 'var(--text-secondary)',
-                    fontSize: 11,
-                    cursor: 'pointer',
-                  }}
                 >
                   {locale === 'en' ? GROUP_EN[g] : g}
                 </button>
               );
             })}
-          </div>
+          </SegmentedTabsContainer>
         )}
 
         {/* Animation Grid Cards */}
@@ -297,26 +292,6 @@ export function PictureAnimationControl({
                 disabled={disabled}
                 aria-pressed={selected}
                 onClick={() => onChange(propKey, opt.id)}
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 4,
-                  minHeight: 54,
-                  padding: '6px 4px',
-                  borderRadius: 8,
-                  border: `1px solid ${selected ? 'var(--cc-accent, #3b9eff)' : 'var(--cc-border, #2c2e36)'}`,
-                  background: selected
-                    ? 'var(--cc-accent-soft, rgba(59, 158, 255, 0.14))'
-                    : 'var(--cc-inset, #141519)',
-                  color: selected ? 'var(--text-primary)' : 'var(--text-secondary)',
-                  fontSize: 11,
-                  lineHeight: 1.2,
-                  textAlign: 'center',
-                  cursor: disabled ? 'not-allowed' : 'pointer',
-                  opacity: disabled ? 0.45 : 1,
-                }}
               >
                 <PictureAnimMiniBadge animId={opt.id} tab={tab} isText={isText} selected={selected} />
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>

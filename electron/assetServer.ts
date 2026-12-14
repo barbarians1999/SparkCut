@@ -363,9 +363,21 @@ export async function startLocalAssetServer(
           : [];
         const acceptNv12 = acceptQuery === 'nv12' || acceptBody.includes('nv12');
 
+        const rawStride =
+          effectiveMode === 'preview' && typeof body.stride === 'number' && Number.isFinite(body.stride)
+            ? Math.max(1, Math.min(16, Math.round(body.stride)))
+            : 1;
+
         const surface =
-          acceptNv12 && typeof pool.getFrameSurface === 'function'
-            ? await pool.getFrameSurface(assetId, resolvedSrcPath, frameIndex, fps, 'nv12')
+          typeof pool.getFrameSurface === 'function'
+            ? await pool.getFrameSurface(
+                assetId,
+                resolvedSrcPath,
+                frameIndex,
+                fps,
+                acceptNv12 ? 'nv12' : 'rgba',
+                rawStride > 1 ? { strideHint: rawStride } : undefined,
+              )
             : await pool.getFrame(assetId, resolvedSrcPath, frameIndex, fps);
 
         const header = Buffer.allocUnsafe(12);

@@ -589,3 +589,110 @@ export function setActiveDraggedAssetKind(kind: string | null): void {
 export function getActiveDraggedAssetKind(): string | null {
   return activeDraggedAssetKind;
 }
+
+export const TIMELINE_ZOOM_MIN = 8;
+export const TIMELINE_ZOOM_MAX = 180;
+
+export function clampTimelineZoom(pxPerSec: number): number {
+  if (!Number.isFinite(pxPerSec)) return 40;
+  return Math.max(TIMELINE_ZOOM_MIN, Math.min(TIMELINE_ZOOM_MAX, pxPerSec));
+}
+
+export interface TimelineZoomAnchor {
+  anchorFrame: number;
+  viewportOffsetX: number;
+  source: 'cursor' | 'playhead';
+}
+
+export function computeCursorZoomAnchor(
+  scrollLeftPx: number,
+  viewportWidthPx: number,
+  cursorOffsetXPx: number,
+  pxPerFrame: number,
+): TimelineZoomAnchor {
+  const safeWidth = Math.max(1, viewportWidthPx);
+  const safePxPerFrame = Math.max(1e-6, pxPerFrame);
+  const clampedOffsetX = Math.max(0, Math.min(safeWidth, cursorOffsetXPx));
+  const anchorFrame = Math.max(0, (Math.max(0, scrollLeftPx) + clampedOffsetX) / safePxPerFrame);
+  return {
+    anchorFrame,
+    viewportOffsetX: clampedOffsetX,
+    source: 'cursor',
+  };
+}
+
+export function computePlayheadZoomAnchor(
+  playheadFrame: number,
+  scrollLeftPx: number,
+  viewportWidthPx: number,
+  pxPerFrame: number,
+): TimelineZoomAnchor {
+  const safeWidth = Math.max(1, viewportWidthPx);
+  const safePxPerFrame = Math.max(1e-6, pxPerFrame);
+  const safeFrame = Math.max(0, playheadFrame);
+  const safeScrollLeft = Math.max(0, scrollLeftPx);
+  const currentOffsetX = safeFrame * safePxPerFrame - safeScrollLeft;
+  const isVisible = currentOffsetX >= 0 && currentOffsetX <= safeWidth;
+  return {
+    anchorFrame: safeFrame,
+    viewportOffsetX: isVisible ? currentOffsetX : safeWidth * 0.5,
+    source: 'playhead',
+  };
+}
+
+export function computeAnchoredScrollLeft(
+  anchor: TimelineZoomAnchor,
+  nextPxPerFrame: number,
+  maxScrollLeftPx?: number,
+): number {
+  const safeNextPxPerFrame = Math.max(1e-6, nextPxPerFrame);
+  const raw = anchor.anchorFrame * safeNextPxPerFrame - anchor.viewportOffsetX;
+  const clampedLow = Math.max(0, raw);
+  if (typeof maxScrollLeftPx === 'number' && Number.isFinite(maxScrollLeftPx)) {
+    return Math.min(Math.max(0, maxScrollLeftPx), clampedLow);
+  }
+  return clampedLow;
+}
+
+export function computeTimelineBlockWidthPx(
+  leftPx: number,
+  rawWidthPx: number,
+  nextLeftPx?: number,
+  minIsolatedWidthPx = 2,
+): number {
+  const safeRaw = Number.isFinite(rawWidthPx) ? Math.max(0, rawWidthPx) : 0;
+  const safeMin = Math.max(0, minIsolatedWidthPx);
+  const desired = Math.max(safeMin, safeRaw);
+  if (
+    typeof nextLeftPx === 'number' &&
+    Number.isFinite(nextLeftPx) &&
+    nextLeftPx >= leftPx + safeRaw - 1e-6
+  ) {
+    const maxAvailable = Math.max(0, nextLeftPx - leftPx);
+    return Math.max(safeRaw, Math.min(desired, maxAvailable));
+  }
+  return desired;
+}
+
+export function insertFrameIntoSortedTargets(
+  sortedTargets: readonly number[],
+  frame: number,
+): number[] {
+  const safeFrame = Math.max(0, Math.round(frame));
+  let lo = 0;
+  let hi = sortedTargets.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sortedTargets[mid]! < safeFrame) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (sortedTargets[lo] === safeFrame) {
+    return sortedTargets as number[];
+  }
+  const copy = sortedTargets.slice();
+  copy.splice(lo, 0, safeFrame);
+  return copy;
+}

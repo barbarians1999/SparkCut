@@ -559,6 +559,7 @@ export function buildInspectDigest(
       fontSizePx,
       strokeWidth: caps?.styleOverride?.strokeWidth ?? null,
       fontFamily: caps?.styleOverride?.fontFamily ?? null,
+      fontWeight: caps?.styleOverride?.fontWeight ?? null,
       layout: caps?.layout ?? null,
       cueCount: words.length,
       maxWidthThreshold: maxWidth,
@@ -1337,6 +1338,29 @@ export function applyCaptionsAction(
           (override as Record<string, unknown>)[dstK] = payload[srcK];
         }
       }
+      if (override.fontWeight !== undefined) {
+        const rawWeight = override.fontWeight as unknown;
+        let resolvedWeight: number | null = null;
+        if (typeof rawWeight === 'number' && Number.isFinite(rawWeight)) {
+          resolvedWeight = Math.max(100, Math.min(900, Math.round(rawWeight)));
+        } else if (typeof rawWeight === 'string') {
+          const wLower = rawWeight.trim().toLowerCase();
+          if (wLower === 'normal' || wLower === 'regular') resolvedWeight = 400;
+          else if (wLower === 'bold' || wLower === 'bolder') resolvedWeight = 700;
+          else if (wLower === 'lighter') resolvedWeight = 300;
+          else if (wLower) {
+            const parsed = Number(wLower);
+            if (Number.isFinite(parsed)) {
+              resolvedWeight = Math.max(100, Math.min(900, Math.round(parsed)));
+            }
+          }
+        }
+        if (resolvedWeight !== null) {
+          override.fontWeight = resolvedWeight;
+        } else {
+          delete override.fontWeight;
+        }
+      }
       const rawSize = payload.sizePx ?? payload.fontSize ?? payload.fontSizeRatio;
       if (typeof rawSize === 'number' && Number.isFinite(rawSize)) {
         override.fontSize = rawSize > 2 ? rawSize / Math.max(1, timeline.height) : rawSize;
@@ -1513,9 +1537,17 @@ export function applyCaptionsAction(
           ? Math.max(cur.start + minHalfMs, Math.min(cur.end - minHalfMs, Math.round(rawSplitMs)))
           : Math.round((cur.start + cur.end) / 2);
 
+      const rawLeftText = payload.leftText ?? args.leftText;
+      const rawRightText = payload.rightText ?? args.rightText;
+      const explicitLeft = typeof rawLeftText === 'string' ? rawLeftText.trim() : '';
+      const explicitRight = typeof rawRightText === 'string' ? rawRightText.trim() : '';
+
       let leftText = cur.text;
       let rightText = cur.text;
-      if (cur.text.length >= 2) {
+      if (explicitLeft && explicitRight) {
+        leftText = explicitLeft;
+        rightText = explicitRight;
+      } else if (cur.text.length >= 2) {
         const rawCharIdx = payload.splitCharIndex ?? args.splitCharIndex;
         const ratio = (splitMs - cur.start) / Math.max(1, cur.end - cur.start);
         const charIdx =
@@ -1571,16 +1603,25 @@ export function applyCaptionsAction(
         throw new Error('至少需要两条字幕块才能合并。');
       }
       const selected = indices.map((i) => words[i]!);
-      let mergedText = '';
-      for (const part of selected) {
-        const t = part.text.trim();
-        if (!t) continue;
-        if (!mergedText) {
-          mergedText = t;
-        } else if (/[\u4e00-\u9fff]$/.test(mergedText) && /^[\u4e00-\u9fff]/.test(t)) {
-          mergedText += t;
-        } else {
-          mergedText += ` ${t}`;
+      const rawMergedText = payload.mergedText ?? args.mergedText;
+      let mergedText =
+        typeof rawMergedText === 'string' && rawMergedText.trim().length > 0
+          ? rawMergedText.trim()
+          : '';
+      if (!mergedText) {
+        for (const part of selected) {
+          const t = part.text.trim();
+          if (!t) continue;
+          if (!mergedText) {
+            mergedText = t;
+          } else if (
+            /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]$/.test(mergedText) ||
+            /^[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(t)
+          ) {
+            mergedText += t;
+          } else {
+            mergedText += ` ${t}`;
+          }
         }
       }
       const mergedCue: TranscriptWord = {

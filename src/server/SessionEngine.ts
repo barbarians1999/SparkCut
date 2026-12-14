@@ -157,7 +157,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.2.1';
+  return '0.2.2';
 }
 
 export interface ProjectCommittedEvent {

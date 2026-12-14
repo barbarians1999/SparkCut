@@ -942,7 +942,7 @@ export function ExportModal({
               <>
                 <label className="zrjd-field">
                   <span>{tt('音频格式', 'Audio Format')}</span>
-                  <div className="zrjd-chip-group">
+                  <SegmentedTabsContainer activeKey={audioCodec} className="zrjd-chip-group zrjd-seg-chip-group">
                     <button
                       type="button"
                       disabled={isRunning}
@@ -965,7 +965,7 @@ export function ExportModal({
                     >
                       {tt('WAV 无损音轨（高音质母带）', 'Lossless WAV')}
                     </button>
-                  </div>
+                  </SegmentedTabsContainer>
                 </label>
               </>
             )}
@@ -974,7 +974,7 @@ export function ExportModal({
               <>
                 <label className="zrjd-field">
                   <span>{tt('导出范围', 'Layer Scope')}</span>
-                  <div className="zrjd-chip-group">
+                  <SegmentedTabsContainer activeKey={alphaScope === 'selected' && selectedVisualItem ? 'selected' : 'all'} className="zrjd-chip-group zrjd-seg-chip-group">
                     <button
                       type="button"
                       disabled={isRunning || !selectedVisualItem}
@@ -995,7 +995,7 @@ export function ExportModal({
                     >
                       {tt('全部透明合成层', 'All Transparent Composite Layers')}
                     </button>
-                  </div>
+                  </SegmentedTabsContainer>
                 </label>
 
                 <div className="zrjd-two-col">
@@ -1092,7 +1092,7 @@ export function ExportModal({
               <>
                 <label className="zrjd-field">
                   <span>{tt('目标剪辑软件', 'Target Software')}</span>
-                  <div className="zrjd-chip-group">
+                  <SegmentedTabsContainer activeKey={nleFormat} className="zrjd-chip-group zrjd-seg-chip-group">
                     <button
                       type="button"
                       disabled={isRunning}
@@ -1109,7 +1109,7 @@ export function ExportModal({
                     >
                       DaVinci Resolve（达芬奇）
                     </button>
-                  </div>
+                  </SegmentedTabsContainer>
                 </label>
 
                 <label className="zrjd-check-row">

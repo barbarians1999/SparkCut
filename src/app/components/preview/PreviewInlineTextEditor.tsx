@@ -12,6 +12,7 @@ import {
   textPxToScale,
   textScaleToPx,
 } from '../../utils/fontSizeScale';
+import { buildFontWeightSelectOptions, normalizeFontWeight } from '../../utils/fontWeight';
 import type {
   ActiveCaptionHit,
   ItemScreenGeometry,
@@ -129,7 +130,7 @@ export function PreviewInlineTextEditor({
   onCommitItemProps,
   onCommitCaptionCueText,
 }: PreviewInlineTextEditorProps) {
-  const { tt } = useT();
+  const { tt, locale } = useT();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const firstExplainerInputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
@@ -569,6 +570,42 @@ export function PreviewInlineTextEditor({
               >
                 <strong>B</strong>
               </button>
+
+              {/* Font Weight */}
+              <select
+                aria-label={tt('字重', 'Font Weight')}
+                title={tt('字重', 'Font Weight')}
+                value={String(normalizeFontWeight(fontWeight, 700))}
+                onMouseDown={(e) => e.stopPropagation()}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setFontWeight(next);
+                  pushLiveTextPreview({ weight: next });
+                }}
+                style={{
+                  height: 22,
+                  padding: '0 4px',
+                  borderRadius: 6,
+                  border: '1px solid rgba(255,255,255,0.16)',
+                  background: 'rgba(255,255,255,0.08)',
+                  color: '#f2f2f7',
+                  fontSize: 11,
+                  cursor: 'pointer',
+                  outline: 'none',
+                }}
+              >
+                {buildFontWeightSelectOptions(normalizeFontWeight(fontWeight, 700), locale).map(
+                  (opt) => (
+                    <option
+                      key={opt.value}
+                      value={opt.value}
+                      style={{ background: '#1c1d22', color: '#f2f2f7' }}
+                    >
+                      {opt.label}
+                    </option>
+                  ),
+                )}
+              </select>
 
               {/* Alignment */}
               <button

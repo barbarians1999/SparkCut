@@ -21,6 +21,7 @@ import type { ProjectSummary } from '../../core/projectStore';
 import type { HwPolicy } from '../../platform/types';
 import { useT } from '../i18n/locale';
 import type { ReleaseUpdateInfo, RuntimeConfig } from '../types';
+import { SegmentedTabsContainer, SlideTabPanel } from './ui/SegmentedTabs';
 
 interface ProjectDashboardProps {
   projects: ProjectSummary[];
@@ -290,7 +291,7 @@ export function ProjectDashboard({
 
       <main className="zrjd-dash-body">
         <div className="zrjd-dash-toolbar">
-          <div className="zrjd-dash-tabs">
+          <SegmentedTabsContainer activeKey={showTrash ? 'trash' : 'all'} className="zrjd-dash-tabs">
             <button
               className={`zrjd-tab-btn ${!showTrash ? 'active' : ''}`}
               onClick={() => setShowTrash(false)}
@@ -303,7 +304,7 @@ export function ProjectDashboard({
             >
               {tt('回收站 ({count})', 'Trash ({count})', { count: deletedProjects.length })}
             </button>
-          </div>
+          </SegmentedTabsContainer>
           <div className="zrjd-dash-actions">
             {onRefreshProjects && (
               <button
@@ -329,6 +330,7 @@ export function ProjectDashboard({
           </div>
         </div>
 
+        <SlideTabPanel tabKey={showTrash ? 'trash' : 'all'} tabOrder={['all', 'trash']}>
         {loading ? (
           <div className="zrjd-dash-empty">
             {tt('正在加载本地作品列表...', 'Loading local projects...')}
@@ -470,6 +472,7 @@ export function ProjectDashboard({
             ))}
           </div>
         )}
+        </SlideTabPanel>
       </main>
 
       {showCreate && (

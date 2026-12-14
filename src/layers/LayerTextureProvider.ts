@@ -4,6 +4,7 @@
 // via Canvas2D / OffscreenCanvas (with pure-TS pixel fallback in headless Node).
 // Caches RgbaSurfaces in a bounded LRU keyed by (itemId, quantizedLocalFrame, propHash).
 
+import { captionStyleFor } from '../core/catalogs';
 import type {
   LayerTextureProvider as ILayerTextureProvider,
   PlannedCaptionOverlay,
@@ -360,15 +361,23 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
       return;
     }
     if (isPlannedCaptionOverlay(layer)) {
-      const tplFamily = layer.captions.styleOverride?.fontFamily;
-      if (tplFamily) {
-        await this.fonts.ensureFontLoaded(
-          tplFamily,
-          layer.captions.styleOverride?.fontWeight ?? 700,
-          layer.captions.styleOverride?.fontAssetId,
-        );
+      const baseStyle = captionStyleFor(layer.captions.template);
+      const effectiveFamily =
+        layer.captions.styleOverride?.fontFamily || baseStyle.fontFamily || 'Noto Sans SC';
+      const rawWeight = Number(
+        layer.captions.styleOverride?.fontWeight ?? baseStyle.fontWeight ?? 700,
+      );
+      const effectiveWeight = Number.isFinite(rawWeight)
+        ? Math.max(100, Math.min(900, Math.round(rawWeight)))
+        : 700;
+      await this.fonts.ensureFontLoaded(
+        effectiveFamily,
+        effectiveWeight,
+        layer.captions.styleOverride?.fontAssetId,
+      );
+      if (effectiveFamily !== 'Noto Sans SC') {
+        await this.fonts.ensureFontLoaded('Noto Sans SC', effectiveWeight);
       }
-      await this.fonts.ensureFontLoaded('Noto Sans SC', 700);
       return;
     }
     const ff = typeof layer.props?.fontFamily === 'string' ? layer.props.fontFamily : '';

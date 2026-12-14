@@ -34,6 +34,7 @@ export interface PrefetchTarget {
   sourceFrame: number;
   fps: number;
   timelineFrame: number;
+  strideHint?: number;
 }
 
 export interface PreviewPrefetchStats {
@@ -42,6 +43,36 @@ export interface PreviewPrefetchStats {
   peakConcurrent: number;
   scheduledCount: number;
   cancelledCount: number;
+}
+
+/**
+ * Compute timeline-frame stride for shuttle playback so high-speed playback
+ * (2x/4x/8x, forward or reverse) updates on a steady ~30fps display cadence
+ * with predictable, prefetch-aligned frame indices.
+ */
+export function computeShuttleFrameStride(fps: number, speed: number): number {
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const absSpeed = Number.isFinite(speed) ? Math.abs(speed) : 1;
+  if (absSpeed <= 1.05) return 1;
+  const targetDisplayFps = Math.min(safeFps, 30);
+  return Math.max(1, Math.round((absSpeed * safeFps) / targetDisplayFps));
+}
+
+export function quantizeShuttleFrame(
+  rawFrame: number,
+  speed: number,
+  fps: number,
+  maxFrame: number,
+): number {
+  const clampedMax = Math.max(0, Math.floor(maxFrame));
+  if (rawFrame <= 0) return 0;
+  if (rawFrame >= clampedMax) return clampedMax;
+  const stride = computeShuttleFrameStride(fps, speed);
+  if (stride <= 1) return Math.round(rawFrame);
+  if (speed > 0) {
+    return Math.min(clampedMax, Math.floor(rawFrame / stride) * stride);
+  }
+  return Math.max(0, Math.ceil(rawFrame / stride) * stride);
 }
 
 function collectLayerRecursive(
@@ -139,12 +170,14 @@ export class PreviewPrefetchController {
   private abortController: AbortController | null = null;
   private queue: PrefetchTarget[] = [];
   private readonly inFlightControllers = new Map<string, AbortController>();
+  private readonly inFlightStreamControllers = new Map<string, AbortController>();
   private activeCount = 0;
   private peakConcurrent = 0;
   private scheduledCount = 0;
   private cancelledCount = 0;
   private lastTimelineId: string | null = null;
   private lastPlaybackFrame = -1;
+  private lastPlaybackDir: 1 | -1 = 1;
   private disposed = false;
 
   constructor(options: PreviewPrefetchControllerOptions) {
@@ -188,6 +221,11 @@ export class PreviewPrefetchController {
     for (const [key, ctrl] of this.inFlightControllers.entries()) {
       if (ctrl.signal.aborted) {
         this.inFlightControllers.delete(key);
+      }
+    }
+    for (const [sKey, ctrl] of this.inFlightStreamControllers.entries()) {
+      if (ctrl.signal.aborted) {
+        this.inFlightStreamControllers.delete(sKey);
       }
     }
     this.abortController = null;
@@ -236,17 +274,59 @@ export class PreviewPrefetchController {
     this.settleTimer = setTimeout(executeSettle, this.pausedSettleDelayMs);
   }
 
-  onPlaybackFrameRendered(doc: ProjectDoc, timelineId: string, renderedFrame: number): void {
+  onPlaybackFrameRendered(
+    doc: ProjectDoc,
+    timelineId: string,
+    renderedFrame: number,
+    playbackSpeed = 1,
+  ): void {
+    this.schedulePlaybackLookahead(doc, timelineId, renderedFrame, playbackSpeed, false);
+  }
+
+  /**
+   * Re-arm lookahead immediately after a coalesced render dispatches its own video fetch:
+   * queues the in-flight frame first so per-stream serialization joins its existing HTTP
+   * promise (zero duplicate fetch, zero out-of-order pipe race) and starts the next stride
+   * frame the moment the active fetch resolves — preventing prefetch starvation under load.
+   */
+  onPlaybackFrameInFlight(
+    doc: ProjectDoc,
+    timelineId: string,
+    inFlightFrame: number,
+    playbackSpeed = 1,
+  ): void {
+    this.schedulePlaybackLookahead(doc, timelineId, inFlightFrame, playbackSpeed, true);
+  }
+
+  private schedulePlaybackLookahead(
+    doc: ProjectDoc,
+    timelineId: string,
+    anchorFrame: number,
+    playbackSpeed: number,
+    includeAnchor: boolean,
+  ): void {
     if (this.disposed) return;
-    const safeFrame = Math.max(0, Math.floor(renderedFrame));
+    const safeFrame = Math.max(0, Math.floor(anchorFrame));
     const tl = doc.timelines[timelineId];
     if (!tl) return;
+
+    const fps = Math.max(1, tl.fps || 30);
+    const dir: 1 | -1 = playbackSpeed < 0 ? -1 : 1;
+    const absSpeed =
+      Number.isFinite(playbackSpeed) && playbackSpeed !== 0 ? Math.max(1, Math.abs(playbackSpeed)) : 1;
+    const stride = computeShuttleFrameStride(fps, playbackSpeed);
+    const signedDelta = (safeFrame - this.lastPlaybackFrame) * dir;
+    const maxContinuousJump = Math.max(
+      this.playbackLookaheadFrames + 3,
+      stride * (this.playbackLookaheadFrames + 3),
+    );
 
     const jumpedOrSwitched =
       this.lastTimelineId !== timelineId ||
       (this.lastPlaybackFrame >= 0 &&
-        (safeFrame < this.lastPlaybackFrame ||
-          safeFrame - this.lastPlaybackFrame > this.playbackLookaheadFrames + 3));
+        (this.lastPlaybackDir !== dir ||
+          signedDelta < 0 ||
+          signedDelta > maxContinuousJump));
 
     if (jumpedOrSwitched) {
       this.cancelPending();
@@ -256,28 +336,96 @@ export class PreviewPrefetchController {
 
     this.lastTimelineId = timelineId;
     this.lastPlaybackFrame = safeFrame;
+    this.lastPlaybackDir = dir;
 
     const targets: PrefetchTarget[] = [];
     const seen = new Set<string>();
+    const activeStreams = new Set<string>();
+    const prevSourceFrameByStream = new Map<string, number>();
 
-    // 1. Immediate playback lookahead: [renderedFrame + 1 .. renderedFrame + K]
-    for (let offset = 1; offset <= this.playbackLookaheadFrames; offset += 1) {
-      const f = safeFrame + offset;
-      const plan = planFrame(doc, timelineId, f);
-      collectTargetsFromPlan(plan, f, seen, targets);
+    // Track streams active on the current anchor frame so cut-boundary lookahead
+    // never hijacks an in-use sequential FFmpeg decoder pipe on the same asset/file.
+    const currentTargets: PrefetchTarget[] = [];
+    collectTargetsFromPlan(planFrame(doc, timelineId, safeFrame), safeFrame, new Set<string>(), currentTargets);
+    for (const ct of currentTargets) {
+      const sKey = this.streamKey(ct);
+      activeStreams.add(sKey);
+      prevSourceFrameByStream.set(sKey, ct.sourceFrame);
+      if (includeAnchor) {
+        const key = this.targetKey(ct);
+        if (!seen.has(key)) {
+          seen.add(key);
+          targets.push(ct);
+        }
+      }
     }
 
-    // 2. Upcoming clip entry frames within cutBoundaryLookaheadSec (0.5s)
-    const fps = Math.max(1, tl.fps || 30);
-    const boundaryFrames = collectUpcomingCutBoundaryFrames(
-      tl,
-      safeFrame,
-      fps,
-      this.cutBoundaryLookaheadSec,
-    );
-    for (const bf of boundaryFrames) {
-      const plan = planFrame(doc, timelineId, bf);
-      collectTargetsFromPlan(plan, bf, seen, targets);
+    // 1. Immediate playback lookahead aligned to the shuttle stride grid:
+    //    at 1x -> [f+1, f+2, f+3]; at 2x/4x/8x -> [grid+stride, grid+2*stride, ...].
+    //    Reverse playback uses slightly deeper lookahead (>=5) so prefetch crosses reverse
+    //    batch boundaries early while the current batch is still hitting RAM cache.
+    const effectiveLookahead = dir < 0 ? Math.max(this.playbackLookaheadFrames, 5) : this.playbackLookaheadFrames;
+    const baseGrid =
+      stride <= 1
+        ? safeFrame
+        : dir > 0
+          ? Math.floor(safeFrame / stride) * stride
+          : Math.ceil(safeFrame / stride) * stride;
+    for (let offset = 1; offset <= effectiveLookahead; offset += 1) {
+      const f = baseGrid + dir * offset * stride;
+      if (f < 0) break;
+      const plan = planFrame(doc, timelineId, f);
+      const stepTargets: PrefetchTarget[] = [];
+      collectTargetsFromPlan(plan, f, new Set<string>(), stepTargets);
+      for (const st of stepTargets) {
+        const sKey = this.streamKey(st);
+        const prevSrc = prevSourceFrameByStream.get(sKey);
+        const inferredStep = prevSrc !== undefined ? Math.abs(st.sourceFrame - prevSrc) : stride;
+        const targetStride = inferredStep >= 2 && inferredStep <= 16 ? inferredStep : stride;
+        prevSourceFrameByStream.set(sKey, st.sourceFrame);
+        activeStreams.add(sKey);
+        const key = this.targetKey(st);
+        if (!seen.has(key)) {
+          seen.add(key);
+          targets.push(targetStride > 1 ? { ...st, strideHint: targetStride } : st);
+        }
+      }
+    }
+
+    // Backfill strideHint onto anchor targets if includeAnchor was set and a stride > 1 was observed.
+    if (includeAnchor && stride > 1) {
+      for (const t of targets) {
+        if (t.timelineFrame === safeFrame && !t.strideHint) {
+          t.strideHint = stride;
+        }
+      }
+    }
+
+    // 2. Upcoming clip entry frames within scaled cutBoundaryLookaheadSec (forward only).
+    //    Only prefetch cut-boundary entries for *different* video streams (which open on their
+    //    own parallel FFmpeg pipe). Same-stream cuts (e.g. blade-split clips of one file) are
+    //    reached naturally by step 1 in strict sequential order without killing the active pipe.
+    if (dir > 0) {
+      const boundaryFrames = collectUpcomingCutBoundaryFrames(
+        tl,
+        safeFrame,
+        fps,
+        this.cutBoundaryLookaheadSec * absSpeed,
+      );
+      for (const bf of boundaryFrames) {
+        const alignedBf = stride > 1 ? Math.ceil(bf / stride) * stride : bf;
+        const plan = planFrame(doc, timelineId, alignedBf);
+        const boundaryTargets: PrefetchTarget[] = [];
+        collectTargetsFromPlan(plan, alignedBf, new Set<string>(), boundaryTargets);
+        for (const bt of boundaryTargets) {
+          if (activeStreams.has(this.streamKey(bt))) continue;
+          const key = this.targetKey(bt);
+          if (!seen.has(key)) {
+            seen.add(key);
+            targets.push(stride > 1 ? { ...bt, strideHint: stride } : bt);
+          }
+        }
+      }
     }
 
     this.replaceQueueAndPump(targets);
@@ -285,6 +433,15 @@ export class PreviewPrefetchController {
 
   private targetKey(t: PrefetchTarget): string {
     return `${t.assetId}::${t.srcPath}::${t.sourceFrame}`;
+  }
+
+  private streamKey(t: PrefetchTarget): string {
+    return `${t.assetId}::${t.srcPath}`;
+  }
+
+  private hasLiveStreamInFlight(sKey: string): boolean {
+    const ctrl = this.inFlightStreamControllers.get(sKey);
+    return Boolean(ctrl && !ctrl.signal.aborted);
   }
 
   private isAlreadyCached(t: PrefetchTarget): boolean {
@@ -308,13 +465,20 @@ export class PreviewPrefetchController {
 
   private pumpQueue(): void {
     while (!this.disposed && this.activeCount < this.maxConcurrent && this.queue.length > 0) {
-      const task = this.queue.shift()!;
+      // At most 1 in-flight prefetch per video stream (assetId::srcPath) so two HTTP requests
+      // for the same sequential FFmpeg decoder pipe can never overtake each other and cause a
+      // backward-frame pipe respawn; different streams (e.g. PiP / upcoming cut) still run in parallel.
+      const nextIdx = this.queue.findIndex((t) => !this.hasLiveStreamInFlight(this.streamKey(t)));
+      if (nextIdx < 0) break;
+      const task = this.queue.splice(nextIdx, 1)[0]!;
       const key = this.targetKey(task);
+      const sKey = this.streamKey(task);
       if (this.hasLiveInFlight(key) || this.isAlreadyCached(task)) {
         continue;
       }
       const controller = this.ensureAbortController();
       this.inFlightControllers.set(key, controller);
+      this.inFlightStreamControllers.set(sKey, controller);
       this.activeCount += 1;
       this.scheduledCount += 1;
       if (this.activeCount > this.peakConcurrent) {
@@ -324,12 +488,16 @@ export class PreviewPrefetchController {
         this.videoPool.prefetch(task.assetId, task.srcPath, task.sourceFrame, task.fps, {
           acceptNv12: true,
           signal: controller.signal,
+          ...(task.strideHint && task.strideHint > 1 ? { strideHint: task.strideHint } : {}),
         }),
       )
         .catch(() => {})
         .finally(() => {
           if (this.inFlightControllers.get(key) === controller) {
             this.inFlightControllers.delete(key);
+          }
+          if (this.inFlightStreamControllers.get(sKey) === controller) {
+            this.inFlightStreamControllers.delete(sKey);
           }
           this.activeCount = Math.max(0, this.activeCount - 1);
           if (!this.disposed) {
@@ -353,5 +521,6 @@ export class PreviewPrefetchController {
     this.disposed = true;
     this.cancelPending();
     this.inFlightControllers.clear();
+    this.inFlightStreamControllers.clear();
   }
 }

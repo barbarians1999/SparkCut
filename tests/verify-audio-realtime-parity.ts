@@ -880,7 +880,9 @@ async function main(): Promise<void> {
         readFile(path.resolve(import.meta.dirname ?? process.cwd(), '../src/app/App.tsx'), 'utf8'),
         readFile(path.resolve(import.meta.dirname ?? process.cwd(), '../src/app/components/PreviewCanvas.tsx'), 'utf8'),
       ]);
-      const shuttleEffectMatch = appSrc.match(/J\/K\/L shuttle playback loop[\s\S]*?\[shuttleSpeed,\s*activeTimeline,\s*totalFrames\]/);
+      const shuttleEffectMatch = appSrc.match(
+        /J\/K\/L shuttle playback loop[\s\S]*?\[shuttleSpeed,\s*(?:activeTimeline|shuttleTimelineId,\s*shuttleTimelineFps),\s*totalFrames\]/,
+      );
       assert(Boolean(shuttleEffectMatch), 'App.tsx J/K/L shuttle loop signature missing');
       assert(
         !shuttleEffectMatch![0]!.includes('seekToFrame('),

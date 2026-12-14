@@ -1,4 +1,5 @@
 import { useT } from '../../i18n/locale';
+import { SegmentedTabsContainer } from '../ui/SegmentedTabs';
 import { ScalarControl } from './ScalarControl';
 
 const STRENGTH_PRESETS = [
@@ -66,18 +67,11 @@ export function BackgroundFillControl({
       {active && (
         <>
           {/* Mode Switcher: Blurred vs Solid */}
-          <div
+          <SegmentedTabsContainer
+            activeKey={modeMixed ? '' : mode}
             role="radiogroup"
             aria-label={tt('背景填充方式', 'Background Fill Mode')}
-            style={{
-              display: 'grid',
-              gridTemplateColumns: '1fr 1fr',
-              gap: 4,
-              padding: 3,
-              borderRadius: 7,
-              background: 'var(--cc-inset, #141519)',
-              border: '1px solid var(--cc-border, #2c2e36)',
-            }}
+            className="zrjd-bg-fill-mode"
           >
             {(['blur', 'solid'] as const).map((entry) => {
               const selected = !modeMixed && mode === entry;
@@ -88,17 +82,8 @@ export function BackgroundFillControl({
                   role="radio"
                   disabled={disabled}
                   aria-checked={selected}
+                  className={selected ? 'is-active' : ''}
                   onClick={() => onModeChange(entry)}
-                  style={{
-                    height: 26,
-                    borderRadius: 5,
-                    border: 'none',
-                    background: selected ? 'var(--cc-accent, #3b9eff)' : 'transparent',
-                    color: selected ? 'var(--cc-on-accent, #071426)' : 'var(--text-secondary)',
-                    fontSize: 11.5,
-                    fontWeight: selected ? 600 : 500,
-                    cursor: disabled ? 'not-allowed' : 'pointer',
-                  }}
                 >
                   {entry === 'blur'
                     ? tt('模糊背景', 'Blur Backdrop')
@@ -106,7 +91,7 @@ export function BackgroundFillControl({
                 </button>
               );
             })}
-          </div>
+          </SegmentedTabsContainer>
 
           {!modeMixed && mode === 'solid' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -146,17 +131,9 @@ export function BackgroundFillControl({
                       disabled={disabled}
                       aria-label={hex}
                       title={hex}
+                      className={`zrjd-bg-fill-swatch${selected ? ' is-active' : ''}`}
                       onClick={() => onColorChange(hex)}
-                      style={{
-                        width: 22,
-                        height: 22,
-                        borderRadius: 5,
-                        border: selected
-                          ? '2px solid var(--cc-accent, #3b9eff)'
-                          : '1px solid var(--cc-border-light, #3c3f4a)',
-                        background: hex,
-                        cursor: disabled ? 'not-allowed' : 'pointer',
-                      }}
+                      style={{ background: hex }}
                     />
                   );
                 })}
@@ -206,20 +183,8 @@ export function BackgroundFillControl({
                       role="radio"
                       disabled={disabled}
                       aria-checked={selected}
+                      className={`zrjd-bg-fill-preset${selected ? ' is-active' : ''}`}
                       onClick={() => onStrengthChange(preset.value)}
-                      style={{
-                        height: 26,
-                        padding: '0 4px',
-                        borderRadius: 5,
-                        border: `1px solid ${selected ? 'var(--cc-accent, #3b9eff)' : 'var(--cc-border, #2c2e36)'}`,
-                        background: selected
-                          ? 'var(--cc-accent-soft, rgba(59, 158, 255, 0.14))'
-                          : 'var(--cc-inset, #141519)',
-                        color: selected ? 'var(--cc-accent, #3b9eff)' : 'var(--text-secondary)',
-                        fontSize: 10.5,
-                        fontWeight: selected ? 600 : 400,
-                        cursor: disabled ? 'not-allowed' : 'pointer',
-                      }}
                     >
                       {locale === 'en' ? preset.en : preset.zh} {preset.value}%
                     </button>

@@ -20,6 +20,7 @@ export interface ImportedFontRecord {
   storedFilename: string;
   format: 'truetype' | 'opentype';
   weight: number;
+  weightRange?: readonly [number, number];
   style: 'normal' | 'italic';
   faceIndex: number;
   sha256: string;
@@ -635,6 +636,7 @@ export class ImportedFontStore {
               storedFilename,
               format: extracted.extension === '.otf' ? 'opentype' : 'truetype',
               weight: extracted.metadata.weight,
+              ...(extracted.metadata.weightRange ? { weightRange: extracted.metadata.weightRange } : {}),
               style: extracted.metadata.style,
               faceIndex: extracted.metadata.faceIndex,
               sha256,

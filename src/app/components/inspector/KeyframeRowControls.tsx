@@ -64,22 +64,6 @@ export function KeyframeRowControls({
     'Move playhead inside this clip to edit keyframes',
   );
 
-  const btnBaseStyle: React.CSSProperties = {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 20,
-    height: 20,
-    padding: 0,
-    borderRadius: 4,
-    border: '1px solid var(--cc-border, #2c2e36)',
-    background: 'var(--cc-inset, #141519)',
-    color: 'var(--text-secondary)',
-    cursor: 'pointer',
-    flexShrink: 0,
-    transition: 'background 0.12s, border-color 0.12s, color 0.12s',
-  };
-
   return (
     <span
       className="zrjd-kf-row-controls"
@@ -88,14 +72,10 @@ export function KeyframeRowControls({
       <button
         type="button"
         disabled={!canPrev}
+        className="zrjd-kf-btn"
         aria-label={prev ? tt('上一关键帧', 'Previous Keyframe') : tt('没有更早的关键帧', 'No Earlier Keyframe')}
         title={prev ? tt('上一关键帧', 'Previous Keyframe') : tt('没有更早的关键帧', 'No Earlier Keyframe')}
         onClick={() => prev && onSeek(prev.frame)}
-        style={{
-          ...btnBaseStyle,
-          opacity: canPrev ? 1 : 0.35,
-          cursor: canPrev ? 'pointer' : 'not-allowed',
-        }}
       >
         <ChevronLeft size={12} />
       </button>
@@ -104,6 +84,7 @@ export function KeyframeRowControls({
         type="button"
         disabled={!canAdd}
         aria-pressed={Boolean(at)}
+        className={`zrjd-kf-btn${at ? ' is-at' : hasAny ? ' is-has-any' : ''}`}
         aria-label={
           !inRange
             ? outsideMsg
@@ -119,20 +100,6 @@ export function KeyframeRowControls({
               : tt('在当前位置添加关键帧', 'Add Keyframe at Playhead')
         }
         onClick={() => canAdd && onAddOrUpdate(frame, currentValue, at?.easing)}
-        style={{
-          ...btnBaseStyle,
-          borderColor: at
-            ? 'var(--cc-accent, #3b9eff)'
-            : hasAny
-              ? 'color-mix(in srgb, var(--cc-accent, #3b9eff) 55%, var(--cc-border, #2c2e36))'
-              : 'var(--cc-border, #2c2e36)',
-          background: at
-            ? 'color-mix(in srgb, var(--cc-accent, #3b9eff) 20%, var(--cc-inset, #141519))'
-            : 'var(--cc-inset, #141519)',
-          color: at || hasAny ? 'var(--cc-accent, #3b9eff)' : 'var(--text-secondary)',
-          opacity: canAdd ? 1 : 0.35,
-          cursor: canAdd ? 'pointer' : 'not-allowed',
-        }}
       >
         <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true">
           <polygon
@@ -147,14 +114,10 @@ export function KeyframeRowControls({
       <button
         type="button"
         disabled={!canNext}
+        className="zrjd-kf-btn"
         aria-label={next ? tt('下一关键帧', 'Next Keyframe') : tt('没有更晚的关键帧', 'No Later Keyframe')}
         title={next ? tt('下一关键帧', 'Next Keyframe') : tt('没有更晚的关键帧', 'No Later Keyframe')}
         onClick={() => next && onSeek(next.frame)}
-        style={{
-          ...btnBaseStyle,
-          opacity: canNext ? 1 : 0.35,
-          cursor: canNext ? 'pointer' : 'not-allowed',
-        }}
       >
         <ChevronRight size={12} />
       </button>
@@ -162,15 +125,10 @@ export function KeyframeRowControls({
       <button
         type="button"
         disabled={!canRemove}
+        className="zrjd-kf-btn is-danger"
         aria-label={tt('删除当前关键帧', 'Remove Keyframe at Playhead')}
         title={tt('删除当前关键帧', 'Remove Keyframe at Playhead')}
         onClick={() => canRemove && onRemove(frame)}
-        style={{
-          ...btnBaseStyle,
-          color: canRemove ? 'var(--cc-danger, #ff564b)' : 'var(--text-muted)',
-          opacity: canRemove ? 1 : 0.35,
-          cursor: canRemove ? 'pointer' : 'not-allowed',
-        }}
       >
         <X size={11} />
       </button>
@@ -180,18 +138,10 @@ export function KeyframeRowControls({
           type="button"
           disabled={!canCurve}
           aria-expanded={curveOpen}
+          className={`zrjd-kf-btn is-curve${curveOpen ? ' is-curve-open' : ''}`}
           aria-label={tt('调节动画曲线', 'Adjust Easing Curve')}
           title={tt('调节动画曲线', 'Adjust Easing Curve')}
           onClick={() => canCurve && onToggleCurve(at ? at.frame : frame)}
-          style={{
-            ...btnBaseStyle,
-            width: 22,
-            borderColor: curveOpen ? 'var(--cc-accent, #3b9eff)' : 'var(--cc-border, #2c2e36)',
-            background: curveOpen ? 'var(--cc-accent-soft, rgba(59,158,255,0.14))' : 'var(--cc-inset, #141519)',
-            color: curveOpen ? 'var(--cc-accent, #3b9eff)' : 'var(--text-secondary)',
-            opacity: canCurve ? 1 : 0.35,
-            cursor: canCurve ? 'pointer' : 'not-allowed',
-          }}
         >
           <svg width="12" height="12" viewBox="0 0 14 14" aria-hidden="true">
             <path

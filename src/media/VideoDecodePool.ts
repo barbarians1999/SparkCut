@@ -83,13 +83,19 @@ class PipeFrameReader {
     resolve: (buf: Buffer | null) => void;
     reject: (err: Error) => void;
     timer: ReturnType<typeof setTimeout>;
+    discardOnly: boolean;
   }> = [];
 
   constructor(proc: ChildProcess, frameBytes: number, mode: 'preview' | 'export' = 'preview') {
     this.proc = proc;
     this.frameBytes = frameBytes;
-    this.highWatermark = mode === 'export' ? frameBytes * 8 : frameBytes * 4;
-    this.lowWatermark = mode === 'export' ? frameBytes * 4 : frameBytes * 2;
+    const previewHighFrames = Math.max(
+      4,
+      Math.min(12, Math.floor((48 * 1024 * 1024) / Math.max(1, frameBytes))),
+    );
+    this.highWatermark = mode === 'export' ? frameBytes * 8 : frameBytes * previewHighFrames;
+    this.lowWatermark =
+      mode === 'export' ? frameBytes * 4 : frameBytes * Math.max(2, Math.floor(previewHighFrames / 2));
 
     proc.stdout?.on('data', (chunk: Buffer) => {
       if (chunk.length === 0 || this.ended) return;
@@ -187,17 +193,51 @@ class PipeFrameReader {
     return out;
   }
 
+  private discardFrameBuffer(): boolean {
+    if (this.totalBuffered < this.frameBytes) return false;
+    let remaining = this.frameBytes;
+    while (remaining > 0 && this.headIdx < this.chunks.length) {
+      const head = this.chunks[this.headIdx]!;
+      const avail = head.length - this.headOffset;
+      if (avail <= remaining) {
+        remaining -= avail;
+        this.headIdx += 1;
+        this.headOffset = 0;
+      } else {
+        this.headOffset += remaining;
+        remaining = 0;
+      }
+    }
+    this.totalBuffered -= this.frameBytes;
+    if (this.headIdx >= 64) {
+      this.chunks = this.chunks.slice(this.headIdx);
+      this.headIdx = 0;
+    }
+    this.maybeResumeStdout();
+    return true;
+  }
+
   private flushWaiters(): void {
     while (this.waiters.length > 0) {
-      const frame = this.popFrameBuffer();
-      if (frame) {
-        const w = this.waiters.shift()!;
-        clearTimeout(w.timer);
-        w.resolve(frame);
-        continue;
+      const w = this.waiters[0]!;
+      if (w.discardOnly) {
+        if (this.discardFrameBuffer()) {
+          this.waiters.shift();
+          clearTimeout(w.timer);
+          w.resolve(Buffer.alloc(0));
+          continue;
+        }
+      } else {
+        const frame = this.popFrameBuffer();
+        if (frame) {
+          this.waiters.shift();
+          clearTimeout(w.timer);
+          w.resolve(frame);
+          continue;
+        }
       }
       if (this.ended) {
-        const w = this.waiters.shift()!;
+        this.waiters.shift();
         clearTimeout(w.timer);
         w.resolve(null);
         continue;
@@ -215,9 +255,11 @@ class PipeFrameReader {
   }
 
   readNextFrame(timeoutMs = 15_000): Promise<Buffer | null> {
-    const immediate = this.popFrameBuffer();
-    if (immediate) return Promise.resolve(immediate);
-    if (this.ended) return Promise.resolve(null);
+    if (this.waiters.length === 0) {
+      const immediate = this.popFrameBuffer();
+      if (immediate) return Promise.resolve(immediate);
+    }
+    if (this.ended && this.totalBuffered < this.frameBytes) return Promise.resolve(null);
 
     return new Promise<Buffer | null>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -225,7 +267,26 @@ class PipeFrameReader {
         if (idx >= 0) this.waiters.splice(idx, 1);
         reject(new Error(`FFmpeg 解码读取帧超时 (${timeoutMs}ms): ${this.stderrText.slice(0, 300)}`));
       }, timeoutMs);
-      this.waiters.push({ resolve, reject, timer });
+      this.waiters.push({ resolve, reject, timer, discardOnly: false });
+      this.flushWaiters();
+    });
+  }
+
+  discardNextFrame(timeoutMs = 15_000): Promise<boolean> {
+    if (this.waiters.length === 0 && this.discardFrameBuffer()) {
+      return Promise.resolve(true);
+    }
+    if (this.ended && this.totalBuffered < this.frameBytes) return Promise.resolve(false);
+
+    return new Promise<boolean>((resolve, reject) => {
+      const wrappedResolve = (buf: Buffer | null) => resolve(buf !== null);
+      const timer = setTimeout(() => {
+        const idx = this.waiters.findIndex((w) => w.resolve === wrappedResolve);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        reject(new Error(`FFmpeg 解码跳帧超时 (${timeoutMs}ms): ${this.stderrText.slice(0, 300)}`));
+      }, timeoutMs);
+      this.waiters.push({ resolve: wrappedResolve, reject, timer, discardOnly: true });
+      this.flushWaiters();
     });
   }
 
@@ -288,6 +349,8 @@ interface DecoderStreamPipe {
   pixelFormat: 'rgba' | 'nv12';
   colorSpace: ColorSpaceTag;
   colorRange: ColorRangeTag;
+  frameStride: number;
+  batchStartFrame: number;
   nextFrameIndex: number;
   lastUsedAt: number;
   lastSurface: DecodedFrameSurface | null;
@@ -296,6 +359,19 @@ interface DecoderStreamPipe {
   inUse: number;
   /** Serialize reads on the same pipe so concurrent calls never scramble frame order. */
   tail: Promise<void>;
+}
+
+interface PendingStrideUpgrade {
+  assetId: string;
+  targetStride: number;
+  handoffFrame: number;
+  pixelFormat: 'rgba' | 'nv12';
+  width: number;
+  height: number;
+  fps: number;
+  cancelled: boolean;
+  inFlightPipe: DecoderStreamPipe | null;
+  readyPipe: DecoderStreamPipe | null;
 }
 
 export class DualModeVideoDecodePool implements IVideoDecodePool {
@@ -325,7 +401,10 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
 
   // Open persistent pipes (preview caps at maxPreviewPipes with O(1) LRU eviction; export keeps active cursors)
   private readonly openPipes = new Map<string, DecoderStreamPipe>();
+  private readonly pendingStrideUpgrades = new Map<string, PendingStrideUpgrade>();
+  private readonly pendingUpgradeTasks = new Set<Promise<void>>();
   private readonly pipeQueues = new Map<string, Promise<void>>();
+  private readonly lastRequestByPipe = new Map<string, { frame: number; step: number }>();
   private readonly pendingPipeDisposes = new Set<Promise<void>>();
   private readonly activeChildProcs = new Set<ChildProcess>();
   private readonly observedDecodeMethods = new Set<HwDecodeMethod>();
@@ -364,6 +443,151 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
       this.pendingPipeDisposes.delete(p);
     });
     return p;
+  }
+
+  private cancelPendingStrideUpgrade(pipeKey: string): void {
+    const pending = this.pendingStrideUpgrades.get(pipeKey);
+    if (!pending) return;
+    pending.cancelled = true;
+    this.pendingStrideUpgrades.delete(pipeKey);
+    const ready = pending.readyPipe;
+    const inFlight = pending.inFlightPipe;
+    pending.readyPipe = null;
+    pending.inFlightPipe = null;
+    if (ready) {
+      void this.trackPipeDispose(ready);
+    }
+    if (inFlight && inFlight !== ready) {
+      void this.trackPipeDispose(inFlight);
+    }
+  }
+
+  private startBackgroundStrideUpgrade(
+    pipeKey: string,
+    assetId: string,
+    srcPath: string,
+    handoffFrame: number,
+    fps: number,
+    width: number,
+    height: number,
+    srcWidth: number,
+    srcHeight: number,
+    srcFps: number,
+    hwMethod: HwDecodeMethod,
+    pixelFormat: 'rgba' | 'nv12',
+    colorSpace: ColorSpaceTag,
+    colorRange: ColorRangeTag,
+    targetStride: number,
+    genAtStart: number,
+  ): void {
+    this.cancelPendingStrideUpgrade(pipeKey);
+    const pending: PendingStrideUpgrade = {
+      assetId,
+      targetStride,
+      handoffFrame,
+      pixelFormat,
+      width,
+      height,
+      fps,
+      cancelled: false,
+      inFlightPipe: null,
+      readyPipe: null,
+    };
+    this.pendingStrideUpgrades.set(pipeKey, pending);
+
+    const task = (async () => {
+      let warmPipe: DecoderStreamPipe | null = null;
+      try {
+        warmPipe = await this.openVideoPipe(
+          pipeKey,
+          assetId,
+          srcPath,
+          handoffFrame,
+          fps,
+          width,
+          height,
+          srcWidth,
+          srcHeight,
+          srcFps,
+          hwMethod,
+          pixelFormat,
+          colorSpace,
+          colorRange,
+          targetStride,
+          true,
+        );
+        if (pending.cancelled || this.disposed || this.getAssetGen(assetId) !== genAtStart) {
+          await this.trackPipeDispose(warmPipe);
+          if (this.pendingStrideUpgrades.get(pipeKey) === pending) {
+            this.pendingStrideUpgrades.delete(pipeKey);
+          }
+          return;
+        }
+        // Expose inFlightPipe so immediate cancellation (e.g. rapid J/K/L mashing or seek)
+        // terminates the FFmpeg child process immediately instead of waiting for frame 1.
+        pending.inFlightPipe = warmPipe;
+        const firstBuf = await warmPipe.reader.readNextFrame();
+        pending.inFlightPipe = null;
+        if (
+          !firstBuf ||
+          pending.cancelled ||
+          this.disposed ||
+          this.getAssetGen(assetId) !== genAtStart
+        ) {
+          await this.trackPipeDispose(warmPipe);
+          if (this.pendingStrideUpgrades.get(pipeKey) === pending) {
+            this.pendingStrideUpgrades.delete(pipeKey);
+          }
+          return;
+        }
+        this.observedDecodeMethods.add(warmPipe.hwMethod);
+        this.observedDecodeFormats.add(warmPipe.pixelFormat);
+        const firstSurf: DecodedFrameSurface =
+          warmPipe.pixelFormat === 'nv12'
+            ? ({
+                format: 'nv12',
+                width,
+                height,
+                data: new Uint8Array(firstBuf.buffer, firstBuf.byteOffset, firstBuf.byteLength),
+                colorSpace: warmPipe.colorSpace,
+                colorRange: warmPipe.colorRange,
+              } satisfies Nv12Surface)
+            : ({
+                width,
+                height,
+                data: new Uint8Array(firstBuf.buffer, firstBuf.byteOffset, firstBuf.byteLength),
+                premultiplied: false,
+              } satisfies RgbaSurface);
+        warmPipe.lastSurface = firstSurf;
+        this.putCache(
+          `${assetId}:${srcPath}:${warmPipe.nextFrameIndex}:${warmPipe.pixelFormat}`,
+          assetId,
+          firstSurf,
+        );
+        warmPipe.nextFrameIndex += warmPipe.frameStride;
+        // Double-check cancellation right before publishing readyPipe
+        if (pending.cancelled || this.disposed || this.getAssetGen(assetId) !== genAtStart) {
+          await this.trackPipeDispose(warmPipe);
+          if (this.pendingStrideUpgrades.get(pipeKey) === pending) {
+            this.pendingStrideUpgrades.delete(pipeKey);
+          }
+          return;
+        }
+        pending.readyPipe = warmPipe;
+      } catch {
+        pending.inFlightPipe = null;
+        if (warmPipe) {
+          await this.trackPipeDispose(warmPipe);
+        }
+        if (this.pendingStrideUpgrades.get(pipeKey) === pending) {
+          this.pendingStrideUpgrades.delete(pipeKey);
+        }
+      }
+    })();
+    this.pendingUpgradeTasks.add(task);
+    void task.finally(() => {
+      this.pendingUpgradeTasks.delete(task);
+    });
   }
 
   private touchPipe(pipeKey: string, pipe: DecoderStreamPipe): void {
@@ -511,6 +735,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
         break;
       }
       if (!victimKey || !victimPipe) break;
+      this.cancelPendingStrideUpgrade(victimKey);
       this.openPipes.delete(victimKey);
       void this.trackPipeDispose(victimPipe);
     }
@@ -531,19 +756,29 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
     pixelFormat: 'rgba' | 'nv12',
     colorSpace: ColorSpaceTag,
     colorRange: ColorRangeTag,
+    frameStride = 1,
+    skipEvict = false,
   ): Promise<DecoderStreamPipe> {
-    this.evictOldestPreviewPipeIfNeeded(pipeKey, this.maxPreviewPipes - 1);
+    if (!skipEvict) {
+      this.evictOldestPreviewPipeIfNeeded(pipeKey, this.maxPreviewPipes - 1);
+    }
     const ffmpegPath = await this.ffmpegPathPromise;
     if (this.disposed) {
       throw new Error('VideoDecodePool 已释放。');
     }
     const seekSec = Math.max(0, startFrame / Math.max(1, fps));
+    const safeStride =
+      this.mode === 'preview' && Number.isFinite(frameStride)
+        ? Math.max(1, Math.min(16, Math.round(frameStride)))
+        : 1;
 
     const args: string[] = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
     const vfParts: string[] = [];
     if (pixelFormat === 'nv12' && hwMethod === 'd3d11va') {
       args.push('-hwaccel', 'd3d11va', '-hwaccel_output_format', 'd3d11');
-      vfParts.push('hwdownload', 'format=nv12');
+      if (safeStride === 1) {
+        vfParts.push('hwdownload', 'format=nv12');
+      }
     } else if (hwMethod !== 'none') {
       args.push('-hwaccel', hwMethod);
     }
@@ -555,11 +790,22 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
     if (Math.abs(srcFps - fps) >= 0.05) {
       vfParts.push(`fps=${fps}`);
     }
+    if (safeStride > 1) {
+      // Decimate skipped frames BEFORE hwdownload / scale / stdout pipe so GPU-decoded skipped
+      // frames never cross PCIe or Node buffers during 2x/4x/8x or reverse batch preview.
+      vfParts.push(`select='not(mod(n,${safeStride}))'`);
+      if (pixelFormat === 'nv12' && hwMethod === 'd3d11va') {
+        vfParts.push('hwdownload', 'format=nv12');
+      }
+    }
     if (srcWidth !== width || srcHeight !== height) {
       vfParts.push(`scale=${width}:${height}`);
     }
     if (vfParts.length > 0) {
       args.push('-vf', vfParts.join(','));
+    }
+    if (safeStride > 1) {
+      args.push('-fps_mode', 'passthrough');
     }
     args.push('-f', 'rawvideo', '-pix_fmt', pixelFormat, 'pipe:1');
 
@@ -587,6 +833,8 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
       pixelFormat,
       colorSpace,
       colorRange,
+      frameStride: safeStride,
+      batchStartFrame: startFrame,
       nextFrameIndex: startFrame,
       lastUsedAt: Date.now(),
       lastSurface: null,
@@ -732,6 +980,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
     frameIndex: number,
     fps = 30,
     preferredFormat: 'rgba' | 'nv12' = 'rgba',
+    opts?: { strideHint?: number },
   ): Promise<DecodedFrameSurface> {
     if (this.disposed) {
       throw new Error('VideoDecodePool 已释放。');
@@ -804,17 +1053,94 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
         ? 'none'
         : (hwCandidates[0] ?? 'none');
 
-      const maxForwardStep = this.mode === 'export' ? 24 : 8;
+      const maxForwardStep =
+        this.mode === 'export'
+          ? 24
+          : Math.min(64, Math.max(36, Math.round(safeFps * 1.5)));
+      const explicitStride =
+        this.mode === 'preview' &&
+        typeof opts?.strideHint === 'number' &&
+        Number.isFinite(opts.strideHint) &&
+        opts.strideHint >= 2
+          ? Math.max(1, Math.min(16, Math.round(opts.strideHint)))
+          : 1;
 
       return this.enqueuePipeTask(pipeKey, () =>
         this.withPreviewDecodeSlot(async () => {
           const queuedHit = this.touchCache(actualCacheKey);
           if (queuedHit) return queuedHit;
 
+          let effectiveStride = explicitStride;
+          let requestDelta = 0;
+          if (this.mode === 'preview') {
+            const prevReq = this.lastRequestByPipe.get(pipeKey);
+            requestDelta = prevReq ? safeFrame - prevReq.frame : 0;
+            if (
+              effectiveStride === 1 &&
+              prevReq &&
+              requestDelta >= 2 &&
+              requestDelta <= 16 &&
+              requestDelta === prevReq.step
+            ) {
+              effectiveStride = requestDelta;
+            }
+            this.lastRequestByPipe.set(pipeKey, { frame: safeFrame, step: requestDelta });
+          }
+
           const effectiveHw: HwDecodeMethod = this.swOnlyAssets.has(pipeKey) ? 'none' : preferredHw;
 
           const decodeViaPipe = async (hwMethod: HwDecodeMethod): Promise<DecodedFrameSurface> => {
             let pipe = this.openPipes.get(pipeKey);
+            const pendingUpgrade = this.pendingStrideUpgrades.get(pipeKey);
+            if (pendingUpgrade) {
+              // Once requests step at targetStride, verify the pre-warmed pipe matches the stream's
+              // actual stride phase (prevents a non-grid-aligned transition frame from stranding the upgrade).
+              const phaseMismatch =
+                requestDelta === pendingUpgrade.targetStride &&
+                (pendingUpgrade.handoffFrame - safeFrame) % pendingUpgrade.targetStride !== 0;
+              const upgradeStillMatches =
+                this.mode === 'preview' &&
+                !phaseMismatch &&
+                pendingUpgrade.targetStride === effectiveStride &&
+                pendingUpgrade.pixelFormat === actualFormat &&
+                pendingUpgrade.width === width &&
+                pendingUpgrade.height === height &&
+                Math.abs(pendingUpgrade.fps - safeFps) < 1e-4 &&
+                safeFrame <= pendingUpgrade.handoffFrame + maxForwardStep &&
+                (!pipe || safeFrame >= pipe.nextFrameIndex);
+              if (!upgradeStillMatches) {
+                this.cancelPendingStrideUpgrade(pipeKey);
+              } else if (pendingUpgrade.readyPipe) {
+                const warmPipe = pendingUpgrade.readyPipe;
+                const warmAligned =
+                  !warmPipe.reader.isClosed &&
+                  safeFrame >= warmPipe.nextFrameIndex &&
+                  safeFrame - warmPipe.nextFrameIndex <= maxForwardStep &&
+                  (safeFrame - warmPipe.nextFrameIndex) % warmPipe.frameStride === 0;
+                if (warmAligned) {
+                  // Zero-stall atomic handoff: adopt the pre-warmed GPU-select pipe
+                  // and dispose the lower-stride pipe asynchronously.
+                  pendingUpgrade.readyPipe = null;
+                  this.pendingStrideUpgrades.delete(pipeKey);
+                  if (pipe && pipe !== warmPipe) {
+                    this.openPipes.delete(pipeKey);
+                    void this.trackPipeDispose(pipe);
+                  }
+                  pipe = warmPipe;
+                  this.openPipes.set(pipeKey, pipe);
+                  this.evictOldestPreviewPipeIfNeeded(pipeKey, this.maxPreviewPipes);
+                } else if (safeFrame >= warmPipe.nextFrameIndex) {
+                  // Playhead reached or passed the ready pipe out of phase; discard and re-align.
+                  this.cancelPendingStrideUpgrade(pipeKey);
+                }
+              }
+            }
+
+            const strideAligned =
+              Boolean(pipe) &&
+              (pipe!.frameStride <= 1 ||
+                (safeFrame >= pipe!.nextFrameIndex &&
+                  (safeFrame - pipe!.nextFrameIndex) % pipe!.frameStride === 0));
             const canReuse =
               pipe &&
               !pipe.reader.isClosed &&
@@ -822,10 +1148,80 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
               pipe.width === width &&
               pipe.height === height &&
               Math.abs(pipe.fps - safeFps) < 1e-4 &&
+              strideAligned &&
               safeFrame >= pipe.nextFrameIndex &&
               safeFrame - pipe.nextFrameIndex <= maxForwardStep;
 
+            // When reusing a warm lower-stride pipe (e.g. paused/1x -> 2x/4x/8x or 2x -> 4x -> 8x)
+            // on ANY resolution (including <= 1080p), keep serving the current frame with zero stall
+            // while pre-warming a GPU-select replacement pipe ahead of the playhead.
+            if (
+              canReuse &&
+              this.mode === 'preview' &&
+              effectiveStride > pipe!.frameStride &&
+              effectiveStride >= 2 &&
+              !this.pendingStrideUpgrades.has(pipeKey)
+            ) {
+              const handoffFrame = safeFrame + effectiveStride * 6;
+              const totalClipFrames =
+                meta.durationSec && meta.durationSec > 0
+                  ? Math.floor(meta.durationSec * safeFps)
+                  : Number.POSITIVE_INFINITY;
+              if (handoffFrame < totalClipFrames) {
+                this.startBackgroundStrideUpgrade(
+                  pipeKey,
+                  assetId,
+                  srcPath,
+                  handoffFrame,
+                  safeFps,
+                  width,
+                  height,
+                  srcWidth,
+                  srcHeight,
+                  srcFps,
+                  hwMethod,
+                  actualFormat,
+                  colorSpace,
+                  colorRange,
+                  effectiveStride,
+                  genAtStart,
+                );
+              }
+            }
+
+            let isReverseBatchOpen = false;
             if (!canReuse) {
+              this.cancelPendingStrideUpgrade(pipeKey);
+              const revCandidateStep = pipe
+                ? pipe.batchStartFrame > safeFrame
+                  ? pipe.batchStartFrame - safeFrame
+                  : pipe.nextFrameIndex - pipe.frameStride - safeFrame
+                : 0;
+              const revStride =
+                explicitStride > 1
+                  ? explicitStride
+                  : revCandidateStep >= 2 && revCandidateStep <= 16
+                    ? revCandidateStep
+                    : 1;
+              const maxReverseGap = Math.max(24, revStride * 4);
+              const isNearReverseStep =
+                this.mode === 'preview' &&
+                Boolean(pipe) &&
+                !pipe!.reader.isClosed &&
+                ((safeFrame < pipe!.batchStartFrame &&
+                  pipe!.batchStartFrame - safeFrame <= maxReverseGap) ||
+                  (safeFrame < pipe!.nextFrameIndex &&
+                    pipe!.nextFrameIndex - safeFrame <= maxReverseGap));
+
+              let openStartFrame = safeFrame;
+              let openStride = this.mode === 'preview' ? effectiveStride : 1;
+              if (isNearReverseStep) {
+                const batchFrames = revStride === 1 ? 16 : 10;
+                const stepsBack = Math.min(batchFrames - 1, Math.floor(safeFrame / revStride));
+                openStartFrame = safeFrame - stepsBack * revStride;
+                openStride = revStride;
+              }
+              isReverseBatchOpen = openStartFrame < safeFrame;
               if (pipe) {
                 this.openPipes.delete(pipeKey);
                 await this.trackPipeDispose(pipe);
@@ -837,7 +1233,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
                 pipeKey,
                 assetId,
                 srcPath,
-                safeFrame,
+                openStartFrame,
                 safeFps,
                 width,
                 height,
@@ -848,6 +1244,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
                 actualFormat,
                 colorSpace,
                 colorRange,
+                openStride,
               );
               if (this.disposed || this.getAssetGen(assetId) !== genAtStart) {
                 await this.trackPipeDispose(pipe);
@@ -871,6 +1268,24 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
             const runStep = activePipe.tail.then(async () => {
               this.touchPipe(pipeKey, activePipe);
               while (activePipe.nextFrameIndex <= safeFrame) {
+                // Zero-copy discard skipped intermediate frames during fast forward stepping (2x/4x/8x)
+                // when we already have a lastSurface for EOF hold. In preview mode discard every
+                // skipped frame (including 2x stride=2 where gap===1) to avoid 3MB+ alloc/copy & LRU churn;
+                // in export mode keep safeFrame-1 buffered for exact EOF edge safety.
+                const skipGapThreshold = this.mode === 'preview' ? 0 : activePipe.frameStride;
+                if (
+                  !isReverseBatchOpen &&
+                  activePipe.lastSurface !== null &&
+                  safeFrame - activePipe.nextFrameIndex > skipGapThreshold
+                ) {
+                  const ok = await activePipe.reader.discardNextFrame();
+                  if (!ok) {
+                    resultSurface = activePipe.lastSurface;
+                    return;
+                  }
+                  activePipe.nextFrameIndex += activePipe.frameStride;
+                  continue;
+                }
                 const buf = await activePipe.reader.readNextFrame();
                 if (!buf) {
                   if (activePipe.lastSurface) {
@@ -912,7 +1327,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
                 if (activePipe.nextFrameIndex === safeFrame) {
                   resultSurface = surf;
                 }
-                activePipe.nextFrameIndex += 1;
+                activePipe.nextFrameIndex += activePipe.frameStride;
               }
             });
 
@@ -982,6 +1397,11 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
 
   evictAsset(assetId: string): void {
     this.assetGenerations.set(assetId, this.getAssetGen(assetId) + 1);
+    for (const [key, pending] of this.pendingStrideUpgrades.entries()) {
+      if (pending.assetId === assetId) {
+        this.cancelPendingStrideUpgrade(key);
+      }
+    }
     for (const [key, pipe] of this.openPipes.entries()) {
       if (pipe.assetId === assetId) {
         this.openPipes.delete(key);
@@ -1005,6 +1425,11 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
         this.swOnlyAssets.delete(key);
       }
     }
+    for (const key of this.lastRequestByPipe.keys()) {
+      if (key.startsWith(prefix)) {
+        this.lastRequestByPipe.delete(key);
+      }
+    }
   }
 
   getStats(): {
@@ -1020,14 +1445,17 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
     decodeMethodSummary: string;
     hwDecodeUsed: boolean;
     decodePixelFormat: 'rgba' | 'nv12';
+    activePipeStrides: Record<string, number>;
   } {
     let pipeBufferedBytes = 0;
     let peakPipeBufferedBytes = 0;
+    const activePipeStrides: Record<string, number> = {};
     for (const pipe of this.openPipes.values()) {
       pipeBufferedBytes += pipe.reader.bufferedBytes;
       if (pipe.reader.peakBufferedBytes > peakPipeBufferedBytes) {
         peakPipeBufferedBytes = pipe.reader.peakBufferedBytes;
       }
+      activePipeStrides[pipe.assetId] = pipe.frameStride;
     }
     const activeDecodeMethods = Array.from(
       new Set(Array.from(this.openPipes.values()).map((p) => p.hwMethod)),
@@ -1056,6 +1484,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
       decodeMethodSummary,
       hwDecodeUsed,
       decodePixelFormat,
+      activePipeStrides,
     };
   }
 
@@ -1064,6 +1493,9 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
     while (this.previewDecodeWaiters.length > 0) {
       const w = this.previewDecodeWaiters.shift();
       w?.();
+    }
+    for (const key of Array.from(this.pendingStrideUpgrades.keys())) {
+      this.cancelPendingStrideUpgrade(key);
     }
     const closing = Array.from(this.openPipes.values()).map((pipe) => this.trackPipeDispose(pipe));
     this.openPipes.clear();
@@ -1085,7 +1517,11 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
     this.probeCache.clear();
     this.keyframeWarmupStarted.clear();
     this.inFlight.clear();
-    await Promise.all([...closing, ...this.pendingPipeDisposes]);
+    this.lastRequestByPipe.clear();
+    await Promise.all([...closing, ...this.pendingUpgradeTasks, ...this.pendingPipeDisposes]);
+    if (this.pendingPipeDisposes.size > 0) {
+      await Promise.all([...this.pendingPipeDisposes]);
+    }
   }
 }
 

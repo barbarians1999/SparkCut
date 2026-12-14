@@ -67,7 +67,7 @@ import {
   formatFontSizeScale,
 } from '../utils/fontSizeScale';
 import { MediaCleanupModal } from './MediaCleanupModal';
-import { SubtitleListPanel } from './library/SubtitleListPanel';
+import { SubtitleListPanel, type UpdateCaptionsResult } from './library/SubtitleListPanel';
 import {
   extractEditableCuesForTrack,
   resolveDefaultTargetTrack,
@@ -169,11 +169,11 @@ export interface LibraryPanelProps extends LibraryPanelWatchProps {
   onApplyTransition: (transitionType: string) => Promise<void>;
   onAddAuthoredItem: (entry: Record<string, unknown>) => Promise<void>;
   onUpdateTextProps?: (itemId: string, propsPatch: Record<string, unknown>) => Promise<void>;
-  onUpdateCaptions: (args: Record<string, unknown>) => Promise<boolean | void>;
+  onUpdateCaptions: (args: Record<string, unknown>) => Promise<UpdateCaptionsResult>;
   onOpenTranscriptWorkspace?: () => void;
   onSeekFrame?: (frame: number) => void;
   selectedCueId?: string | null;
-  onSelectCue?: (cueId: string | null) => void;
+  onSelectCue?: (cueId: string | null, opts?: { fromPlaybackFollow?: boolean }) => void;
   isPlaying?: boolean;
   selectedAssetId?: string | null;
   onSelectAsset?: (asset: MediaAsset) => void;
@@ -939,18 +939,7 @@ export const LibraryPanel = memo(function LibraryPanel({
           {tab === 'media' && (
             <div className="zrjd-lib-section">
               {watchDrawerOpen && (
-                <div
-                  style={{
-                    padding: 10,
-                    borderRadius: 7,
-                    background: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-subtle)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 8,
-                    marginBottom: 6,
-                  }}
-                >
+                <div className="zrjd-lib-drawer">
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                     <span style={{ fontSize: 11.5, fontWeight: 600 }}>
                       {tt('自动入库监听目录', 'Watched Auto-Import Folders')}
@@ -978,15 +967,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                       {projectWatchRules.map((rule) => (
                         <div
                           key={rule.id}
-                          style={{
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 4,
-                            padding: '6px 8px',
-                            borderRadius: 6,
-                            border: '1px solid var(--border-subtle)',
-                            fontSize: 11,
-                          }}
+                          className="zrjd-lib-rule-row"
                         >
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                             <span
@@ -1083,24 +1064,13 @@ export const LibraryPanel = memo(function LibraryPanel({
               )}
 
               {/* Quick Solid / Gradient Backdrop Creator */}
-              <div
-                style={{
-                  marginTop: 6,
-                  padding: 10,
-                  borderRadius: 7,
-                  background: 'var(--bg-elevated)',
-                  border: '1px solid var(--border-subtle)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 8,
-                }}
-              >
+              <div className="zrjd-lib-card" style={{ marginTop: 6 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                   <span style={{ fontSize: 11.5, fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                     <Palette size={13} color="var(--accent)" />
                     {tt('添加纯色 / 渐变底图', 'Quick Solid / Gradient')}
                   </span>
-                  <div className="zrjd-chip-group">
+                  <SegmentedTabsContainer activeKey={solidMode} className="zrjd-chip-group zrjd-seg-chip-group">
                     <button
                       type="button"
                       className={`zrjd-chip ${solidMode === 'solid' ? 'active' : ''}`}
@@ -1117,7 +1087,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                     >
                       {tt('渐变', 'Gradient')}
                     </button>
-                  </div>
+                  </SegmentedTabsContainer>
                 </div>
 
                 {solidMode === 'solid' ? (
@@ -1202,7 +1172,7 @@ export const LibraryPanel = memo(function LibraryPanel({
 
           {tab === 'sfx' && (
             <div className="zrjd-lib-section">
-              <div className="zrjd-chip-group">
+              <SegmentedTabsContainer activeKey={audioCat} className="zrjd-chip-group zrjd-seg-chip-group">
                 {(
                   [
                     { id: 'all', label: tt('全部', 'All') },
@@ -1223,7 +1193,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                     {cat.label}
                   </button>
                 ))}
-              </div>
+              </SegmentedTabsContainer>
 
               <div className="zrjd-asset-list">
                 {filteredAudio.length === 0 ? (
@@ -1665,7 +1635,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                           <span
                             style={{
                               color: String(st.color ?? '#ffffff'),
-                              fontWeight: Number(st.fontWeight ?? 700),
+                              fontWeight: Number(st.fontWeight ?? 400),
                               fontStyle: st.fontStyle === 'italic' ? 'italic' : 'normal',
                               textDecoration: st.textDecoration === 'underline' ? 'underline' : 'none',
                               backgroundColor: bgCss,
@@ -1988,6 +1958,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                   onChangeTrackId={setActiveCaptionTrackId}
                   searchQuery={search}
                   playheadFrame={playheadFrame}
+                  playheadFrameRef={playheadFrameRef}
                   isPlaying={isPlaying}
                   disabled={disabled}
                   selectedCueId={selectedCueId}

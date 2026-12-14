@@ -12,8 +12,10 @@ import type { TimelineDoc, TrackId } from '../../../core/types';
 import { useT } from '../../i18n/locale';
 import { frameToCueStartMs } from '../../utils/subtitleListUtils';
 import {
+  computeTimelineBlockWidthPx,
   extractEditableCuesForTrack,
   findNearestSnap,
+  insertFrameIntoSortedTargets,
   rangeIntersectsWindow,
   type EditableCaptionCue,
   type TimelineFrameWindow,
@@ -22,7 +24,8 @@ import {
 export interface CaptionTrackLaneProps {
   timeline: TimelineDoc;
   trackId: TrackId;
-  playheadFrame: number;
+  playheadFrame?: number;
+  getPlayheadFrame?: () => number;
   pxPerFrame: number;
   visibleWindow: TimelineFrameWindow;
   locked: boolean;
@@ -44,7 +47,8 @@ interface CuePreviewState {
 export const CaptionTrackLane = memo(function CaptionTrackLane({
   timeline,
   trackId,
-  playheadFrame,
+  playheadFrame = 0,
+  getPlayheadFrame,
   pxPerFrame,
   visibleWindow,
   locked,
@@ -130,7 +134,6 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
   ) => {
     if (e.button !== 0) return;
     e.stopPropagation();
-    onPausePlayback?.();
     const cue = cues[cueIdx];
     if (!cue) return;
     onSelectCue(cue.id);
@@ -146,6 +149,9 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
     const prevCue = cueIdx > 0 ? cues[cueIdx - 1] : undefined;
     const nextCue = cueIdx + 1 < cues.length ? cues[cueIdx + 1] : undefined;
     const thresholdFrames = Math.max(2, Math.round(8 / Math.max(0.01, pxPerFrame)));
+    const dragSnapTargets = snapping
+      ? insertFrameIntoSortedTargets(snapTargets, getPlayheadFrame ? getPlayheadFrame() : playheadFrame)
+      : snapTargets;
 
     const prevWasSeamAdjacent = Boolean(prevCue && Math.abs(origStart - prevCue.endMs) <= frameMs * 1.5);
     const nextWasSeamAdjacent = Boolean(nextCue && Math.abs(nextCue.startMs - origEnd) <= frameMs * 1.5);
@@ -163,7 +169,14 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
       });
     };
 
+    let dragStarted = false;
+
     const onMove = (ev: MouseEvent) => {
+      if (!dragStarted) {
+        if (Math.abs(ev.clientX - originX) < 3) return;
+        dragStarted = true;
+        onPausePlayback?.();
+      }
       const rawDeltaFrames = (ev.clientX - originX) / Math.max(0.01, pxPerFrame);
       const rawDeltaMs = Math.round(rawDeltaFrames * frameMs);
       let guide: number | null = null;
@@ -174,7 +187,7 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
         if (snapping) {
           const candStartFrame = Math.round(candStart / frameMs);
           const candEndFrame = Math.round((candStart + origDur) / frameMs);
-          const snap = findNearestSnap(snapTargets, [candStartFrame, candEndFrame], thresholdFrames);
+          const snap = findNearestSnap(dragSnapTargets, [candStartFrame, candEndFrame], thresholdFrames);
           if (snap.guideFrame !== null) {
             candStart = Math.max(0, Math.round((candStartFrame + snap.delta) * frameMs));
             guide = snap.guideFrame;
@@ -190,7 +203,7 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
         let candStart = Math.max(0, Math.min(origEnd - minCueMs, origStart + rawDeltaMs));
         if (snapping) {
           const candFrame = Math.round(candStart / frameMs);
-          const snap = findNearestSnap(snapTargets, [candFrame], thresholdFrames);
+          const snap = findNearestSnap(dragSnapTargets, [candFrame], thresholdFrames);
           if (snap.guideFrame !== null) {
             candStart = Math.max(0, Math.min(origEnd - minCueMs, Math.round((candFrame + snap.delta) * frameMs)));
             guide = snap.guideFrame;
@@ -212,7 +225,7 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
         let candEnd = Math.max(origStart + minCueMs, origEnd + rawDeltaMs);
         if (snapping) {
           const candFrame = Math.round(candEnd / frameMs);
-          const snap = findNearestSnap(snapTargets, [candFrame], thresholdFrames);
+          const snap = findNearestSnap(dragSnapTargets, [candFrame], thresholdFrames);
           if (snap.guideFrame !== null) {
             candEnd = Math.max(origStart + minCueMs, Math.round((candFrame + snap.delta) * frameMs));
             guide = snap.guideFrame;
@@ -285,7 +298,8 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
 
   const splitCue = async (cue: EditableCaptionCue) => {
     if (!onRunTool) return;
-    const playheadMs = Math.round(playheadFrame * frameMs);
+    const curFrame = getPlayheadFrame ? getPlayheadFrame() : playheadFrame;
+    const playheadMs = Math.round(curFrame * frameMs);
     const midMs = Math.round((cue.startMs + cue.endMs) / 2);
     const splitMs =
       playheadMs > cue.startMs + minCueMs && playheadMs < cue.endMs - minCueMs
@@ -375,20 +389,34 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
         const effStartMs = ov?.startMs ?? cue.startMs;
         const effEndMs = ov?.endMs ?? cue.endMs;
         const startFrame = effStartMs / frameMs;
-        const durFrames = Math.max(1, (effEndMs - effStartMs) / frameMs);
-        if (!rangeIntersectsWindow(startFrame, durFrames, visibleWindow)) {
+        const rawDurFrames = Math.max(0, (effEndMs - effStartMs) / frameMs);
+        if (!rangeIntersectsWindow(startFrame, Math.max(1, rawDurFrames), visibleWindow)) {
           return null;
         }
+        const nextCue = idx + 1 < cues.length ? cues[idx + 1] : undefined;
+        const nextStartMs = nextCue
+          ? (preview?.overrides[nextCue.id]?.startMs ?? nextCue.startMs)
+          : undefined;
         const leftPx = startFrame * pxPerFrame;
-        const widthPx = Math.max(6, durFrames * pxPerFrame);
+        const rawWidthPx = rawDurFrames * pxPerFrame;
+        const nextLeftPx =
+          nextStartMs !== undefined ? (nextStartMs / frameMs) * pxPerFrame : undefined;
+        const widthPx = computeTimelineBlockWidthPx(leftPx, rawWidthPx, nextLeftPx, 2);
+        const isCompactCue = widthPx < 24;
+        const isNarrowCue = widthPx < 10;
+        const isHairlineCue = widthPx < 4;
         const isSelected = selectedCueId === cue.id;
         const isEditing = editingCueId === cue.id;
-        const nextCue = idx + 1 < cues.length ? cues[idx + 1] : undefined;
 
         return (
           <div
             key={cue.id}
-            className={`zrjd-caption-track-cue${isSelected ? ' selected' : ''}`}
+            className={`zrjd-caption-track-cue${isSelected ? ' selected' : ''}${
+              isEditing ? ' is-editing' : ''
+            }`}
+            data-compact-cue={isCompactCue ? 'true' : undefined}
+            data-narrow-cue={isNarrowCue ? 'true' : undefined}
+            data-hairline-cue={isHairlineCue ? 'true' : undefined}
             style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
             title={cue.text}
             onMouseDown={(e) => {
@@ -443,9 +471,9 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
                   }
                 }}
               />
-            ) : (
+            ) : !isNarrowCue ? (
               <span className="zrjd-caption-cue-text">{cue.text}</span>
-            )}
+            ) : null}
 
             {!locked && widthPx >= 12 && (
               <div

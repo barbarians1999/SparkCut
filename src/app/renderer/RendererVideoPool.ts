@@ -13,6 +13,7 @@ export interface DecodeFrameRequestOptions {
   quality?: PreviewQualityTier;
   acceptNv12?: boolean;
   signal?: AbortSignal;
+  strideHint?: number;
 }
 
 const STATIC_IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.bmp', '.avif', '.tif', '.tiff'];
@@ -55,6 +56,7 @@ export class RendererVideoPool implements VideoDecodePool {
   private readonly inFlight = new Map<string, InFlightEntry>();
   private readonly assetGenerations = new Map<string, number>();
   private globalGeneration = 0;
+  private playbackStrideHint = 1;
   private disposed = false;
 
   constructor(
@@ -72,6 +74,15 @@ export class RendererVideoPool implements VideoDecodePool {
   updateEndpoint(baseUrl: string, token: string): void {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.token = token;
+  }
+
+  setPlaybackStrideHint(stride: number): void {
+    if (this.mode === 'export') {
+      this.playbackStrideHint = 1;
+      return;
+    }
+    this.playbackStrideHint =
+      Number.isFinite(stride) && stride >= 2 ? Math.max(1, Math.min(16, Math.round(stride))) : 1;
   }
 
   getQualityMode(): PreviewQualityTier {
@@ -337,6 +348,20 @@ export class RendererVideoPool implements VideoDecodePool {
     }
 
     const promise = (async (): Promise<DecodedFrameSurface> => {
+      const effectiveStride =
+        this.mode === 'preview'
+          ? Math.max(
+              1,
+              Math.min(
+                16,
+                Math.round(
+                  opts?.strideHint && Number.isFinite(opts.strideHint) && opts.strideHint >= 2
+                    ? opts.strideHint
+                    : this.playbackStrideHint,
+                ),
+              ),
+            )
+          : 1;
       const acceptSuffix = reqFormat === 'nv12' ? '&accept=nv12' : '';
       const url = `${this.baseUrl}/api/decode-frame?quality=${encodeURIComponent(effectiveQuality)}${acceptSuffix}`;
       const res = await fetch(url, {
@@ -352,6 +377,7 @@ export class RendererVideoPool implements VideoDecodePool {
           fps,
           mode: this.mode,
           quality: effectiveQuality,
+          ...(effectiveStride > 1 ? { stride: effectiveStride } : {}),
         }),
         ...(controller ? { signal: controller.signal } : {}),
       });

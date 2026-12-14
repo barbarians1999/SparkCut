@@ -27,6 +27,16 @@ import { formatAspectLabel } from '../utils/format';
 import { SkinPicker } from './SkinPicker';
 import { PillSelect } from './ui/PillSelect';
 
+function formatFrameTimeLabel(frameMs?: number | null): string {
+  if (typeof frameMs !== 'number' || !Number.isFinite(frameMs) || frameMs < 0) {
+    return '--.- ms';
+  }
+  if (frameMs >= 1000) {
+    return `${Math.min(frameMs / 1000, 99.9).toFixed(1)} s`;
+  }
+  return `${frameMs.toFixed(1)} ms`;
+}
+
 interface StaleSessionEntry {
   sessionId: string;
   projectId?: string;
@@ -409,9 +419,7 @@ export function TopBar({
         >
           {isGpu ? <Zap size={12} /> : <Cpu size={12} />}
           <span>{isGpu ? tt('显卡加速就绪', 'GPU Ready') : tt('处理器兼容模式', 'Compatibility Mode')}</span>
-          {telemetry && (
-            <span className="zrjd-status-ms">{telemetry.frameMs.toFixed(1)} ms</span>
-          )}
+          <span className="zrjd-status-ms">{formatFrameTimeLabel(telemetry?.frameMs)}</span>
         </div>
 
         {hwPolicy && (

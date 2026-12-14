@@ -16,7 +16,7 @@ export const DEFAULT_TEXT_STYLE_CARDS: readonly SavedTextStyleItem[] = [
     style: {
       textStylePreset: 'clean',
       color: '#ffffff',
-      fontWeight: 700,
+      fontWeight: 400,
       fontStyle: 'normal',
       textDecoration: 'none',
       strokeWidth: 0,

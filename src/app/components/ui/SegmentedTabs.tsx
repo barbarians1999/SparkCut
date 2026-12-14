@@ -27,7 +27,7 @@ export const SegmentedTabsContainer: React.FC<SegmentedTabsContainerProps> = ({
     const el = containerRef.current;
     if (!el) return;
     const activeEl = el.querySelector<HTMLElement>(
-      '[aria-selected="true"], [aria-pressed="true"], .active, .is-active',
+      '[aria-selected="true"], [aria-pressed="true"], [aria-checked="true"], .active, .is-active',
     );
     if (!activeEl) {
       setRect((prev) => (prev === null ? prev : null));

@@ -207,3 +207,104 @@ export function buildTimeShiftUpdates<T extends SubtitleListCueLike>(
   }
   return { updates, shiftedCount: updates.length };
 }
+
+const CJK_OR_FULLWIDTH_END_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]$/;
+const CJK_OR_FULLWIDTH_START_RE = /^[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/;
+
+export type CueSplitAtCaretPlan =
+  | { kind: 'split'; leftText: string; rightText: string; splitMs: number }
+  | { kind: 'commit_only' }
+  | { kind: 'too_short' };
+
+export function planCueSplitAtCaret(
+  text: string,
+  startMs: number,
+  endMs: number,
+  selectionStart: number,
+  selectionEnd: number,
+  minHalfMs: number,
+): CueSplitAtCaretPlan {
+  const selStart = Math.max(0, Math.min(text.length, Math.round(selectionStart)));
+  const selEnd = Math.max(selStart, Math.min(text.length, Math.round(selectionEnd)));
+  const leftText = text.slice(0, selStart).trim();
+  const rightText = text.slice(selEnd).trim();
+  if (!leftText || !rightText) {
+    return { kind: 'commit_only' };
+  }
+
+  const safeMinHalf = Math.max(20, Math.round(minHalfMs));
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs - startMs < safeMinHalf * 2) {
+    return { kind: 'too_short' };
+  }
+
+  const leftCount = [...leftText.replace(/\s+/g, '')].length || [...leftText].length;
+  const rightCount = [...rightText.replace(/\s+/g, '')].length || [...rightText].length;
+  const ratio = leftCount / Math.max(1, leftCount + rightCount);
+  const rawSplitMs = Math.round(startMs + (endMs - startMs) * ratio);
+  const splitMs = Math.max(startMs + safeMinHalf, Math.min(endMs - safeMinHalf, rawSplitMs));
+  return { kind: 'split', leftText, rightText, splitMs };
+}
+
+export function joinCueTexts(
+  leftText: string,
+  rightText: string,
+): {
+  mergedText: string;
+  joinCaretForBackward: number;
+  joinCaretForForward: number;
+} {
+  const a = leftText.trim();
+  const b = rightText.trim();
+  if (!a && !b) {
+    return { mergedText: '', joinCaretForBackward: 0, joinCaretForForward: 0 };
+  }
+  if (!a) {
+    return { mergedText: b, joinCaretForBackward: 0, joinCaretForForward: 0 };
+  }
+  if (!b) {
+    return { mergedText: a, joinCaretForBackward: a.length, joinCaretForForward: a.length };
+  }
+  const sep = CJK_OR_FULLWIDTH_END_RE.test(a) || CJK_OR_FULLWIDTH_START_RE.test(b) ? '' : ' ';
+  const mergedText = `${a}${sep}${b}`;
+  return {
+    mergedText,
+    joinCaretForBackward: a.length + sep.length,
+    joinCaretForForward: a.length,
+  };
+}
+
+export type CueSplitByTimePlan =
+  | { kind: 'split'; leftText: string; rightText: string; splitMs: number; usedPlayhead: boolean }
+  | { kind: 'too_short' };
+
+export function planCueSplitByTime(
+  text: string,
+  startMs: number,
+  endMs: number,
+  playheadMs: number,
+  minHalfMs: number,
+): CueSplitByTimePlan {
+  const safeMinHalf = Math.max(20, Math.round(minHalfMs));
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs - startMs < safeMinHalf * 2) {
+    return { kind: 'too_short' };
+  }
+
+  const usedPlayhead =
+    Number.isFinite(playheadMs) &&
+    playheadMs >= startMs + safeMinHalf &&
+    playheadMs <= endMs - safeMinHalf;
+  const splitMs = usedPlayhead ? Math.round(playheadMs) : Math.round((startMs + endMs) / 2);
+
+  const trimmed = text.trim() || text;
+  const chars = [...trimmed];
+  let leftText = trimmed;
+  let rightText = trimmed;
+  if (chars.length >= 2) {
+    const ratio = (splitMs - startMs) / Math.max(1, endMs - startMs);
+    const charIdx = Math.max(1, Math.min(chars.length - 1, Math.round(chars.length * ratio)));
+    leftText = chars.slice(0, charIdx).join('').trim() || trimmed;
+    rightText = chars.slice(charIdx).join('').trim() || trimmed;
+  }
+
+  return { kind: 'split', leftText, rightText, splitMs, usedPlayhead };
+}
