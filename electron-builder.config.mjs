@@ -59,5 +59,6 @@ export default {
     target: ['AppImage', 'deb', 'dir'],
     icon: 'public/sparkcut-icon.png',
     category: 'AudioVideo',
+    maintainer: 'SparkCut <barbarians1999@users.noreply.github.com>',
   },
 };

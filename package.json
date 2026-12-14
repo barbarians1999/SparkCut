@@ -4,6 +4,8 @@
   "version": "0.2.1",
   "description": "SparkCut (星火剪) — Cross-platform local-first video editor with unified GPU compositor and AI MCP/CLI automation.",
   "license": "AGPL-3.0-or-later",
+  "author": "SparkCut <barbarians1999@users.noreply.github.com>",
+  "homepage": "https://github.com/barbarians1999/SparkCut",
   "type": "module",
   "main": "dist-electron/main.mjs",
   "bin": {
