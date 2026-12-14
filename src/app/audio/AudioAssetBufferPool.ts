@@ -274,7 +274,7 @@ export class AudioAssetBufferPool {
             right: decoded.right,
             byteLength,
           };
-          if (!this.disposed) {
+          if (!this.disposed && !controller.signal.aborted) {
             this.touchAndInsert(block);
           }
           return block;

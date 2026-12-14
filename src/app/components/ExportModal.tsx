@@ -86,6 +86,14 @@ function defaultJianyingCandidates(platform: string): JianyingRootCandidate[] {
   ];
 }
 
+function syncOutputPathExtension(currentPath: string, nextExt: string): string {
+  const trimmed = currentPath.trim();
+  if (!trimmed) return currentPath;
+  const normalizedExt = nextExt.replace(/^\./, '').toLowerCase();
+  if (!normalizedExt) return currentPath;
+  return trimmed.replace(/\.(mp4|webm|mov|mp3|wav|srt|txt|fcpxml|xml)$/i, `.${normalizedExt}`);
+}
+
 function countTrackCues(timeline: TimelineDoc, trackId: string): number {
   const cfg = timeline.tracks[trackId];
   const caps = cfg?.captions ?? (trackId === 'C1' ? timeline.captions : null);
@@ -179,6 +187,7 @@ export function ExportModal({
   const [completedSummary, setCompletedSummary] = useState<string | null>(null);
   const [verifyResult, setVerifyResult] = useState<VerifyExportResult | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -679,6 +688,18 @@ export function ExportModal({
   const isRunning =
     submitting || jobState?.status === 'queued' || jobState?.status === 'rendering';
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape' && !submitting) {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [submitting, onClose]);
+
   const tabs: Array<{ id: ExportTabId; label: string; icon: typeof Film }> = [
     { id: 'video', label: tt('成片视频', 'Video'), icon: Film },
     { id: 'audio', label: tt('纯音轨', 'Audio'), icon: Music },
@@ -696,6 +717,9 @@ export function ExportModal({
       <div className="zrjd-modal-backdrop" onClick={onClose}>
         <div
           className="zrjd-modal zrjd-modal-lg"
+          role="dialog"
+          aria-modal="true"
+          aria-label={tt('导出 — {name}', 'Export — {name}', { name: project.name })}
           style={{ width: 'min(680px, 95vw)' }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -751,6 +775,25 @@ export function ExportModal({
                   }}
                   onClick={() => {
                     setTab(tItem.id);
+                    const targetExt =
+                      tItem.id === 'video'
+                        ? videoCodec === 'vp8'
+                          ? 'webm'
+                          : videoCodec === 'prores'
+                            ? 'mov'
+                            : 'mp4'
+                        : tItem.id === 'audio'
+                          ? audioCodec
+                          : tItem.id === 'alpha'
+                            ? 'mov'
+                            : tItem.id === 'subtitles'
+                              ? subFormat
+                              : tItem.id === 'fcpxml'
+                                ? 'fcpxml'
+                                : '';
+                    if (targetExt) {
+                      setOutputPath((p) => syncOutputPathExtension(p, targetExt));
+                    }
                     setError(null);
                     setCompletedSummary(null);
                     setCompletedFilePath(null);
@@ -785,7 +828,13 @@ export function ExportModal({
                       disabled={isRunning}
                       value={videoCodec}
                       aria-label={tt('视频格式', 'Format')}
-                      onChange={(val) => setVideoCodec(val as typeof videoCodec)}
+                      onChange={(val) => {
+                        const nextCodec = val as typeof videoCodec;
+                        setVideoCodec(nextCodec);
+                        const nextExt =
+                          nextCodec === 'vp8' ? 'webm' : nextCodec === 'prores' ? 'mov' : 'mp4';
+                        setOutputPath((p) => syncOutputPathExtension(p, nextExt));
+                      }}
                       options={[
                         { value: 'h264', label: tt('通用高清 MP4 (H.264)', 'Standard MP4 (H.264)') },
                         { value: 'hevc', label: tt('高画质小体积 MP4 (H.265)', 'Compact High Quality MP4 (H.265)') },
@@ -891,13 +940,6 @@ export function ExportModal({
 
             {tab === 'audio' && (
               <>
-                <div className="zrjd-export-note">
-                  {tt(
-                    '仅导出时间轴上的全部混音音轨（保留音量关键帧、交叉淡化与人声自动压低背景音），不写入视频画面。',
-                    'Exports the mixed audio track only (preserving volume curves, crossfades, and ducking) without video.',
-                  )}
-                </div>
-
                 <label className="zrjd-field">
                   <span>{tt('音频格式', 'Audio Format')}</span>
                   <div className="zrjd-chip-group">
@@ -905,7 +947,10 @@ export function ExportModal({
                       type="button"
                       disabled={isRunning}
                       className={`zrjd-chip ${audioCodec === 'mp3' ? 'active' : ''}`}
-                      onClick={() => setAudioCodec('mp3')}
+                      onClick={() => {
+                        setAudioCodec('mp3');
+                        setOutputPath((p) => syncOutputPathExtension(p, 'mp3'));
+                      }}
                     >
                       {tt('MP3 音轨（体积小 · 通用）', 'MP3 Audio (Compact)')}
                     </button>
@@ -913,7 +958,10 @@ export function ExportModal({
                       type="button"
                       disabled={isRunning}
                       className={`zrjd-chip ${audioCodec === 'wav' ? 'active' : ''}`}
-                      onClick={() => setAudioCodec('wav')}
+                      onClick={() => {
+                        setAudioCodec('wav');
+                        setOutputPath((p) => syncOutputPathExtension(p, 'wav'));
+                      }}
                     >
                       {tt('WAV 无损音轨（高音质母带）', 'Lossless WAV')}
                     </button>
@@ -924,13 +972,6 @@ export function ExportModal({
 
             {tab === 'alpha' && (
               <>
-                <div className="zrjd-export-note">
-                  {tt(
-                    '生成带直通透明通道 (Alpha) 的 ProRes 4444 MOV 文件，可直接拖入 Premiere、达芬奇或剪映叠在实拍画面上使用。',
-                    'Exports straight-alpha ProRes 4444 MOV ready to overlay in Premiere, Resolve, or Jianying.',
-                  )}
-                </div>
-
                 <label className="zrjd-field">
                   <span>{tt('导出范围', 'Layer Scope')}</span>
                   <div className="zrjd-chip-group">
@@ -1002,13 +1043,6 @@ export function ExportModal({
 
             {tab === 'subtitles' && (
               <>
-                <div className="zrjd-export-note">
-                  {tt(
-                    '将所选字幕轨的句段与时间轴直接保存为标准 .srt 字幕文件或纯文本 .txt 文稿。',
-                    'Save the selected caption track as standard .srt subtitles or plain .txt transcript.',
-                  )}
-                </div>
-
                 <div className="zrjd-two-col">
                   <label className="zrjd-field">
                     <span>{tt('选择字幕轨道', 'Caption Track')}</span>
@@ -1030,7 +1064,11 @@ export function ExportModal({
                       disabled={isRunning}
                       value={subFormat}
                       aria-label={tt('文件格式', 'File Format')}
-                      onChange={(val) => setSubFormat(val as 'srt' | 'txt')}
+                      onChange={(val) => {
+                        const nextFmt = val as 'srt' | 'txt';
+                        setSubFormat(nextFmt);
+                        setOutputPath((p) => syncOutputPathExtension(p, nextFmt));
+                      }}
                       options={[
                         { value: 'srt', label: tt('标准字幕 (SubRip .srt)', 'SubRip (.srt)') },
                         { value: 'txt', label: tt('纯文本稿 (.txt)', 'Plain Text (.txt)') },
@@ -1052,13 +1090,6 @@ export function ExportModal({
 
             {tab === 'fcpxml' && (
               <>
-                <div className="zrjd-export-note">
-                  {tt(
-                    '生成符合行业规范的 .fcpxml 剪辑工程，包含主轨素材引用、B-roll 画中画轨、音频轨、转场与精确分数时间码。',
-                    'Generates standard .fcpxml with primary spine clips, B-roll lanes, audio tracks, transitions, and rational timecodes.',
-                  )}
-                </div>
-
                 <label className="zrjd-field">
                   <span>{tt('目标剪辑软件', 'Target Software')}</span>
                   <div className="zrjd-chip-group">
@@ -1100,13 +1131,6 @@ export function ExportModal({
 
             {tab === 'jianying' && (
               <>
-                <div className="zrjd-export-note">
-                  {tt(
-                    '直接向本机剪映或 CapCut 草稿库写入明文草稿文件夹（draft_content.json / draft_meta_info.json），无需打开外部软件。',
-                    'Writes plaintext Jianying / CapCut draft files directly into your local draft library.',
-                  )}
-                </div>
-
                 <label className="zrjd-field">
                   <span>{tt('草稿名称', 'Draft Name')}</span>
                   <input
@@ -1158,22 +1182,22 @@ export function ExportModal({
                   </label>
                 )}
 
-                <div className="zrjd-warn-hint">
-                  {tt(
-                    '兼容提示：剪映 6.0 及以上版本已对草稿文件加密，建议使用剪映 5.9 及更早版本或 CapCut 国际版打开。',
-                    'Compatibility note: Jianying 6.0+ encrypts drafts; use Jianying <= 5.9 or CapCut international.',
-                  )}
+                <div className="zrjd-warn-hint" title={tt('建议用剪映 5.9 及更早版本或 CapCut 国际版打开', 'Use Jianying <= 5.9 or CapCut international')}>
+                  {tt('兼容：剪映 6.0+ 草稿已加密', 'Jianying 6.0+ drafts are encrypted')}
                 </div>
               </>
             )}
 
             {tab !== 'jianying' && (
-              <label className="zrjd-field">
+              <label
+                className="zrjd-field"
+                title={tt(
+                  '留空则自动存入默认导出文件夹',
+                  'Leave blank to save into the default exports folder',
+                )}
+              >
                 <span>
-                  {tt(
-                    '保存位置（留空则自动存入默认导出文件夹）',
-                    'Save Location (leave blank for default exports folder)',
-                  )}
+                  {tt('保存位置', 'Save Location')}
                 </span>
                 <div className="zrjd-path-row">
                   <input
@@ -1210,53 +1234,49 @@ export function ExportModal({
                   border: '1px solid var(--border-subtle)',
                 }}
               >
-                <label className="zrjd-check-row" style={{ alignItems: 'flex-start' }}>
+                <label
+                  className="zrjd-check-row"
+                  style={{ alignItems: 'center' }}
+                  title={tt(
+                    '自动剔除拍摄设备型号、GPS 定位等隐私信息后再保存成片（自动记住为默认）。',
+                    'Automatically remove camera model, GPS location, and device info before saving (remembered as default).',
+                  )}
+                >
                   <input
                     type="checkbox"
                     disabled={isRunning}
                     checked={stripPrivacyMetadata}
                     onChange={(e) => persistPrivacy(e.target.checked)}
-                    style={{ marginTop: 3 }}
                   />
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <span style={{ fontWeight: 600 }}>
-                      {tt(
-                        '导出时清除隐私元数据',
-                        'Strip Privacy Metadata on Export',
-                      )}
-                    </span>
-                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      {tt(
-                        '自动剔除拍摄设备型号、GPS 定位等隐私信息后再保存成片（自动记住为默认）。',
-                        'Automatically remove camera model, GPS location, and device info before saving (remembered as default).',
-                      )}
-                    </span>
-                  </div>
+                  <span style={{ fontWeight: 600 }}>
+                    {tt(
+                      '导出时清除隐私元数据',
+                      'Strip Privacy Metadata on Export',
+                    )}
+                  </span>
                 </label>
 
                 {(tab === 'video' || tab === 'audio' || tab === 'alpha') && (
-                  <label className="zrjd-check-row" style={{ alignItems: 'flex-start' }}>
+                  <label
+                    className="zrjd-check-row"
+                    style={{ alignItems: 'center' }}
+                    title={tt(
+                      '自动检查成片是否存在意外黑屏、冻结帧或静音片段（自动记住为默认）。',
+                      'Automatically inspect exported files for unexpected black frames, freezes, or silent gaps (remembered as default).',
+                    )}
+                  >
                     <input
                       type="checkbox"
                       disabled={isRunning}
                       checked={autoQaAfterExport}
                       onChange={(e) => persistAutoQa(e.target.checked)}
-                      style={{ marginTop: 3 }}
                     />
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <span style={{ fontWeight: 600 }}>
-                        {tt(
-                          '导出完成后自动运行成片体检',
-                          'Auto-Run Quality Check After Export',
-                        )}
-                      </span>
-                      <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                        {tt(
-                          '自动检查成片是否存在意外黑屏、冻结帧或静音片段（自动记住为默认）。',
-                          'Automatically inspect exported files for unexpected black frames, freezes, or silent gaps (remembered as default).',
-                        )}
-                      </span>
-                    </div>
+                    <span style={{ fontWeight: 600 }}>
+                      {tt(
+                        '导出完成后自动运行成片体检',
+                        'Auto-Run Quality Check After Export',
+                      )}
+                    </span>
                   </label>
                 )}
               </div>
@@ -1335,8 +1355,31 @@ export function ExportModal({
 
             {error && <div className="zrjd-error-box">{error}</div>}
 
-            {jobState && (
-              <div className="zrjd-export-progress-card" data-export-stage={progressEvent?.stage ?? jobState.stage ?? 'video-encode'}>
+            {jobState && (() => {
+              const isAudioOnlyExport =
+                jobState.format === 'audio' ||
+                jobState.codec === 'mp3' ||
+                jobState.codec === 'wav' ||
+                /\.(mp3|wav|aac|m4a|flac)$/i.test(jobState.outputPath ?? '');
+              const steps = isAudioOnlyExport
+                ? ([
+                    { idx: 2, key: 'audio-mix' as ExportStage, label: tt('1. 音轨提取与混音', '1. Audio Mix') },
+                    { idx: 3, key: 'mux-qc' as ExportStage, label: tt('2. 音频编码与保存', '2. Audio Encode & Save') },
+                  ] as const)
+                : ([
+                    { idx: 1, key: 'video-encode' as ExportStage, label: tt('1. 画面渲染编码', '1. Video Render') },
+                    { idx: 2, key: 'audio-mix' as ExportStage, label: tt('2. 音轨提取与混音', '2. Audio Mix') },
+                    { idx: 3, key: 'mux-qc' as ExportStage, label: tt('3. 最终封装与质检', '3. Final Mux & QC') },
+                  ] as const);
+              const rawStageIndex = progressEvent?.stageIndex ?? jobState.stageIndex ?? 1;
+              const activeStageIndex =
+                jobState.status === 'completed'
+                  ? 4
+                  : isAudioOnlyExport
+                    ? Math.max(2, rawStageIndex)
+                    : rawStageIndex;
+              return (
+              <div className="zrjd-export-progress-card" data-export-stage={progressEvent?.stage ?? jobState.stage ?? (isAudioOnlyExport ? 'audio-mix' : 'video-encode')}>
                 {reconnectedMidExport && isRunning && (
                   <div style={{ fontSize: 11, color: 'var(--accent)', marginBottom: 4 }}>
                     {tt('已自动恢复连接进行中的导出任务', 'Reconnected to active export job')}
@@ -1346,24 +1389,17 @@ export function ExportModal({
                 <div
                   style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(3, 1fr)',
+                    gridTemplateColumns: isAudioOnlyExport ? 'repeat(2, 1fr)' : 'repeat(3, 1fr)',
                     gap: 6,
                     marginBottom: 8,
                   }}
                 >
-                  {(
-                    [
-                      { idx: 1, key: 'video-encode' as ExportStage, label: tt('1. 画面渲染编码', '1. Video Render') },
-                      { idx: 2, key: 'audio-mix' as ExportStage, label: tt('2. 音轨提取与混音', '2. Audio Mix') },
-                      { idx: 3, key: 'mux-qc' as ExportStage, label: tt('3. 最终封装与质检', '3. Final Mux & QC') },
-                    ] as const
-                  ).map((step) => {
-                    const activeStageIndex =
-                      jobState.status === 'completed'
-                        ? 4
-                        : progressEvent?.stageIndex ?? jobState.stageIndex ?? 1;
+                  {steps.map((step) => {
                     const isDone = activeStageIndex > step.idx;
-                    const isActive = activeStageIndex === step.idx && jobState.status !== 'failed';
+                    const isActive =
+                      activeStageIndex === step.idx &&
+                      jobState.status !== 'failed' &&
+                      jobState.status !== 'cancelled';
                     return (
                       <div
                         key={step.key}
@@ -1410,10 +1446,12 @@ export function ExportModal({
                         ? tt('导出失败', 'Export Failed')
                         : jobState.status === 'cancelled'
                           ? tt('已取消', 'Cancelled')
-                          : tt('正在导出（第 {cur}/{total} 帧）', 'Exporting ({cur}/{total})', {
-                              cur: jobState.currentFrame,
-                              total: jobState.totalFrames || '?',
-                            })}
+                          : isAudioOnlyExport
+                            ? tt('正在导出音频…', 'Exporting audio…')
+                            : tt('正在导出（第 {cur}/{total} 帧）', 'Exporting ({cur}/{total})', {
+                                cur: jobState.currentFrame,
+                                total: jobState.totalFrames || '?',
+                              })}
                     {(progressEvent?.etaTextZh ?? jobState.etaTextZh) && jobState.status !== 'completed' && jobState.status !== 'failed'
                       ? ` · ${progressEvent?.etaTextZh ?? jobState.etaTextZh}`
                       : ''}
@@ -1429,14 +1467,14 @@ export function ExportModal({
                   />
                 </div>
                 <div className="zrjd-exp-telemetry">
-                  {jobState.renderBackend && (
+                  {!isAudioOnlyExport && jobState.renderBackend && (
                     <span>
                       {jobState.renderBackend === 'cpu-fallback'
                         ? tt('画面合成: 处理器兼容模式', 'Renderer: Compatibility Mode')
                         : tt('画面合成: 显卡加速就绪', 'Renderer: Graphics Ready')}
                     </span>
                   )}
-                  {jobState.videoCodecUsed && (
+                  {!isAudioOnlyExport && jobState.videoCodecUsed && (
                     <span>
                       {jobState.hwEncodeUsed
                         ? tt('输出加速: 硬件加速已开启', 'Acceleration: Hardware Enabled')
@@ -1451,7 +1489,7 @@ export function ExportModal({
                     </span>
                   ) : null}
                 </div>
-                {jobState.renderBackend === 'cpu-fallback' && (
+                {!isAudioOnlyExport && jobState.renderBackend === 'cpu-fallback' && (
                   <div
                     role="alert"
                     style={{
@@ -1482,7 +1520,7 @@ export function ExportModal({
                     </div>
                   </div>
                 )}
-                {jobState.renderBackend !== 'cpu-fallback' && jobState.fallbackReason?.startsWith('cpu-assist') && (
+                {!isAudioOnlyExport && jobState.renderBackend !== 'cpu-fallback' && jobState.fallbackReason?.startsWith('cpu-assist') && (
                   <div
                     role="status"
                     style={{
@@ -1512,7 +1550,8 @@ export function ExportModal({
                     </div>
                   </div>
                 )}
-                {jobState.videoCodecUsed &&
+                {!isAudioOnlyExport &&
+                  jobState.videoCodecUsed &&
                   jobState.hwEncodeUsed === false &&
                   (jobState.videoCodecUsed.includes('264') ||
                     jobState.videoCodecUsed.includes('265') ||
@@ -1547,7 +1586,8 @@ export function ExportModal({
                 )}
                 {jobState.error && <div className="zrjd-error-box">{jobState.error}</div>}
               </div>
-            )}
+              );
+            })()}
 
             {completedSummary && (
               <div className="zrjd-verify-box ok">
@@ -1639,6 +1679,38 @@ export function ExportModal({
             <button type="button" className="zrjd-btn" onClick={onClose}>
               {isRunning ? tt('后台导出（关闭窗口）', 'Hide (Continue in Background)') : tt('关闭', 'Close')}
             </button>
+            {isRunning && renderId && (
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-danger"
+                disabled={cancelling}
+                onClick={() => {
+                  if (!renderId || cancelling) return;
+                  setCancelling(true);
+                  void window.zrjdApi
+                    .cancelExport?.(renderId)
+                    .then((res) => {
+                      if (res?.ok) {
+                        setJobState((prev) =>
+                          prev
+                            ? { ...prev, status: 'cancelled', etaTextZh: '已取消导出' }
+                            : prev,
+                        );
+                      } else if (res?.message) {
+                        setError(res.message);
+                      }
+                    })
+                    .catch((err) => {
+                      setError(err instanceof Error ? err.message : String(err));
+                    })
+                    .finally(() => {
+                      setCancelling(false);
+                    });
+                }}
+              >
+                {cancelling ? tt('正在取消...', 'Cancelling...') : tt('取消导出', 'Cancel Export')}
+              </button>
+            )}
             <button
               type="button"
               className="zrjd-btn zrjd-btn-primary"

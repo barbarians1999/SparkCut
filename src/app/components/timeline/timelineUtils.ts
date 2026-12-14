@@ -579,3 +579,13 @@ export function formatAspectRatioText(width: number, height: number): string {
   if (width === 1080 && height === 1440) return '3:4';
   return `${width}×${height}`;
 }
+
+let activeDraggedAssetKind: string | null = null;
+
+export function setActiveDraggedAssetKind(kind: string | null): void {
+  activeDraggedAssetKind = kind;
+}
+
+export function getActiveDraggedAssetKind(): string | null {
+  return activeDraggedAssetKind;
+}

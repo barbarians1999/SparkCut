@@ -117,15 +117,65 @@ export function KeyframeCurveEditor({
     onChange(next);
   };
 
-  const updateNumericPoint = (index: 0 | 1 | 2 | 3, raw: string) => {
+  const [cpDrafts, setCpDrafts] = useState<[string, string, string, string]>(() => [
+    String(Number(cp[0].toFixed(2))),
+    String(Number(cp[1].toFixed(2))),
+    String(Number(cp[2].toFixed(2))),
+    String(Number(cp[3].toFixed(2))),
+  ]);
+  const [focusedCpIdx, setFocusedCpIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    setCpDrafts((prev) => [
+      focusedCpIdx === 0 ? prev[0] : String(Number(cp[0].toFixed(2))),
+      focusedCpIdx === 1 ? prev[1] : String(Number(cp[1].toFixed(2))),
+      focusedCpIdx === 2 ? prev[2] : String(Number(cp[2].toFixed(2))),
+      focusedCpIdx === 3 ? prev[3] : String(Number(cp[3].toFixed(2))),
+    ]);
+  }, [cp[0], cp[1], cp[2], cp[3], focusedCpIdx]);
+
+  const updateNumericPoint = (index: 0 | 1 | 2 | 3, raw: string, commitFormat = false) => {
     if (disabled) return;
-    const num = Number(raw);
-    if (!Number.isFinite(num)) return;
+    setCpDrafts((prev) => {
+      const nextDrafts: [string, string, string, string] = [...prev];
+      nextDrafts[index] = raw;
+      return nextDrafts;
+    });
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '-' || trimmed === '.' || trimmed === '-.') {
+      if (commitFormat) {
+        setCpDrafts((prev) => {
+          const reset: [string, string, string, string] = [...prev];
+          reset[index] = String(Number(cp[index].toFixed(2)));
+          return reset;
+        });
+      }
+      return;
+    }
+    const num = Number(trimmed);
+    if (!Number.isFinite(num)) {
+      if (commitFormat) {
+        setCpDrafts((prev) => {
+          const reset: [string, string, string, string] = [...prev];
+          reset[index] = String(Number(cp[index].toFixed(2)));
+          return reset;
+        });
+      }
+      return;
+    }
+    if (!commitFormat && trimmed.endsWith('.')) return;
     const clamped =
       index === 0 || index === 2 ? Number(clamp01(num).toFixed(2)) : Number(clampY(num).toFixed(2));
     const next: CubicBezierTuple = [cp[0], cp[1], cp[2], cp[3]];
     next[index] = clamped;
     onChange(next);
+    if (commitFormat) {
+      setCpDrafts((prev) => {
+        const synced: [string, string, string, string] = [...prev];
+        synced[index] = String(clamped);
+        return synced;
+      });
+    }
   };
 
   return (
@@ -343,7 +393,6 @@ export function KeyframeCurveEditor({
         }}
       >
         {([0, 1, 2, 3] as const).map((idx) => {
-          const isX = idx === 0 || idx === 2;
           const label = idx === 0 ? 'X1' : idx === 1 ? 'Y1' : idx === 2 ? 'X2' : 'Y2';
           return (
             <label
@@ -358,15 +407,33 @@ export function KeyframeCurveEditor({
             >
               <span>{label}</span>
               <input
-                type="number"
+                type="text"
+                inputMode="decimal"
                 className="zrjd-input"
                 aria-label={label}
                 disabled={disabled}
-                min={isX ? 0 : -0.4}
-                max={isX ? 1 : 1.5}
-                step={0.05}
-                value={Number(cp[idx].toFixed(2))}
-                onChange={(e) => updateNumericPoint(idx, e.target.value)}
+                value={cpDrafts[idx]}
+                onFocus={(e) => {
+                  setFocusedCpIdx(idx);
+                  e.currentTarget.select();
+                }}
+                onChange={(e) => updateNumericPoint(idx, e.target.value, false)}
+                onBlur={(e) => {
+                  setFocusedCpIdx(null);
+                  updateNumericPoint(idx, e.target.value, true);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.currentTarget.blur();
+                  } else if (e.key === 'Escape') {
+                    setCpDrafts((prev) => {
+                      const reset: [string, string, string, string] = [...prev];
+                      reset[idx] = String(Number(cp[idx].toFixed(2)));
+                      return reset;
+                    });
+                    e.currentTarget.blur();
+                  }
+                }}
                 style={{
                   height: 24,
                   padding: '0 4px',

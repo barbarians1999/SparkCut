@@ -30,6 +30,7 @@ export function TimelineTabs({
   const [renameText, setRenameText] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const renameComposingRef = useRef(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -192,8 +193,15 @@ export function TimelineTabs({
                   value={renameText}
                   onChange={(e) => setRenameText(e.target.value)}
                   onClick={(e) => e.stopPropagation()}
+                  onCompositionStart={() => {
+                    renameComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    renameComposingRef.current = false;
+                  }}
                   onBlur={() => void commitRename()}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || renameComposingRef.current || e.keyCode === 229) return;
                     if (e.key === 'Enter') {
                       e.preventDefault();
                       void commitRename();

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -7,6 +7,7 @@ import {
   Film,
   FolderOpen,
   Globe,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -35,9 +36,11 @@ interface ProjectDashboardProps {
   onDuplicateProject: (projectId: string) => Promise<void>;
   onDeleteProject: (projectId: string, permanent: boolean) => Promise<void>;
   onRestoreProject: (projectId: string) => Promise<void>;
+  onRenameProject?: (projectId: string, name: string) => Promise<void>;
   onOpenMcpGuide?: () => void;
   onOpenSettings?: () => void;
   onOpenUpdates?: () => void;
+  isMaximized?: boolean;
   onWindowControl: (action: 'minimize' | 'maximize' | 'close') => void;
 }
 
@@ -55,9 +58,11 @@ export function ProjectDashboard({
   onDuplicateProject,
   onDeleteProject,
   onRestoreProject,
+  onRenameProject,
   onOpenMcpGuide,
   onOpenSettings,
   onOpenUpdates,
+  isMaximized = false,
   onWindowControl,
 }: ProjectDashboardProps) {
   const { locale, setLocale, tt } = useT();
@@ -69,6 +74,30 @@ export function ProjectDashboard({
   const [creating, setCreating] = useState(false);
   const [pendingDeleteProject, setPendingDeleteProject] = useState<ProjectSummary | null>(null);
   const [deletingPermanent, setDeletingPermanent] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const renameComposingRef = useRef(false);
+
+  const commitCardRename = async (proj: ProjectSummary) => {
+    const trimmed = renameDraft.trim();
+    setRenamingId(null);
+    if (!trimmed || trimmed === proj.name || !onRenameProject) return;
+    await onRenameProject(proj.id, trimmed);
+  };
+
+  useEffect(() => {
+    if (!showCreate) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape' && !creating) {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowCreate(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [showCreate, creating]);
 
   useEffect(() => {
     if (!pendingDeleteProject) return;
@@ -242,9 +271,10 @@ export function ProjectDashboard({
               <button
                 className="zrjd-win-btn"
                 onClick={() => onWindowControl('maximize')}
-                title={tt('最大化', 'Maximize')}
+                title={isMaximized ? tt('还原', 'Restore') : tt('最大化', 'Maximize')}
+                aria-label={isMaximized ? tt('还原', 'Restore') : tt('最大化', 'Maximize')}
               >
-                □
+                {isMaximized ? '❐' : '□'}
               </button>
               <button
                 className="zrjd-win-btn zrjd-win-close"
@@ -327,9 +357,41 @@ export function ProjectDashboard({
                     </span>
                   </div>
                   <div className="zrjd-project-info">
-                    <div className="zrjd-project-name" title={p.name}>
-                      {p.name}
-                    </div>
+                    {renamingId === p.id ? (
+                      <input
+                        type="text"
+                        className="zrjd-input zrjd-input-sm"
+                        style={{ width: '100%', fontWeight: 600 }}
+                        value={renameDraft}
+                        autoFocus
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setRenameDraft(e.target.value)}
+                        onCompositionStart={() => {
+                          renameComposingRef.current = true;
+                        }}
+                        onCompositionEnd={() => {
+                          renameComposingRef.current = false;
+                        }}
+                        onBlur={() => void commitCardRename(p)}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || renameComposingRef.current || e.keyCode === 229) {
+                            return;
+                          }
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void commitCardRename(p);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setRenamingId(null);
+                          }
+                        }}
+                      />
+                    ) : (
+                      <div className="zrjd-project-name" title={p.name}>
+                        {p.name}
+                      </div>
+                    )}
                     <div className="zrjd-project-meta">
                       <span>
                         {tt('{count} 条时间线', '{count} timelines', { count: p.timelineCount })}
@@ -362,6 +424,20 @@ export function ProjectDashboard({
                       >
                         <Copy size={13} />
                       </button>
+                      {onRenameProject && (
+                        <button
+                          type="button"
+                          className="zrjd-btn zrjd-btn-sm"
+                          onClick={() => {
+                            setRenamingId(p.id);
+                            setRenameDraft(p.name);
+                          }}
+                          title={tt('重命名作品', 'Rename Project')}
+                          aria-label={tt('重命名作品', 'Rename Project')}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                      )}
                       <button
                         className="zrjd-btn zrjd-btn-sm zrjd-btn-danger"
                         onClick={() => void onDeleteProject(p.id, false)}
@@ -416,6 +492,13 @@ export function ProjectDashboard({
                   type="text"
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Enter' && !creating) {
+                      e.preventDefault();
+                      void handleCreate();
+                    }
+                  }}
                   placeholder={defaultProjectName}
                   autoFocus
                 />

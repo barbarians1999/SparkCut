@@ -10,9 +10,10 @@ process.emitWarning = ((warning: string | Error, ...args: unknown[]) => {
 }) as typeof process.emitWarning;
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
+import { aiWorkerSupervisor } from '../ai/workerSupervisor';
 import {
   EXPORT_REQUIRES_USER_CONFIRM,
   isExportRequiresUserConfirmError,
@@ -24,7 +25,7 @@ import {
   startStdioMcpServer,
   type DiscoveryInfo,
 } from '../server/McpServer';
-import { SessionEngine } from '../server/SessionEngine';
+import { IGNORED_FOLDER_NAMES, SessionEngine, SUPPORTED_MEDIA_EXTS } from '../server/SessionEngine';
 import { ALL_MCP_TOOLS, searchToolCatalog } from '../server/toolCatalog';
 
 interface ParsedArgs {
@@ -186,7 +187,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.1.7';
+  return '0.2.0';
 }
 
 function printOutput(data: unknown, humanText: string | null, asJson: boolean): void {
@@ -231,16 +232,29 @@ class HttpToolClient implements ToolClient {
     };
     if (this.sessionId) headers['mcp-session-id'] = this.sessionId;
 
-    const resp = await fetch(this.endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
-    });
-    const newSid = resp.headers.get('mcp-session-id');
-    if (newSid) this.sessionId = newSid;
+    const ac = new AbortController();
+    const timeoutMs = method === 'tools/call' && (params?.name === 'submit_export' || params?.name === 'submit_render_job')
+      ? 3_600_000
+      : 120_000;
+    const timer = setTimeout(() => ac.abort(new Error(`MCP HTTP 请求超时 (${timeoutMs}ms)`)), timeoutMs);
+    timer.unref?.();
+    let resp: Response;
+    let rawText = '';
+    try {
+      resp = await fetch(this.endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+        signal: ac.signal,
+      });
+      const newSid = resp.headers.get('mcp-session-id');
+      if (newSid) this.sessionId = newSid;
 
+      rawText = await resp.text();
+    } finally {
+      clearTimeout(timer);
+    }
     const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
-    const rawText = await resp.text();
     if (!resp.ok) {
       throw new CliError('http-error', `MCP HTTP ${resp.status}: ${rawText.slice(0, 300)}`);
     }
@@ -801,14 +815,37 @@ async function handleImport(parsed: ParsedArgs, asJson: boolean): Promise<void> 
     throw new CliError('missing-paths', '请提供至少一个本地文件、文件夹或 --manifest。');
   }
 
+  const effectiveExts = allowedExts ?? SUPPORTED_MEDIA_EXTS;
   const files: string[] = [];
+  const visitedRealDirs = new Set<string>();
   const collectDir = async (dir: string) => {
+    let realDir: string;
+    try {
+      realDir = await realpath(dir);
+    } catch {
+      return;
+    }
+    if (visitedRealDirs.has(realDir)) return;
+    visitedRealDirs.add(realDir);
     const entries = await readdir(dir, { withFileTypes: true });
     for (const e of entries) {
+      if (IGNORED_FOLDER_NAMES.has(e.name)) continue;
       const full = path.join(dir, e.name);
-      if (e.isDirectory() && recursive) await collectDir(full);
-      else if (e.isFile()) {
-        if (!allowedExts || allowedExts.has(path.extname(e.name).toLowerCase())) {
+      if (e.isDirectory()) {
+        if (recursive) await collectDir(full);
+      } else if (e.isSymbolicLink()) {
+        try {
+          const st = await stat(full);
+          if (st.isDirectory()) {
+            if (recursive) await collectDir(full);
+          } else if (st.isFile() && effectiveExts.has(path.extname(e.name).toLowerCase())) {
+            files.push(full);
+          }
+        } catch {
+          // Skip broken symlinks
+        }
+      } else if (e.isFile()) {
+        if (effectiveExts.has(path.extname(e.name).toLowerCase())) {
           files.push(full);
         }
       }
@@ -888,7 +925,7 @@ async function handleBatch(parsed: ParsedArgs, asJson: boolean): Promise<void> {
     }
   }
 
-  const { client } = await createToolClient(flags);
+  const { client } = await createToolClient(flags, { cliConfirmExport: allowExport });
   try {
     const projectId = await resolveTargetProject(client, flagString(flags, 'project', 'p') ?? plan.projectId);
     await client.callTool('target_project', { projectId });
@@ -1207,7 +1244,9 @@ async function handleMcp(parsed: ParsedArgs): Promise<void> {
     process.env.ZRJD_FORCE_CPU_RENDER = '1';
   }
   const explicitDataDir = flagString(flags, 'data-dir');
-  const dataDir = resolveDataRoot(explicitDataDir);
+  const profile = flagString(flags, 'profile');
+  const baseRoot = resolveDataRoot(explicitDataDir);
+  const dataDir = profile ? path.join(baseRoot, 'dev-profiles', profile) : baseRoot;
   const engine = new SessionEngine({ dataDir });
   const isHttp = flagBool(flags, 'http');
 
@@ -1228,6 +1267,7 @@ async function handleMcp(parsed: ParsedArgs): Promise<void> {
     const shutdown = async () => {
       await handle.close();
       engine.exportRunner.dispose();
+      await aiWorkerSupervisor.disposeAll();
       process.exit(0);
     };
     process.on('SIGINT', () => { void shutdown(); });

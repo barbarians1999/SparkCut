@@ -6,6 +6,7 @@ import {
   type TimelineDoc,
   type TimelineItem,
   type TrackKind,
+  type TransitionItem,
   type Watermark,
 } from './types';
 
@@ -562,6 +563,8 @@ export const TimelineItemSchema = z
     srcInFrame: nonNegInt.optional(),
     fadeInFrames: nonNegInt.optional(),
     fadeOutFrames: nonNegInt.optional(),
+    audioFadeInFrames: nonNegInt.optional(),
+    audioFadeOutFrames: nonNegInt.optional(),
     transform: ClipTransformSchema.optional(),
     posterizeFps: posInt.max(30).optional(),
     keyframes: ItemKeyframesSchema,
@@ -867,6 +870,15 @@ export function createDefaultTimelineDoc(opts?: {
     captions: null,
     markers: [],
     watermark: { ...DEFAULT_WATERMARK },
+    interaction: {
+      mainTrackId: 'V1',
+      snapping: true,
+      mainTrackMagnet: true,
+      magnet: true,
+      linkage: true,
+      previewAxis: false,
+      dragCollisionMode: 'forbid',
+    },
     selectedId: null,
     selectedIds: [],
   };
@@ -971,7 +983,24 @@ export function timelineDurationFrames(timeline: Pick<TimelineDoc, 'items' | 'fp
   return Math.max(maxEnd, timeline.fps);
 }
 
-/** Rebuild itemOrderByTrack deterministically from items sorted by (startFrame, id). */
+export function isTransitionPairValid(
+  timeline: Pick<TimelineDoc, 'items'>,
+  tr: Pick<TransitionItem, 'outgoingItemId' | 'incomingItemId' | 'type'>,
+): boolean {
+  const outgoing = timeline.items[tr.outgoingItemId];
+  const incoming = timeline.items[tr.incomingItemId];
+  if (!outgoing || !incoming || outgoing.id === incoming.id) return false;
+  if (outgoing.track !== incoming.track) return false;
+  if (outgoing.startFrame >= incoming.startFrame) return false;
+  const outEnd = outgoing.startFrame + outgoing.durationInFrames;
+  if (Math.abs(outEnd - incoming.startFrame) > 2) return false;
+  if (tr.type === 'audio-cross-fade') {
+    return outgoing.kind === 'audio' && incoming.kind === 'audio';
+  }
+  return outgoing.kind !== 'audio' && incoming.kind !== 'audio';
+}
+
+/** Rebuild itemOrderByTrack deterministically from items sorted by (startFrame, id) and prune orphaned transitions. */
 export function normalizeTimelineDoc(timeline: TimelineDoc): TimelineDoc {
   const trackIds = timelineTrackIds(timeline);
   const byTrack: Record<string, TimelineItem[]> = {};
@@ -992,10 +1021,17 @@ export function normalizeTimelineDoc(timeline: TimelineDoc): TimelineDoc {
       tracks[tid] = { kind: trackKindOf(timeline, tid), name: tid };
     }
   }
+  const validTransitions: TimelineDoc['transitions'] = {};
+  for (const [trId, tr] of Object.entries(timeline.transitions ?? {})) {
+    if (!tr || !isTransitionPairValid(timeline, tr)) continue;
+    const outgoing = timeline.items[tr.outgoingItemId]!;
+    validTransitions[trId] = tr.trackId === outgoing.track ? tr : { ...tr, trackId: outgoing.track };
+  }
   return {
     ...timeline,
     trackOrder: trackIds,
     tracks,
     itemOrderByTrack,
+    transitions: validTransitions,
   };
 }

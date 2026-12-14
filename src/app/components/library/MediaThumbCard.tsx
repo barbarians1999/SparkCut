@@ -2,6 +2,7 @@ import React, { memo, useEffect, useRef, useState } from 'react';
 import { Film, Image as ImageIcon, Music, Plus, RefreshCw } from 'lucide-react';
 import type { MediaAsset } from '../../../core/types';
 import { useT } from '../../i18n/locale';
+import { setActiveDraggedAssetKind } from '../timeline/timelineUtils';
 
 interface FilmstripSpriteEntry {
   url: string;
@@ -145,10 +146,10 @@ export interface MediaThumbCardProps {
   disabled: boolean;
   decodeBaseUrl?: string;
   decodeToken?: string;
-  onClick: () => void;
-  onContextMenu: (e: React.MouseEvent) => void;
-  onAddToTimeline: () => void;
-  onReplaceInPlace: () => void;
+  onClick: (asset: MediaAsset) => void;
+  onContextMenu: (e: React.MouseEvent, asset: MediaAsset) => void;
+  onAddToTimeline: (asset: MediaAsset) => void;
+  onReplaceInPlace: (asset: MediaAsset) => void;
 }
 
 export const MediaThumbCard: React.FC<MediaThumbCardProps> = memo(function MediaThumbCard({
@@ -242,8 +243,8 @@ export const MediaThumbCard: React.FC<MediaThumbCardProps> = memo(function Media
       ref={cardRef}
       className={`zrjd-media-card${isSelected ? ' is-selected' : ''}`}
       draggable={!disabled}
-      onClick={onClick}
-      onContextMenu={onContextMenu}
+      onClick={() => onClick(asset)}
+      onContextMenu={(e) => onContextMenu(e, asset)}
       onDragStart={(e) => {
         if (disabled) {
           e.preventDefault();
@@ -254,9 +255,17 @@ export const MediaThumbCard: React.FC<MediaThumbCardProps> = memo(function Media
           kind: asset.kind,
           name: asset.name,
         });
+        setActiveDraggedAssetKind(asset.kind);
         e.dataTransfer.effectAllowed = 'copy';
         e.dataTransfer.setData('application/x-zrjd-asset', payload);
+        e.dataTransfer.setData(
+          asset.kind === 'audio' ? 'application/x-zrjd-kind-audio' : 'application/x-zrjd-kind-visual',
+          '1',
+        );
         e.dataTransfer.setData('text/plain', payload);
+      }}
+      onDragEnd={() => {
+        setActiveDraggedAssetKind(null);
       }}
       title={`${asset.name}${asset.width && asset.height ? ` (${asset.width}×${asset.height})` : ''}\n${asset.src}`}
     >
@@ -345,7 +354,7 @@ export const MediaThumbCard: React.FC<MediaThumbCardProps> = memo(function Media
               disabled={disabled}
               onClick={(e) => {
                 e.stopPropagation();
-                onReplaceInPlace();
+                onReplaceInPlace(asset);
               }}
               title={tt('原地替换选中片段（保留位置与特效）', 'In-Place Replace Selected Clip')}
               aria-label={tt('原地替换选中片段', 'In-Place Replace Selected Clip')}
@@ -359,7 +368,7 @@ export const MediaThumbCard: React.FC<MediaThumbCardProps> = memo(function Media
             disabled={disabled}
             onClick={(e) => {
               e.stopPropagation();
-              onAddToTimeline();
+              onAddToTimeline(asset);
             }}
             title={tt('添加到时间线', 'Add to Timeline')}
           >

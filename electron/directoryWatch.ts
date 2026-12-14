@@ -67,8 +67,11 @@ export interface DirectoryWatchControllerOptions {
 interface ActiveWatchHandle {
   rule: DirectoryWatchRule;
   watchers: FSWatcher[];
+  watchedDirs: Set<string>;
+  usesNativeRecursive: boolean;
   pendingFiles: Set<string>;
-  debounceTimer: ReturnType<typeof setTimeout> | null;
+  flushTimer: ReturnType<typeof setTimeout> | null;
+  rescanTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export class DirectoryWatchController {
@@ -80,8 +83,10 @@ export class DirectoryWatchController {
 
   private rules: DirectoryWatchRule[] = [];
   private readonly activeWatchers = new Map<string, ActiveWatchHandle>();
-  private readonly seenKeys = new Set<string>();
+  private readonly seenKeys = new Map<string, string>();
   private readonly projectQueue = new Map<string, Promise<void>>();
+  private reconcileQueue: Promise<void> = Promise.resolve();
+  private reconcileSeq = 0;
   private disposed = false;
 
   constructor(options: DirectoryWatchControllerOptions) {
@@ -143,9 +148,13 @@ export class DirectoryWatchController {
   }
 
   private closeHandle(handle: ActiveWatchHandle): void {
-    if (handle.debounceTimer) {
-      clearTimeout(handle.debounceTimer);
-      handle.debounceTimer = null;
+    if (handle.flushTimer) {
+      clearTimeout(handle.flushTimer);
+      handle.flushTimer = null;
+    }
+    if (handle.rescanTimer) {
+      clearTimeout(handle.rescanTimer);
+      handle.rescanTimer = null;
     }
     for (const w of handle.watchers) {
       try {
@@ -155,6 +164,7 @@ export class DirectoryWatchController {
       }
     }
     handle.watchers.length = 0;
+    handle.watchedDirs.clear();
     handle.pendingFiles.clear();
   }
 
@@ -167,61 +177,79 @@ export class DirectoryWatchController {
   }
 
   private async reconcileWatchers(): Promise<void> {
-    if (this.disposed) return;
+    const seq = ++this.reconcileSeq;
+    const run = this.reconcileQueue
+      .catch(() => {})
+      .then(async () => {
+        if (this.disposed || seq !== this.reconcileSeq) return;
 
-    const desiredById = new Map<string, DirectoryWatchRule>();
-    for (const rule of this.rules) {
-      if (rule.enabled) {
-        desiredById.set(rule.id, rule);
-      }
-    }
+        const desiredById = new Map<string, DirectoryWatchRule>();
+        for (const rule of this.rules) {
+          if (rule.enabled) {
+            desiredById.set(rule.id, rule);
+          }
+        }
 
-    // Stop removed or changed rules
-    for (const [id, handle] of this.activeWatchers.entries()) {
-      const next = desiredById.get(id);
-      if (
-        !next ||
-        next.dirPath !== handle.rule.dirPath ||
-        next.projectId !== handle.rule.projectId ||
-        next.recursive !== handle.rule.recursive ||
-        next.folderName !== handle.rule.folderName
-      ) {
-        this.closeHandle(handle);
-        this.activeWatchers.delete(id);
-      }
-    }
+        // Stop removed or changed rules
+        for (const [id, handle] of this.activeWatchers.entries()) {
+          const next = desiredById.get(id);
+          if (
+            !next ||
+            next.dirPath !== handle.rule.dirPath ||
+            next.projectId !== handle.rule.projectId ||
+            next.recursive !== handle.rule.recursive ||
+            next.folderName !== handle.rule.folderName
+          ) {
+            this.closeHandle(handle);
+            this.activeWatchers.delete(id);
+          }
+        }
 
-    // Start new rules and perform initial scan
-    for (const rule of desiredById.values()) {
-      if (this.activeWatchers.has(rule.id)) continue;
-      if (!existsSync(rule.dirPath)) {
-        this.emit({
-          ruleId: rule.id,
-          projectId: rule.projectId,
-          filePath: rule.dirPath,
-          status: 'error',
-          message: `监听目录不存在: ${rule.dirPath}`,
-          timestamp: Date.now(),
-        });
-        continue;
-      }
+        // Start new rules and perform initial scan
+        for (const rule of desiredById.values()) {
+          if (this.disposed || seq !== this.reconcileSeq) return;
+          if (this.activeWatchers.has(rule.id)) continue;
+          if (!existsSync(rule.dirPath)) {
+            this.emit({
+              ruleId: rule.id,
+              projectId: rule.projectId,
+              filePath: rule.dirPath,
+              status: 'error',
+              message: `监听目录不存在: ${rule.dirPath}`,
+              timestamp: Date.now(),
+            });
+            continue;
+          }
 
-      const handle: ActiveWatchHandle = {
-        rule,
-        watchers: [],
-        pendingFiles: new Set(),
-        debounceTimer: null,
-      };
-      this.activeWatchers.set(rule.id, handle);
-      await this.attachWatchers(handle);
-      void this.scanDirectoryAndImport(rule);
-    }
+          const handle: ActiveWatchHandle = {
+            rule,
+            watchers: [],
+            watchedDirs: new Set(),
+            usesNativeRecursive: false,
+            pendingFiles: new Set(),
+            flushTimer: null,
+            rescanTimer: null,
+          };
+          this.activeWatchers.set(rule.id, handle);
+          await this.attachWatchers(handle);
+          if (this.disposed || seq !== this.reconcileSeq || this.activeWatchers.get(rule.id) !== handle) {
+            this.closeHandle(handle);
+            if (this.activeWatchers.get(rule.id) === handle) {
+              this.activeWatchers.delete(rule.id);
+            }
+            return;
+          }
+          void this.scanDirectoryAndImport(rule);
+        }
+      });
+    this.reconcileQueue = run;
+    await run;
   }
 
   private async attachWatchers(handle: ActiveWatchHandle): Promise<void> {
     const { rule } = handle;
     const onFsChange = (baseDir: string, filename: string | Buffer | null) => {
-      if (this.disposed || !this.activeWatchers.has(rule.id)) return;
+      if (this.disposed || this.activeWatchers.get(rule.id) !== handle) return;
       if (!filename) {
         this.scheduleFullRescan(handle);
         return;
@@ -246,21 +274,32 @@ export class DirectoryWatchController {
       );
       watcher.on('error', () => {});
       handle.watchers.push(watcher);
+      handle.usesNativeRecursive = true;
       return;
     } catch {
       // Fallback for platforms where recursive watch is unsupported
     }
 
-    const dirsToWatch = rule.recursive
-      ? await this.collectSubdirs(rule.dirPath)
-      : [rule.dirPath];
+    await this.syncNonRecursiveSubdirs(handle, onFsChange);
+  }
+
+  private async syncNonRecursiveSubdirs(
+    handle: ActiveWatchHandle,
+    onFsChange: (baseDir: string, filename: string | Buffer | null) => void,
+  ): Promise<void> {
+    const dirsToWatch = handle.rule.recursive
+      ? await this.collectSubdirs(handle.rule.dirPath)
+      : [handle.rule.dirPath];
     for (const dir of dirsToWatch) {
+      if (this.disposed || this.activeWatchers.get(handle.rule.id) !== handle) return;
+      if (handle.watchedDirs.has(dir)) continue;
       try {
         const w = watch(dir, { recursive: false }, (_eventType, filename) =>
           onFsChange(dir, filename),
         );
         w.on('error', () => {});
         handle.watchers.push(w);
+        handle.watchedDirs.add(dir);
       } catch {
         // ignore unreadable subdir
       }
@@ -268,17 +307,36 @@ export class DirectoryWatchController {
   }
 
   private scheduleFullRescan(handle: ActiveWatchHandle): void {
-    if (handle.debounceTimer) clearTimeout(handle.debounceTimer);
-    handle.debounceTimer = setTimeout(() => {
-      handle.debounceTimer = null;
+    if (handle.rescanTimer) clearTimeout(handle.rescanTimer);
+    handle.rescanTimer = setTimeout(() => {
+      handle.rescanTimer = null;
+      if (this.disposed || this.activeWatchers.get(handle.rule.id) !== handle) return;
+      if (handle.rule.recursive && !handle.usesNativeRecursive) {
+        void this.syncNonRecursiveSubdirs(handle, (baseDir, filename) => {
+          if (this.disposed || this.activeWatchers.get(handle.rule.id) !== handle) return;
+          if (!filename) {
+            this.scheduleFullRescan(handle);
+            return;
+          }
+          const fullPath = path.resolve(baseDir, String(filename));
+          const ext = path.extname(fullPath).toLowerCase();
+          if (WATCH_SUPPORTED_EXTS.has(ext)) {
+            handle.pendingFiles.add(fullPath);
+            this.scheduleFlush(handle);
+          } else if (!ext) {
+            this.scheduleFullRescan(handle);
+          }
+        });
+      }
       void this.scanDirectoryAndImport(handle.rule);
     }, this.debounceMs);
   }
 
   private scheduleFlush(handle: ActiveWatchHandle): void {
-    if (handle.debounceTimer) clearTimeout(handle.debounceTimer);
-    handle.debounceTimer = setTimeout(() => {
-      handle.debounceTimer = null;
+    if (handle.flushTimer) clearTimeout(handle.flushTimer);
+    handle.flushTimer = setTimeout(() => {
+      handle.flushTimer = null;
+      if (this.disposed || this.activeWatchers.get(handle.rule.id) !== handle) return;
       const files = [...handle.pendingFiles];
       handle.pendingFiles.clear();
       if (files.length > 0) {
@@ -411,18 +469,18 @@ export class DirectoryWatchController {
       const ext = path.extname(absPath).toLowerCase();
       if (!WATCH_SUPPORTED_EXTS.has(ext)) continue;
 
-      const pathKey = `${rule.projectId}::path::${absPath}`;
-      if (this.seenKeys.has(pathKey)) {
-        continue;
-      }
-
       const fileStat = await stat(absPath).catch(() => null);
       if (!fileStat?.isFile() || fileStat.size === 0) {
         continue;
       }
 
+      const pathKey = `${rule.projectId}::path::${absPath}`;
+      const stamp = `${fileStat.size}:${fileStat.mtimeMs}`;
+      const prevSeenHash = this.seenKeys.get(pathKey);
+
       if (knownPaths.has(absPath)) {
-        this.seenKeys.add(pathKey);
+        if (prevSeenHash === stamp) continue;
+        this.seenKeys.set(pathKey, stamp);
         const ev: WatchImportEvent = {
           ruleId: rule.id,
           projectId: rule.projectId,
@@ -437,20 +495,40 @@ export class DirectoryWatchController {
         continue;
       }
 
+      if (prevSeenHash && knownHashes.has(prevSeenHash)) {
+        continue;
+      }
+      if (prevSeenHash && !knownHashes.has(prevSeenHash)) {
+        this.seenKeys.delete(pathKey);
+      }
+
+      // Brief file-size stability check so files still being copied on Windows aren't hashed prematurely
+      await new Promise((r) => setTimeout(r, 150));
+      const stat2 = await stat(absPath).catch(() => null);
+      if (!stat2?.isFile() || stat2.size === 0) {
+        continue;
+      }
+      if (stat2.size !== fileStat.size) {
+        const activeHandle = this.activeWatchers.get(rule.id);
+        if (activeHandle && !this.disposed) {
+          activeHandle.pendingFiles.add(absPath);
+          this.scheduleFlush(activeHandle);
+        }
+        continue;
+      }
+
       let contentHash: string;
       try {
         contentHash =
-          fileStat.size <= STREAM_HASH_MAX_BYTES
+          stat2.size <= STREAM_HASH_MAX_BYTES
             ? await streamSha1Hex(absPath)
-            : createHash('sha1').update(`${absPath}|${fileStat.size}|${fileStat.mtimeMs}`).digest('hex');
+            : createHash('sha1').update(`${absPath}|${stat2.size}|${stat2.mtimeMs}`).digest('hex');
       } catch {
         continue;
       }
 
-      const hashKey = `${rule.projectId}::hash::${contentHash}`;
-      if (this.seenKeys.has(hashKey) || knownHashes.has(contentHash)) {
-        this.seenKeys.add(pathKey);
-        this.seenKeys.add(hashKey);
+      if (knownHashes.has(contentHash)) {
+        this.seenKeys.set(pathKey, contentHash);
         const ev: WatchImportEvent = {
           ruleId: rule.id,
           projectId: rule.projectId,
@@ -515,9 +593,10 @@ export class DirectoryWatchController {
             (a.originalFilePath && adapter.normalizePath(a.originalFilePath) === absPath) ||
             adapter.normalizePath(a.src) === absPath,
         );
-        this.seenKeys.add(`${rule.projectId}::path::${absPath}`);
         if (matched?.sourceContentHash) {
-          this.seenKeys.add(`${rule.projectId}::hash::${matched.sourceContentHash}`);
+          this.seenKeys.set(`${rule.projectId}::path::${absPath}`, matched.sourceContentHash);
+        } else {
+          this.seenKeys.delete(`${rule.projectId}::path::${absPath}`);
         }
         const ev: WatchImportEvent = {
           ruleId: rule.id,

@@ -125,6 +125,23 @@ const LEGACY_TOOL_HINTS: Record<string, string> = {
   search_assets: 'browse_library',
 };
 
+function shiftKeyframesForLeftTrim(
+  ik: TimelineItem['keyframes'] | undefined,
+  delta: number,
+): TimelineItem['keyframes'] | undefined {
+  if (!ik || delta === 0) return ik;
+  if (delta > 0) {
+    return splitItemKeyframes(ik, delta)[1];
+  }
+  const shift = -delta;
+  const out: NonNullable<TimelineItem['keyframes']> = {};
+  for (const [prop, kfs] of Object.entries(ik) as Array<[keyof NonNullable<TimelineItem['keyframes']>, Array<{ frame: number; value: number; easing?: unknown }>]>) {
+    if (!kfs?.length) continue;
+    out[prop] = kfs.map((k) => ({ ...k, frame: Math.max(0, k.frame + shift) })) as never;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 function readPackageVersion(): string {
   const candidates = [
     path.join(process.cwd(), 'package.json'),
@@ -140,7 +157,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.1.7';
+  return '0.2.0';
 }
 
 export interface ProjectCommittedEvent {
@@ -190,18 +207,18 @@ interface InternalEditSession {
 
 const DEFAULT_SESSION_HEARTBEAT_TIMEOUT_MS = 30 * 60 * 1000;
 
-const SUPPORTED_MEDIA_EXTS = new Set([
+export const SUPPORTED_MEDIA_EXTS = new Set([
   '.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v',
   '.png', '.jpg', '.jpeg', '.jfif', '.webp', '.bmp', '.tiff', '.tif', '.avif', '.heic', '.heif',
   '.gif', '.svg',
   '.mp3', '.wav', '.aac', '.m4a', '.flac', '.ogg', '.opus',
 ]);
 
-const IMAGE_COMPAT_EXTS = new Set([
+export const IMAGE_COMPAT_EXTS = new Set([
   '.png', '.jpg', '.jpeg', '.jfif', '.webp', '.bmp', '.tiff', '.tif', '.avif', '.heic', '.heif', '.gif', '.svg',
 ]);
 
-const IGNORED_FOLDER_NAMES = new Set(['.git', 'node_modules', '__pycache__', '.venv']);
+export const IGNORED_FOLDER_NAMES = new Set(['.git', 'node_modules', '__pycache__', '.venv']);
 const IMPORT_PRE_SCAN_CONCURRENCY = 4;
 const STREAM_SHA1_MAX_BYTES = 32 * 1024 * 1024;
 
@@ -287,10 +304,21 @@ export class SessionEngine {
     return stack;
   }
 
+  getUiHistoryStats(projectId: string): { undoDepth: number; redoDepth: number } {
+    return this.getUiHistory(projectId).stats();
+  }
+
   private assertTrackUnlocked(timeline: TimelineDoc, trackId: string): void {
     if (timeline.tracks[trackId]?.locked === true) {
       throw new Error('该轨道已锁定，无法修改或放置片段');
     }
+  }
+
+  private syncTimelineInPlace(timeline: TimelineDoc): void {
+    const norm = normalizeTimelineDoc(timeline);
+    timeline.trackOrder = norm.trackOrder;
+    timeline.tracks = norm.tracks;
+    timeline.itemOrderByTrack = norm.itemOrderByTrack;
   }
 
   private assertTrackKindCompatible(
@@ -420,6 +448,37 @@ export class SessionEngine {
     await atomicWriteFile(path.join(dir, `${state.sessionId}.json`), JSON.stringify(record, null, 2));
   }
 
+  private async pruneClosedSessionFiles(projectId: string, maxKeep = 30): Promise<void> {
+    const dir = this.getSessionsDir(projectId);
+    if (!existsSync(dir)) return;
+    try {
+      const entries = await readdir(dir, { withFileTypes: true });
+      const closed: Array<{ fullPath: string; sortKey: string }> = [];
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+        const fullPath = path.join(dir, entry.name);
+        try {
+          const parsed = JSON.parse(await readFile(fullPath, 'utf8')) as PersistedEditSessionRecord;
+          if (parsed.status === 'committed' || parsed.status === 'discarded') {
+            closed.push({
+              fullPath,
+              sortKey: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : entry.name,
+            });
+          }
+        } catch {
+          // ignore unreadable/corrupt file
+        }
+      }
+      if (closed.length <= maxKeep) return;
+      closed.sort((a, b) => b.sortKey.localeCompare(a.sortKey));
+      for (const old of closed.slice(maxKeep)) {
+        await unlink(old.fullPath).catch(() => {});
+      }
+    } catch {
+      // ignore pruning failures
+    }
+  }
+
   private async resolveProjectIdByRef(rawRef?: string): Promise<string> {
     const ref = rawRef?.trim() || this.activeProjectId || '';
     if (!ref) {
@@ -427,7 +486,7 @@ export class SessionEngine {
       if (list.length === 1) return list[0]!.id;
       throw new Error('未指定目标工程，请先调用 target_project 或传入 projectId。');
     }
-    const projects = await listProjects({ includeDeleted: true, dataDir: this.dataDir });
+    const projects = await listProjects({ includeDeleted: false, dataDir: this.dataDir });
     const exact = projects.find((p) => p.id === ref);
     if (exact) return exact.id;
     const prefixMatches = projects.filter((p) => p.id.startsWith(ref));
@@ -930,6 +989,9 @@ export class SessionEngine {
     };
     await this.persistSessionState(sess.state);
     await releaseProjectLock(sess.state.projectId, sid, this.dataDir);
+    sess.history.clear();
+    this.sessions.delete(sid);
+    void this.pruneClosedSessionFiles(sess.state.projectId).catch(() => {});
     if (this.sessionIdByProject.get(sess.state.projectId) === sid) {
       this.sessionIdByProject.delete(sess.state.projectId);
     }
@@ -972,6 +1034,8 @@ export class SessionEngine {
     };
     await this.persistSessionState(sess.state);
     await releaseProjectLock(sess.state.projectId, sid, this.dataDir);
+    this.sessions.delete(sid);
+    void this.pruneClosedSessionFiles(sess.state.projectId).catch(() => {});
     if (this.sessionIdByProject.get(sess.state.projectId) === sid) {
       this.sessionIdByProject.delete(sess.state.projectId);
     }
@@ -1089,14 +1153,18 @@ export class SessionEngine {
 
         const isUiAutoCommit = owner === 'ui';
         const useUiHistory = isUiAutoCommit || args.historyScope === 'ui';
+        const coalesceKey =
+          typeof args.historyCoalesceKey === 'string' && args.historyCoalesceKey.trim()
+            ? args.historyCoalesceKey.trim()
+            : undefined;
         const snapshotBefore = structuredClone(sess.workingDoc);
         try {
           const result = await mutator(sess.workingDoc, sess, { useUiHistory });
           sess.workingDoc = parseProjectDoc(sess.workingDoc);
           if (opts?.recordHistory !== false) {
-            sess.history.pushSnapshot(snapshotBefore);
+            sess.history.pushSnapshot(snapshotBefore, coalesceKey);
             if (isUiAutoCommit) {
-              this.getUiHistory(sess.state.projectId).pushSnapshot(snapshotBefore);
+              this.getUiHistory(sess.state.projectId).pushSnapshot(snapshotBefore, coalesceKey);
             }
           }
           sess.state = {
@@ -1660,6 +1728,19 @@ export class SessionEngine {
         throw new Error(`工程 "${projectId}" 正在被编辑会话锁定 (${lock.sessionId})，请先提交或撤销。`);
       }
       await deleteProject(projectId, { hard: args.permanent === true, dataDir: this.dataDir });
+      const activeSid = this.sessionIdByProject.get(projectId);
+      if (activeSid) {
+        const s = this.sessions.get(activeSid);
+        s?.history.clear();
+        this.sessions.delete(activeSid);
+        this.sessionIdByProject.delete(projectId);
+      }
+      for (const [sid, s] of this.sessions) {
+        if (s.state.projectId === projectId) {
+          s.history.clear();
+          this.sessions.delete(sid);
+        }
+      }
       this.uiHistoryByProject.delete(projectId);
       if (this.activeProjectId === projectId) this.activeProjectId = null;
       return { ok: true, projectId, permanent: args.permanent === true };
@@ -1694,7 +1775,17 @@ export class SessionEngine {
 
     if (name === 'rename_project') {
       const projectId = await this.resolveProjectIdByRef(typeof args.projectId === 'string' ? args.projectId : undefined);
+      const activeSid = this.sessionIdByProject.get(projectId);
+      const activeSess = activeSid ? this.sessions.get(activeSid) : undefined;
+      const lock = await readProjectLock(projectId, this.dataDir);
+      if (lock && isPidAlive(lock.pid) && (!activeSess || lock.sessionId !== activeSess.state.sessionId)) {
+        throw new Error(`工程 "${projectId}" 正在被其他编辑会话锁定 (${lock.sessionId})，无法重命名。`);
+      }
       const updated = await renameProject(projectId, String(args.name ?? ''), this.dataDir);
+      if (activeSess) {
+        activeSess.workingDoc.name = updated.name;
+        activeSess.baseDoc.name = updated.name;
+      }
       return {
         ok: true,
         id: updated.id,
@@ -2716,14 +2807,41 @@ export class SessionEngine {
       if (typeof args.durationInFrames === 'number' && Number.isFinite(args.durationInFrames)) {
         item.durationInFrames = Math.max(1, Math.round(args.durationInFrames));
       }
+      const isLeftTrim = args.trimEdge === 'left' && item.startFrame !== oldStart;
+      const leftDelta = item.startFrame - oldStart;
+      const isFiniteMedia =
+        item.kind === 'video' ||
+        item.kind === 'audio' ||
+        item.kind === 'gif' ||
+        item.kind === 'sequence';
+      if (typeof args.srcInFrame === 'number' && Number.isFinite(args.srcInFrame)) {
+        item.srcInFrame = Math.max(0, Math.round(args.srcInFrame));
+      } else if (isLeftTrim && isFiniteMedia) {
+        item.srcInFrame = Math.max(
+          0,
+          (item.srcInFrame ?? 0) + Math.round(leftDelta * (item.playbackRate ?? 1)),
+        );
+      }
+      if (isLeftTrim && item.keyframes) {
+        const nextKfs = shiftKeyframesForLeftTrim(item.keyframes, leftDelta);
+        if (nextKfs) item.keyframes = nextKfs;
+        else delete item.keyframes;
+      }
       if (typeof args.fadeInSeconds === 'number') {
         item.fadeInFrames = Math.max(0, Math.round(args.fadeInSeconds * timeline.fps));
       }
       if (typeof args.fadeOutSeconds === 'number') {
         item.fadeOutFrames = Math.max(0, Math.round(args.fadeOutSeconds * timeline.fps));
       }
+      if (typeof args.audioFadeInSeconds === 'number') {
+        item.audioFadeInFrames = Math.max(0, Math.round(args.audioFadeInSeconds * timeline.fps));
+      }
+      if (typeof args.audioFadeOutSeconds === 'number') {
+        item.audioFadeOutFrames = Math.max(0, Math.round(args.audioFadeOutSeconds * timeline.fps));
+      }
       const mainTrackId = timeline.interaction?.mainTrackId ?? 'V1';
       if (
+        !isLeftTrim &&
         timeline.interaction?.linkage === true &&
         oldTrack === mainTrackId &&
         item.track === mainTrackId &&
@@ -2731,9 +2849,14 @@ export class SessionEngine {
       ) {
         this.shiftLinkedFollowers(timeline, item.id, item.startFrame - oldStart);
       }
-      const newEnd = item.startFrame + item.durationInFrames;
-      if (args.ripple === true && newEnd !== oldEnd) {
-        this.applyTrackRippleWithLinkage(timeline, item.track, oldEnd, newEnd - oldEnd, item.id);
+      if (isLeftTrim && args.ripple === true) {
+        item.startFrame = oldStart;
+        this.applyTrackRippleWithLinkage(timeline, item.track, oldEnd, -leftDelta, item.id);
+      } else {
+        const newEnd = item.startFrame + item.durationInFrames;
+        if (args.ripple === true && newEnd !== oldEnd) {
+          this.applyTrackRippleWithLinkage(timeline, item.track, oldEnd, newEnd - oldEnd, item.id);
+        }
       }
       doc.timelines[timeline.id] = normalizeTimelineDoc(timeline);
       return { ok: true, item };
@@ -2794,7 +2917,7 @@ export class SessionEngine {
       const item = resolveItemByIdOrPrefix(timeline, typeof args.itemId === 'string' ? args.itemId : undefined);
       this.assertTrackUnlocked(timeline, item.track);
       const atFrame = Math.round(Number(args.atFrame));
-      if (atFrame <= item.startFrame || atFrame >= item.startFrame + item.durationInFrames) {
+      if (!Number.isFinite(atFrame) || atFrame <= item.startFrame || atFrame >= item.startFrame + item.durationInFrames) {
         throw new Error(`切分帧 ${atFrame} 必须严格位于片段 [${item.startFrame}, ${item.startFrame + item.durationInFrames}) 内部。`);
       }
       const leftDur = atFrame - item.startFrame;
@@ -2824,6 +2947,24 @@ export class SessionEngine {
       if (leftAnim) item.props = leftAnim;
 
       timeline.items[rightId] = rightItem;
+      for (const [trId, tr] of Object.entries(timeline.transitions)) {
+        if (tr.outgoingItemId === item.id) {
+          const incoming = timeline.items[tr.incomingItemId];
+          if (
+            incoming &&
+            incoming.track === rightItem.track &&
+            Math.abs(rightItem.startFrame + rightItem.durationInFrames - incoming.startFrame) <= 2
+          ) {
+            tr.outgoingItemId = rightId;
+            tr.durationInFrames = Math.max(
+              1,
+              Math.min(tr.durationInFrames, rightItem.durationInFrames, incoming.durationInFrames),
+            );
+          } else {
+            delete timeline.transitions[trId];
+          }
+        }
+      }
       doc.timelines[timeline.id] = normalizeTimelineDoc(timeline);
       return { ok: true, leftItem: item, rightItem };
     }
@@ -3471,7 +3612,23 @@ export class SessionEngine {
           const clippedStart = Math.max(srcIn, childItem.startFrame);
           const clippedEnd = Math.min(windowEnd, itemEnd);
           const newId = `item-${randomUUID().slice(0, 8)}`;
-          const dstTrack = active.tracks[childItem.track] ? childItem.track : seqItem.track;
+          let dstTrack =
+            active.tracks[childItem.track] &&
+            isTrackKindCompatibleWithItemKind(trackKindOf(active, childItem.track), childItem.kind)
+              ? childItem.track
+              : active.trackOrder.find((tid) =>
+                  isTrackKindCompatibleWithItemKind(trackKindOf(active, tid), childItem.kind),
+                );
+          if (!dstTrack) {
+            const neededKind: TrackKind =
+              childItem.kind === 'audio' ? 'audio' : childItem.kind === 'captions' ? 'caption' : 'video';
+            const prefix = neededKind === 'audio' ? 'A' : neededKind === 'caption' ? 'C' : 'V';
+            let idx = 1;
+            while (active.tracks[`${prefix}${idx}`]) idx += 1;
+            dstTrack = `${prefix}${idx}`;
+            active.tracks[dstTrack] = { kind: neededKind, name: dstTrack };
+            active.trackOrder.push(dstTrack);
+          }
           this.assertTrackUnlocked(active, dstTrack);
           plannedUnpacked.push({
             ...structuredClone(childItem),
@@ -3682,7 +3839,12 @@ export class SessionEngine {
           }
           const srcMediaDir = getProjectMediaDir(srcDoc.id, this.dataDir);
           let finalSrc = asset.src;
-          if (asset.src.startsWith(srcMediaDir) && existsSync(asset.src)) {
+          const normSrcMediaDir = normalizePathKey(srcMediaDir);
+          const normAssetSrc = normalizePathKey(asset.src);
+          if (
+            (normAssetSrc === normSrcMediaDir || normAssetSrc.startsWith(normSrcMediaDir + path.sep)) &&
+            existsSync(asset.src)
+          ) {
             const dstMediaDir = getProjectMediaDir(doc.id, this.dataDir);
             await mkdir(dstMediaDir, { recursive: true });
             const dstPath = path.join(dstMediaDir, `${newAssetId}-${path.basename(asset.src)}`);
@@ -4117,11 +4279,16 @@ export class SessionEngine {
   private handleEditTrack(timeline: TimelineDoc, args: Record<string, unknown>): Record<string, unknown> {
     const rawAction = String(args.action ?? '').trim();
     const action = rawAction === 'add' ? 'create' : rawAction === 'rename' ? 'update' : rawAction;
-    const payload = typeof args.json === 'string'
-      ? (JSON.parse(args.json) as Record<string, unknown>)
-      : isRecord(args.json)
-        ? args.json
-        : {};
+    let payload: Record<string, unknown> = {};
+    if (typeof args.json === 'string') {
+      const parsed: unknown = JSON.parse(args.json);
+      if (!isRecord(parsed)) {
+        throw new Error('edit_track 参数 json 必须是 JSON 对象。');
+      }
+      payload = parsed;
+    } else if (isRecord(args.json)) {
+      payload = args.json;
+    }
 
     switch (action) {
       case 'list': {
@@ -4378,7 +4545,7 @@ export class SessionEngine {
           it.startFrame = cursor;
           cursor += it.durationInFrames;
         }
-        normalizeTimelineDoc(timeline);
+        this.syncTimelineInPlace(timeline);
         return { ok: true, trackId: tid, itemCount: list.length, totalFrames: cursor };
       }
       case 'reorder_items': {
@@ -4388,9 +4555,15 @@ export class SessionEngine {
         if (!Array.isArray(rawOrder) || !rawOrder.length) {
           throw new Error('reorder_items 需要 json.itemIds 数组。');
         }
-        const items = rawOrder.map((id) => resolveItemByIdOrPrefix(timeline, String(id)));
-        for (const it of items) {
+        const items: TimelineItem[] = [];
+        const seenIds = new Set<string>();
+        for (const rawId of rawOrder) {
+          const it = resolveItemByIdOrPrefix(timeline, String(rawId));
+          if (seenIds.has(it.id)) continue;
+          seenIds.add(it.id);
           this.assertTrackUnlocked(timeline, it.track);
+          this.assertTrackKindCompatible(timeline, tid, it.kind);
+          items.push(it);
         }
         let cursor = Math.min(...items.map((it) => it.startFrame));
         for (const it of items) {
@@ -4398,7 +4571,7 @@ export class SessionEngine {
           it.startFrame = cursor;
           cursor += it.durationInFrames;
         }
-        normalizeTimelineDoc(timeline);
+        this.syncTimelineInPlace(timeline);
         return { ok: true, trackId: tid, orderedIds: items.map((i) => i.id) };
       }
       default:
@@ -4577,7 +4750,6 @@ export class SessionEngine {
         const delta = atFrame - oldStart;
         const rate = item.playbackRate ?? 1;
         item.srcInFrame = (item.srcInFrame ?? 0) + Math.round(delta * rate);
-        item.startFrame = atFrame;
         item.durationInFrames = oldEnd - atFrame;
         if (item.keyframes) {
           const [, rightKf] = splitItemKeyframes(item.keyframes, delta);
@@ -4585,7 +4757,10 @@ export class SessionEngine {
           else delete item.keyframes;
         }
         if (args.ripple === true) {
-          this.applyTrackRippleWithLinkage(timeline, item.track, atFrame, -delta);
+          item.startFrame = oldStart;
+          this.applyTrackRippleWithLinkage(timeline, item.track, atFrame, -delta, item.id);
+        } else {
+          item.startFrame = atFrame;
         }
         doc.timelines[timeline.id] = normalizeTimelineDoc(timeline);
         return { ok: true, item };
@@ -4710,6 +4885,9 @@ export class SessionEngine {
     this.assertTrackUnlocked(timeline, item.track);
 
     if (action === 'add') {
+      if (item.kind === 'audio') {
+        throw new Error('音频片段不支持添加画面特效或调色，请选中视频或图片片段。');
+      }
       const assetId = String(args.assetId ?? '').trim();
       const fx = buildEffectInstance(
         doc,
@@ -4798,7 +4976,7 @@ export class SessionEngine {
       },
     };
     timeline.items[item.id] = item;
-    normalizeTimelineDoc(timeline);
+    this.syncTimelineInPlace(timeline);
     return { ok: true, item };
   }
 
@@ -4864,7 +5042,7 @@ export class SessionEngine {
       ...(typeof args.duckReleaseMs === 'number' ? { duckReleaseMs: args.duckReleaseMs } : {}),
     };
     timeline.items[item.id] = item;
-    normalizeTimelineDoc(timeline);
+    this.syncTimelineInPlace(timeline);
     return { ok: true, item };
   }
 
@@ -4905,11 +5083,11 @@ export class SessionEngine {
     throw new Error(`未知 manage_markers action "${action}"。`);
   }
 
-  private handleEditItem(
+  private async handleEditItem(
     doc: ProjectDoc,
     timeline: TimelineDoc,
     args: Record<string, unknown>,
-  ): Record<string, unknown> {
+  ): Promise<Record<string, unknown>> {
     // Stage on a cloned timeline so validateOnly or any failure leaves zero partial mutations
     const draftTl: TimelineDoc = structuredClone(timeline);
     const added: Array<Record<string, unknown>> = [];
@@ -4931,6 +5109,9 @@ export class SessionEngine {
           typeof rawEntry.targetItemId === 'string' ? rawEntry.targetItemId : undefined,
         );
         this.assertTrackUnlocked(draftTl, target.track);
+        if (target.kind === 'audio') {
+          throw new Error('音频片段不支持添加画面特效或调色，请选中视频或图片片段。');
+        }
         const fx = buildEffectInstance(
           doc,
           String(rawEntry.assetId ?? ''),
@@ -4970,7 +5151,7 @@ export class SessionEngine {
         continue;
       }
 
-      const item = this.buildAddedTimelineItem(doc, draftTl, rawEntry, args.ripple === true);
+      const item = await this.buildAddedTimelineItem(doc, draftTl, rawEntry, args.ripple === true);
       this.assertTrackUnlocked(draftTl, item.track);
       draftTl.items[item.id] = item;
       added.push({ type: item.kind, item });
@@ -5064,6 +5245,18 @@ export class SessionEngine {
           throw new Error('replace_clip_slot 需要提供 assetId 或 src。');
         }
         const asset = assetRef ? resolveAssetByIdOrPrefix(doc, assetRef) : undefined;
+        if (asset) {
+          const itemIsAudio = item.kind === 'audio';
+          const assetIsAudio = asset.kind === 'audio';
+          const itemIsReplaceable = ['video', 'image', 'gif', 'svg', 'audio'].includes(item.kind);
+          if (!itemIsReplaceable || itemIsAudio !== assetIsAudio) {
+            throw new Error(
+              itemIsAudio !== assetIsAudio
+                ? '不支持跨类型原地替换：视频/图片片段只能替换为视觉素材，音频片段只能替换为音频素材。'
+                : `片段类型 "${item.kind}" 不支持原地素材替换。`,
+            );
+          }
+        }
         const nextSrc = asset?.src ?? rawSrc;
         if (!nextSrc) {
           throw new Error('replace_clip_slot 无法解析有效媒体源路径。');
@@ -5168,6 +5361,7 @@ export class SessionEngine {
         this.assertTrackKindCompatible(draftTl, nextTrack, item.kind);
         item.track = nextTrack;
       }
+      const prevStartBeforeEdit = item.startFrame;
       const startVal = rawEntry.fromFrame ?? rawEntry.startFrame;
       if (typeof startVal === 'number' && Number.isFinite(startVal)) {
         item.startFrame = Math.max(0, Math.round(startVal));
@@ -5180,8 +5374,25 @@ export class SessionEngine {
         item.durationInFrames = newDur;
       }
       const srcInVal = rawEntry.srcInFrame ?? rawEntry.sourceStartFrame;
+      const isLeftTrimUpdate = rawEntry.trimEdge === 'left' && item.startFrame !== prevStartBeforeEdit;
+      const editLeftDelta = item.startFrame - prevStartBeforeEdit;
+      const isEditFiniteMedia =
+        item.kind === 'video' ||
+        item.kind === 'audio' ||
+        item.kind === 'gif' ||
+        item.kind === 'sequence';
       if (typeof srcInVal === 'number' && Number.isFinite(srcInVal)) {
         item.srcInFrame = Math.max(0, Math.round(srcInVal));
+      } else if (isLeftTrimUpdate && isEditFiniteMedia) {
+        item.srcInFrame = Math.max(
+          0,
+          (item.srcInFrame ?? 0) + Math.round(editLeftDelta * (item.playbackRate ?? 1)),
+        );
+      }
+      if (isLeftTrimUpdate && item.keyframes && rawEntry.keyframes === undefined) {
+        const nextKfs = shiftKeyframesForLeftTrim(item.keyframes, editLeftDelta);
+        if (nextKfs) item.keyframes = nextKfs;
+        else delete item.keyframes;
       }
       if (typeof rawEntry.sourceDurationInFrames === 'number') {
         item.sourceDurationInFrames = Math.max(1, Math.round(rawEntry.sourceDurationInFrames));
@@ -5197,6 +5408,10 @@ export class SessionEngine {
       if (typeof rawEntry.fadeOutSeconds === 'number') item.fadeOutFrames = Math.max(0, Math.round(rawEntry.fadeOutSeconds * draftTl.fps));
       if (typeof rawEntry.fadeInFrames === 'number') item.fadeInFrames = Math.max(0, Math.round(rawEntry.fadeInFrames));
       if (typeof rawEntry.fadeOutFrames === 'number') item.fadeOutFrames = Math.max(0, Math.round(rawEntry.fadeOutFrames));
+      if (typeof rawEntry.audioFadeInSeconds === 'number') item.audioFadeInFrames = Math.max(0, Math.round(rawEntry.audioFadeInSeconds * draftTl.fps));
+      if (typeof rawEntry.audioFadeOutSeconds === 'number') item.audioFadeOutFrames = Math.max(0, Math.round(rawEntry.audioFadeOutSeconds * draftTl.fps));
+      if (typeof rawEntry.audioFadeInFrames === 'number') item.audioFadeInFrames = Math.max(0, Math.round(rawEntry.audioFadeInFrames));
+      if (typeof rawEntry.audioFadeOutFrames === 'number') item.audioFadeOutFrames = Math.max(0, Math.round(rawEntry.audioFadeOutFrames));
       if (typeof (rawEntry.speed ?? rawEntry.playbackRate) === 'number') {
         item.playbackRate = Math.max(0.1, Math.min(8, Number(rawEntry.speed ?? rawEntry.playbackRate)));
       }
@@ -5315,12 +5530,12 @@ export class SessionEngine {
     return { ok: true, added, addedItemIds, updated, deleted };
   }
 
-  private buildAddedTimelineItem(
+  private async buildAddedTimelineItem(
     doc: ProjectDoc,
     timeline: TimelineDoc,
     raw: Record<string, unknown>,
     ripple: boolean,
-  ): TimelineItem {
+  ): Promise<TimelineItem> {
     const typeStr = String(raw.type ?? '').trim() as TimelineItemKind;
     const preferredTrackKind: TrackKind =
       typeStr === 'audio' ? 'audio' : typeStr === 'captions' ? 'caption' : 'video';
@@ -5637,16 +5852,25 @@ export class SessionEngine {
       const sndName = assetRef.replace('library:sound:', '');
       const bundled = listBundledAudioFiles().find((b) => b.name === sndName || b.id === assetRef);
       if (!bundled) throw new Error(`找不到内置音效 "${assetRef}"。`);
-      const aid = `asset-${randomUUID().slice(0, 8)}`;
-      asset = {
-        id: aid,
-        name: bundled.name,
-        kind: 'audio',
-        src: bundled.path,
-        durationInFrames: Math.round(timeline.fps * 10),
-        hasAudio: true,
-      };
-      doc.media[aid] = asset;
+      asset = Object.values(doc.media).find(
+        (a) => a.kind === 'audio' && a.src === bundled.path,
+      );
+      if (!asset) {
+        const importedRes = await this.importLocalPathsIntoDoc(doc, [bundled.path]).catch(() => null);
+        asset = importedRes?.imported?.[0];
+      }
+      if (!asset) {
+        const aid = `asset-${randomUUID().slice(0, 8)}`;
+        asset = {
+          id: aid,
+          name: bundled.name,
+          kind: 'audio',
+          src: bundled.path,
+          durationInFrames: Math.round(timeline.fps * 10),
+          hasAudio: true,
+        };
+        doc.media[aid] = asset;
+      }
     } else if (assetRef) {
       asset = resolveAssetByIdOrPrefix(doc, assetRef);
     }
@@ -6012,6 +6236,7 @@ export class SessionEngine {
           : asset?.kind === 'video' || asset?.kind === 'image' || asset?.kind === 'gif' || asset?.kind === 'svg' || asset?.kind === 'audio'
             ? asset.kind
             : sourceItem?.kind ?? 'video';
+      this.assertTrackKindCompatible(timeline, targetTrackId, targetKind);
 
       const srcDur = asset?.durationInFrames ?? sourceItem?.sourceDurationInFrames ?? Math.max(1, seg.srcOutFrame);
       const clampedIn = Math.max(0, Math.min(Math.max(0, srcDur - 1), Math.round(seg.srcInFrame)));

@@ -50,10 +50,11 @@ export function KeyframeRowControls({
 }: KeyframeRowControlsProps) {
   const { tt } = useT();
   const frame = Math.max(0, Math.round(playheadFrame));
-  const { prev, at, next } = findAdjacentKeyframes(keyframes, frame);
+  const rawFrame = Math.round(playheadFrame);
+  const { prev, at, next } = findAdjacentKeyframes(keyframes, rawFrame);
   const hasAny = Boolean(keyframes && keyframes.length > 0);
-  const canPrev = !disabled && inRange && Boolean(prev);
-  const canNext = !disabled && inRange && Boolean(next);
+  const canPrev = !disabled && Boolean(prev);
+  const canNext = !disabled && Boolean(next);
   const canAdd = !disabled && inRange;
   const canRemove = !disabled && inRange && Boolean(at);
   const canCurve = !disabled && Boolean(onToggleCurve) && Boolean(at || hasAny);

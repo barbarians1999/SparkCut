@@ -622,6 +622,8 @@ export interface TimelineItem extends TranscriptCarrier {
   srcInFrame?: number;
   fadeInFrames?: number;
   fadeOutFrames?: number;
+  audioFadeInFrames?: number;
+  audioFadeOutFrames?: number;
   transform?: ClipTransform;
   posterizeFps?: number;
   keyframes?: ItemKeyframes;

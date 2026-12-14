@@ -66,7 +66,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.1.7';
+  return '0.2.0';
 }
 
 function toStructuredObject(value: unknown): Record<string, unknown> {
@@ -230,7 +230,8 @@ export async function startHttpMcpServer(
 
   const httpServer = createServer(async (req, res) => {
     try {
-      const url = new URL(req.url ?? '/', `http://${host}`);
+      const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+      const url = new URL(req.url ?? '/', `http://${urlHost}`);
 
       if (req.method === 'GET' && url.pathname === '/health') {
         sendJson(res, 200, { ok: true, app: 'zuoren-jiandao-2', version: appVersion, pid: process.pid });
@@ -247,12 +248,12 @@ export async function startHttpMcpServer(
       }
 
       if (url.pathname === '/api/tool' && req.method === 'POST') {
-        const body = (await readJsonBody(req)) as { tool?: string; args?: Record<string, unknown> };
-        if (!body || typeof body.tool !== 'string') {
-          sendJson(res, 400, { ok: false, error: 'Missing tool name' });
-          return;
-        }
         try {
+          const body = (await readJsonBody(req)) as { tool?: string; args?: Record<string, unknown> };
+          if (!body || typeof body.tool !== 'string') {
+            sendJson(res, 400, { ok: false, error: 'Missing tool name' });
+            return;
+          }
           const result = await engine.executeTool(body.tool, body.args ?? {}, owner);
           sendJson(res, 200, { ok: true, result });
         } catch (err) {
@@ -311,6 +312,7 @@ export async function startHttpMcpServer(
         return;
       }
 
+      pruneSessions();
       const server = createMcpProtocolServer(engine, owner);
       let assignedId = '';
       const transport = new StreamableHTTPServerTransport({

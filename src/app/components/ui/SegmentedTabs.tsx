@@ -8,8 +8,7 @@ export interface SegmentedTabsContainerProps extends React.HTMLAttributes<HTMLDi
 
 /**
  * Wraps any tab strip / segmented bar (e.g. `.zrjd-library-rail`, `.zrjd-insp-tabs`, `.zrjd-insp-segmented`)
- * and renders a smooth sliding pill `.zrjd-seg-indicator` behind the active button.
- * Under `html[data-skin='liquid-glass']`, CSS hides `.zrjd-seg-indicator` so the WebGL2 glass lens takes over.
+ * and renders a smooth spring-sliding pill `.zrjd-seg-indicator` behind the active button across all theme families.
  */
 export const SegmentedTabsContainer: React.FC<SegmentedTabsContainerProps> = ({
   activeKey,
@@ -19,7 +18,10 @@ export const SegmentedTabsContainer: React.FC<SegmentedTabsContainerProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [rect, setRect] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  const [isMoving, setIsMoving] = useState(false);
   const hasMountedRef = useRef(false);
+  const prevActiveKeyRef = useRef<string>(activeKey);
+  const moveTimerRef = useRef<number | null>(null);
 
   const measure = useCallback(() => {
     const el = containerRef.current;
@@ -28,15 +30,24 @@ export const SegmentedTabsContainer: React.FC<SegmentedTabsContainerProps> = ({
       '[aria-selected="true"], [aria-pressed="true"], .active, .is-active',
     );
     if (!activeEl) {
-      setRect(null);
+      setRect((prev) => (prev === null ? prev : null));
       return;
     }
-    setRect({
+    const next = {
       left: activeEl.offsetLeft,
       top: activeEl.offsetTop,
       width: activeEl.offsetWidth,
       height: activeEl.offsetHeight,
-    });
+    };
+    setRect((prev) =>
+      prev &&
+      prev.left === next.left &&
+      prev.top === next.top &&
+      prev.width === next.width &&
+      prev.height === next.height
+        ? prev
+        : next,
+    );
   }, []);
 
   useLayoutEffect(() => {
@@ -47,14 +58,36 @@ export const SegmentedTabsContainer: React.FC<SegmentedTabsContainerProps> = ({
       });
       return () => cancelAnimationFrame(raf);
     }
-  }, [activeKey, measure, children]);
+  }, [activeKey, measure]);
+
+  useEffect(() => {
+    if (activeKey === prevActiveKeyRef.current) return;
+    prevActiveKeyRef.current = activeKey;
+    if (!hasMountedRef.current) return;
+    setIsMoving(true);
+    if (moveTimerRef.current !== null) {
+      window.clearTimeout(moveTimerRef.current);
+    }
+    moveTimerRef.current = window.setTimeout(() => {
+      setIsMoving(false);
+      moveTimerRef.current = null;
+    }, 300);
+  }, [activeKey]);
+
+  useEffect(() => {
+    return () => {
+      if (moveTimerRef.current !== null) {
+        window.clearTimeout(moveTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const ro = new ResizeObserver(() => measure());
     ro.observe(el);
-    window.addEventListener('resize', measure);
+    window.addEventListener('resize', measure, { passive: true });
     return () => {
       ro.disconnect();
       window.removeEventListener('resize', measure);
@@ -69,7 +102,7 @@ export const SegmentedTabsContainer: React.FC<SegmentedTabsContainerProps> = ({
     >
       {rect && (
         <span
-          className="zrjd-seg-indicator"
+          className={`zrjd-seg-indicator${isMoving ? ' is-moving' : ''}`}
           aria-hidden="true"
           style={{
             width: `${rect.width}px`,

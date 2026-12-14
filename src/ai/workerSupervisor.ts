@@ -302,6 +302,28 @@ interface WorkerRuntimeState {
   activeTempDirs: Set<string>;
 }
 
+function killWorkerTree(proc: ChildProcess | null): void {
+  if (!proc) return;
+  try {
+    if (proc.exitCode === null && proc.signalCode === null && !proc.killed) {
+      proc.kill('SIGKILL');
+    }
+  } catch {
+    // ignore
+  }
+  if (process.platform === 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+    try {
+      const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.unref();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export class AiWorkerSupervisor {
   private readonly states = new Map<AiWorkerName, WorkerRuntimeState>();
   private readonly disabledCapabilities = new Set<LocalAiCapability>();
@@ -753,10 +775,9 @@ export class AiWorkerSupervisor {
           resolve();
         };
         const timer = setTimeout(() => {
+          killWorkerTree(proc);
           try {
-            if (proc.exitCode === null && !proc.killed) {
-              proc.kill('SIGKILL');
-            }
+            proc.disconnect?.();
           } catch {
             // ignore
           }
@@ -768,20 +789,20 @@ export class AiWorkerSupervisor {
           finish();
         });
         this.sendToWorker(proc, { kind: 'shutdown' });
-        try {
-          proc.disconnect?.();
-        } catch {
-          // ignore
-        }
       });
     }
 
     await this.cleanupWorkerTempDirs(state);
   }
 
-  private async cleanupWorkerTempDirs(state: WorkerRuntimeState): Promise<void> {
-    const dirs = [...state.activeTempDirs];
-    state.activeTempDirs.clear();
+  private async cleanupWorkerTempDirs(
+    state: WorkerRuntimeState,
+    preserveDirs?: ReadonlySet<string>,
+  ): Promise<void> {
+    const dirs = [...state.activeTempDirs].filter((d) => !preserveDirs?.has(d));
+    for (const d of dirs) {
+      state.activeTempDirs.delete(d);
+    }
     await Promise.all(
       dirs.map((d) =>
         rm(d, { recursive: true, force: true }).catch(() => {
@@ -958,11 +979,7 @@ export class AiWorkerSupervisor {
           state.missedHeartbeats += 1;
           if (state.missedHeartbeats >= 2 && state.proc && state.proc.exitCode === null) {
             state.lastError = '心跳探活连续超时，自动重启工作进程';
-            try {
-              state.proc.kill('SIGKILL');
-            } catch {
-              // ignore
-            }
+            killWorkerTree(state.proc);
           }
         });
     }, HEARTBEAT_INTERVAL_MS);
@@ -1020,11 +1037,7 @@ export class AiWorkerSupervisor {
         if (state.proc === child && !state.ready) {
           const err = new Error(`${workerName} 启动就绪超时`);
           state.lastError = err.message;
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
+          killWorkerTree(child);
           state.readyPromise = null;
           reject(err);
         }
@@ -1164,9 +1177,15 @@ export class AiWorkerSupervisor {
 
     state.restarts += 1;
     state.lastError = errMsg;
-    void this.cleanupWorkerTempDirs(state);
 
     const activeTasks = [...state.pendingTasks.values()];
+    const preserveTempDirs = new Set<string>();
+    for (const task of activeTasks) {
+      if (!task.aborted && task.attempt < MAX_TASK_RESTARTS && task.tempDir) {
+        preserveTempDirs.add(task.tempDir);
+      }
+    }
+    void this.cleanupWorkerTempDirs(state, preserveTempDirs);
     if (activeTasks.length > 0) {
       for (const task of activeTasks) {
         if (task.aborted) {

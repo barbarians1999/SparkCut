@@ -458,27 +458,39 @@ async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: strin
       tabBtn.click();
     })()`);
     await s1.cdp.waitFor(
-      `document.querySelectorAll('.zrjd-modal-lg select.zrjd-select').length >= 2`,
+      `document.querySelectorAll('.zrjd-modal-lg button.zrjd-pill-select').length >= 2`,
       'Proxy selects visible in SettingsModal',
     );
     await s1.cdp.evalJs(`(() => {
-      const selects = [...document.querySelectorAll('.zrjd-modal-lg select.zrjd-select')];
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
-      setter.call(selects[0], 'original');
-      selects[0].dispatchEvent(new Event('change', { bubbles: true }));
+      const selects = [...document.querySelectorAll('.zrjd-modal-lg button.zrjd-pill-select')];
+      selects[0].click();
     })()`);
     await s1.cdp.waitFor(
-      `document.querySelectorAll('.zrjd-modal-lg select.zrjd-select')[0]?.value === 'original'`,
+      `Boolean(document.querySelector('[role="listbox"] [role="option"][data-value="original"]'))`,
+      'Proxy quality option list opened',
+    );
+    await s1.cdp.evalJs(`document.querySelector('[role="listbox"] [role="option"][data-value="original"]').click()`);
+    await s1.cdp.waitFor(
+      `document.querySelectorAll('.zrjd-modal-lg button.zrjd-pill-select')[0]?.getAttribute('data-value') === 'original'`,
       'Proxy previewQualityMode switched to original',
     );
     await new Promise((r) => setTimeout(r, 120));
     await s1.cdp.evalJs(`(() => {
-      const selects = [...document.querySelectorAll('.zrjd-modal-lg select.zrjd-select')];
-      const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set;
-      setter.call(selects[1], '540p');
-      selects[1].dispatchEvent(new Event('change', { bubbles: true }));
-      document.querySelector('.zrjd-modal-lg button[aria-label="关闭"], .zrjd-modal-lg button[aria-label="Close"]')?.click();
+      const selects = [...document.querySelectorAll('.zrjd-modal-lg button.zrjd-pill-select')];
+      selects[1].click();
     })()`);
+    await s1.cdp.waitFor(
+      `Boolean(document.querySelector('[role="listbox"] [role="option"][data-value="540p"]'))`,
+      'Proxy resolution option list opened',
+    );
+    await s1.cdp.evalJs(`(() => {
+      document.querySelector('[role="listbox"] [role="option"][data-value="540p"]').click();
+    })()`);
+    await s1.cdp.waitFor(
+      `document.querySelectorAll('.zrjd-modal-lg button.zrjd-pill-select')[1]?.getAttribute('data-value') === '540p'`,
+      'Proxy resolution switched to 540p',
+    );
+    await s1.cdp.evalJs(`document.querySelector('.zrjd-modal-lg button[aria-label="关闭"], .zrjd-modal-lg button[aria-label="Close"]')?.click()`);
 
     const settingsDiskPath = path.join(dataDir, 'app-settings.json');
     let savedCfg: Record<string, unknown> = {};

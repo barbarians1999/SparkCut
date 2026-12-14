@@ -516,8 +516,8 @@ export function planAudioMix(
         sourceDurationSec,
         playbackRate: rate,
         gain,
-        fadeInSec: Math.max(0, (item.fadeInFrames ?? 0) / fps),
-        fadeOutSec: Math.max(0, (item.fadeOutFrames ?? 0) / fps),
+        fadeInSec: Math.max(0, (item.audioFadeInFrames ?? item.fadeInFrames ?? 0) / fps),
+        fadeOutSec: Math.max(0, (item.audioFadeOutFrames ?? item.fadeOutFrames ?? 0) / fps),
         ...(volKfs && volKfs.length >= 2 ? { volumeKeyframes: volKfs } : {}),
         ...(duckIntervalsSec
           ? { duckIntervalsSec, duckFactor, duckDb: duckDbValue, duckAttackSec, duckReleaseSec }
@@ -743,7 +743,7 @@ export function computeAudioTimelineFingerprint(
     if (it.kind !== 'audio' && it.kind !== 'video') continue;
     const assetHasAudio = it.sourceAssetId ? doc.media[it.sourceAssetId]?.hasAudio : undefined;
     feed(
-      `it:${it.id}|tr:${it.track}|k:${it.kind}|src:${it.src ?? ''}|dsrc:${it.denoisedSrc ?? ''}|ds:${it.denoiseStrength ?? ''}|sf:${it.startFrame}|df:${it.durationInFrames}|si:${it.srcInFrame ?? 0}|pr:${it.playbackRate ?? 1}|dis:${it.disabled ? 1 : 0}|pdis:${it.pictureDisabled ? 1 : 0}|ad:${it.audioDetached ? 1 : 0}|ha:${assetHasAudio === false ? 0 : 1}|fi:${it.fadeInFrames ?? 0}|fo:${it.fadeOutFrames ?? 0}|vol:${includeScalar ? (it.volume ?? 1) : 'x'}|dbt:${it.duckByTrack ?? ''}|ddb:${it.duckDb ?? ''}|dat:${it.duckAttackMs ?? ''}|drl:${it.duckReleaseMs ?? ''}|ts:${it.transcriptStale ? 1 : 0}`,
+      `it:${it.id}|tr:${it.track}|k:${it.kind}|src:${it.src ?? ''}|dsrc:${it.denoisedSrc ?? ''}|ds:${it.denoiseStrength ?? ''}|sf:${it.startFrame}|df:${it.durationInFrames}|si:${it.srcInFrame ?? 0}|pr:${it.playbackRate ?? 1}|dis:${it.disabled ? 1 : 0}|pdis:${it.pictureDisabled ? 1 : 0}|ad:${it.audioDetached ? 1 : 0}|ha:${assetHasAudio === false ? 0 : 1}|fi:${it.audioFadeInFrames ?? it.fadeInFrames ?? 0}|fo:${it.audioFadeOutFrames ?? it.fadeOutFrames ?? 0}|vol:${includeScalar ? (it.volume ?? 1) : 'x'}|dbt:${it.duckByTrack ?? ''}|ddb:${it.duckDb ?? ''}|dat:${it.duckAttackMs ?? ''}|drl:${it.duckReleaseMs ?? ''}|ts:${it.transcriptStale ? 1 : 0}`,
     );
     const kfs = it.keyframes?.volume;
     if (kfs && kfs.length > 0) {

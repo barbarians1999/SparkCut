@@ -18,22 +18,35 @@ export function SkinPicker({ size = 'md' }: SkinPickerProps) {
   const { family, modePref, resolvedMode, setFamily, setModePref } = useSkin();
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
-  const [pos, setPos] = useState({ top: 56, right: 16 });
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState({ top: 56, right: 16, maxHeight: 480 });
 
   const updatePos = useCallback(() => {
     const rect = triggerRef.current?.getBoundingClientRect();
     if (!rect) return;
-    setPos({
-      top: Math.min(Math.max(8, rect.bottom + 8), Math.max(8, window.innerHeight - 450)),
-      right: Math.max(8, Math.min(window.innerWidth - 308, window.innerWidth - rect.right)),
-    });
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    const popH = popoverRef.current?.scrollHeight ?? 480;
+    const desiredTop = rect.bottom + 8;
+    const clampedTop = Math.max(8, Math.min(desiredTop, Math.max(8, vh - Math.min(popH, vh - 16) - 8)));
+    const nextRight = Math.max(8, Math.min(vw - 308, vw - rect.right));
+    const nextMaxHeight = Math.max(160, vh - clampedTop - 8);
+    setPos((prev) =>
+      prev.top === clampedTop && prev.right === nextRight && prev.maxHeight === nextMaxHeight
+        ? prev
+        : {
+            top: clampedTop,
+            right: nextRight,
+            maxHeight: nextMaxHeight,
+          },
+    );
   }, []);
 
   useLayoutEffect(() => {
     if (!open) return;
     updatePos();
-    window.addEventListener('resize', updatePos);
-    window.addEventListener('scroll', updatePos, true);
+    window.addEventListener('resize', updatePos, { passive: true });
+    window.addEventListener('scroll', updatePos, { capture: true, passive: true });
     return () => {
       window.removeEventListener('resize', updatePos);
       window.removeEventListener('scroll', updatePos, true);
@@ -70,10 +83,11 @@ export function SkinPicker({ size = 'md' }: SkinPickerProps) {
         onClick={() => setOpen(false)}
       />
       <div
+        ref={popoverRef}
         role="menu"
         aria-label={tt('界面外观与语言', 'Appearance & Language')}
         className="zrjd-skin-picker-popover"
-        style={{ top: pos.top, right: pos.right, maxHeight: 'calc(100vh - 16px)', overflowY: 'auto' }}
+        style={{ top: pos.top, right: pos.right, maxHeight: pos.maxHeight, overflowY: 'auto' }}
       >
         <div className="zrjd-skin-picker-section">
           <div className="zrjd-skin-picker-head">

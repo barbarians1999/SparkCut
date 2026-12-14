@@ -98,26 +98,36 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
     setLoading(true);
     const api = window.zrjdApi as unknown as Record<string, any>;
     try {
-      await loadStaleSessions();
-      if (typeof api?.getMcpConfigInfo === 'function') {
-        const res = (await api.getMcpConfigInfo()) as McpConfigInfo;
-        if (res && res.endpoint) {
-          setInfo(res);
-          return;
-        }
+      const [, mcpInfoRes, runtimeCfg] = await Promise.all([
+        loadStaleSessions(),
+        typeof api?.getMcpConfigInfo === 'function'
+          ? (api.getMcpConfigInfo() as Promise<McpConfigInfo | null>).catch(() => null)
+          : Promise.resolve(null),
+        window.zrjdApi.getRuntimeConfig().catch(() => null),
+      ]);
+      if (mcpInfoRes && mcpInfoRes.endpoint) {
+        setInfo(mcpInfoRes);
+        return;
       }
-      const cfg = await window.zrjdApi.getRuntimeConfig();
+      if (runtimeCfg) {
+        setInfo({
+          endpoint: runtimeCfg.mcpEndpoint || 'http://127.0.0.1:0/mcp',
+          discoveryPath: runtimeCfg.dataDir
+            ? `${runtimeCfg.dataDir.replace(/[\\/]$/, '')}/discovery.json`
+            : 'discovery.json',
+          cliCommand: 'scut',
+          clients: CLIENT_META.map((c) => ({
+            client: c.id,
+            status: 'not-configured',
+            configPath: c.defaultPath,
+          })),
+        });
+        return;
+      }
       setInfo({
-        endpoint: cfg.mcpEndpoint || 'http://127.0.0.1:0/mcp',
-        discoveryPath: cfg.dataDir
-          ? `${cfg.dataDir.replace(/[\\/]$/, '')}/discovery.json`
-          : 'discovery.json',
+        endpoint: 'http://127.0.0.1:<port>/mcp',
+        discoveryPath: 'discovery.json',
         cliCommand: 'scut',
-        clients: CLIENT_META.map((c) => ({
-          client: c.id,
-          status: 'not-configured',
-          configPath: c.defaultPath,
-        })),
       });
     } catch {
       setInfo({
@@ -475,7 +485,13 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600 }}>
+          <span
+            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600 }}
+            title={tt(
+              '可直接在终端运行 scut 自动连接本机窗口，省去复制端口与令牌的步骤',
+              'Run scut in any terminal to auto-connect via discovery.json',
+            )}
+          >
             <Terminal size={14} color="var(--accent)" />
             {tt('命令行工具 (scut)', 'Command-Line Tool (scut)')}
           </span>
@@ -490,12 +506,6 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
               ? tt('正在安装…', 'Installing…')
               : tt('一键安装命令行工具', 'Install CLI Tool')}
           </button>
-        </div>
-        <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-          {tt(
-            '可直接在终端运行 scut 自动连接本机窗口，省去复制端口与令牌的步骤：',
-            'Run scut in any terminal to auto-connect via discovery.json:',
-          )}
         </div>
         <pre
           style={{
@@ -540,13 +550,10 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
                 border: '1px solid var(--border-subtle)',
               }}
             >
-              <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ flex: 1, minWidth: 0 }} title={tt(c.descZh, c.descEn)}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <strong style={{ fontSize: 13 }}>{c.name}</strong>
                   {statusBadge(entry?.status)}
-                </div>
-                <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
-                  {tt(c.descZh, c.descEn)}
                 </div>
                 <div
                   style={{
@@ -609,6 +616,7 @@ export function McpGuideModal({ open, onClose, onToast }: McpGuideModalProps) {
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();

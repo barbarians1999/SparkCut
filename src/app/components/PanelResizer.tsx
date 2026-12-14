@@ -1,4 +1,5 @@
 import { useRef, type PointerEvent as ReactPointerEvent } from 'react';
+import { useT } from '../i18n/locale';
 
 export interface PanelResizerProps {
   direction: 'horizontal' | 'vertical';
@@ -27,6 +28,7 @@ export function PanelResizer({
   onCommit,
   onReset,
 }: PanelResizerProps) {
+  const { tt } = useT();
   const dragRef = useRef<{
     pointerId: number;
     startCoord: number;
@@ -74,7 +76,7 @@ export function PanelResizer({
       role="separator"
       aria-orientation={direction === 'horizontal' ? 'vertical' : 'horizontal'}
       aria-label={label}
-      title={`${label}（双击恢复默认）`}
+      title={tt('{label}（双击恢复默认）', '{label} (Double-click to reset)', { label })}
       className={`zrjd-panel-resizer is-${direction}${className ? ` ${className}` : ''}`}
       style={style}
       onPointerDown={onPointerDown}

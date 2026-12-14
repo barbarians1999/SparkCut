@@ -744,6 +744,16 @@ export async function downloadVerifiedUpdate(
   };
 
   const fileStream = createWriteStream(partPath);
+  let streamDrainReject: ((err: Error) => void) | null = null;
+  let streamError: Error | null = null;
+  fileStream.on('error', (err) => {
+    streamError = err instanceof Error ? err : new Error(String(err));
+    if (streamDrainReject) {
+      const rej = streamDrainReject;
+      streamDrainReject = null;
+      rej(streamError);
+    }
+  });
   try {
     if (response.body) {
       const reader = response.body.getReader();
@@ -751,14 +761,38 @@ export async function downloadVerifiedUpdate(
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
+        if (streamError) throw streamError;
         const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
         transferred += buf.byteLength;
         await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const onDrain = () => {
+            if (settled) return;
+            settled = true;
+            streamDrainReject = null;
+            resolve();
+          };
+          streamDrainReject = (err) => {
+            if (settled) return;
+            settled = true;
+            fileStream.removeListener('drain', onDrain);
+            reject(err);
+          };
           const canContinue = fileStream.write(buf, (err) => {
-            if (err) reject(err);
+            if (err && !settled) {
+              settled = true;
+              streamDrainReject = null;
+              fileStream.removeListener('drain', onDrain);
+              reject(err);
+            }
           });
-          if (canContinue) resolve();
-          else fileStream.once('drain', resolve);
+          if (canContinue && !settled) {
+            settled = true;
+            streamDrainReject = null;
+            resolve();
+          } else if (!settled) {
+            fileStream.once('drain', onDrain);
+          }
         });
         reportDownload();
       }
@@ -811,7 +845,19 @@ export async function downloadVerifiedUpdate(
       size: verified.size,
     };
   } catch (err) {
-    fileStream.destroy();
+    await new Promise<void>((resolve) => {
+      if (fileStream.closed || fileStream.destroyed) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(resolve, 1000);
+      timer.unref?.();
+      fileStream.once('close', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      fileStream.destroy();
+    });
     await rm(partPath, { force: true }).catch(() => undefined);
     await rm(assetPath, { force: true }).catch(() => undefined);
     const message = err instanceof Error ? err.message : String(err);
@@ -964,6 +1010,10 @@ export function buildWindowsUpdateScript(): string {
     'for ($i = 0; $i -lt 150; $i++) {',
     '  if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }',
     '  Start-Sleep -Milliseconds 200',
+    '}',
+    'if (Get-Process -Id $OldPid -ErrorAction SilentlyContinue) {',
+    '  "Old process $OldPid did not exit within 30s; aborting silent install" | Out-File -FilePath $LogPath -Encoding utf8',
+    '  exit 1',
     '}',
     'Start-Sleep -Milliseconds 300',
     '$psi = New-Object System.Diagnostics.ProcessStartInfo',

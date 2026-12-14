@@ -773,6 +773,9 @@ function planTimelineInternal(
       const outgoing = timeline.items[tr.outgoingItemId];
       const incoming = timeline.items[tr.incomingItemId];
       if (!outgoing || !incoming) continue;
+      if (outgoing.track !== incoming.track) continue;
+      if (outgoing.kind === 'audio' || incoming.kind === 'audio') continue;
+      if (Math.abs(outgoing.startFrame + outgoing.durationInFrames - incoming.startFrame) > 2) continue;
       if (outgoing.disabled || incoming.disabled || outgoing.pictureDisabled || incoming.pictureDisabled) continue;
       if (timeline.tracks[outgoing.track]?.hidden || timeline.tracks[incoming.track]?.hidden) continue;
 

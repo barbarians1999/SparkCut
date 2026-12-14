@@ -1,5 +1,5 @@
-import { useEffect, useId, useMemo, useState, type KeyboardEvent, type ReactNode } from 'react';
-import { ChevronDown, ChevronRight, RotateCcw, Sparkles, Trash2, Type, Volume2, X } from 'lucide-react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { ChevronDown, ChevronLeft, ChevronRight, Plus, RotateCcw, Sparkles, Trash2, Type, Volume2, X } from 'lucide-react';
 import {
   ASPECT_PRESETS,
   CAPTION_STYLES,
@@ -210,6 +210,7 @@ export interface InspectorPanelProps {
   selectedItem: TimelineItem | null;
   selectedItems?: TimelineItem[];
   playheadFrame?: number;
+  getPlayheadFrame?: () => number;
   disabled: boolean;
   decodeBaseUrl?: string;
   decodeToken?: string;
@@ -252,18 +253,20 @@ export interface InspectorPanelProps {
   selectedCueId?: string | null;
   onSelectCue?: (cueId: string | null) => void;
   isPlaying?: boolean;
-  onUpdateCaptions?: (args: Record<string, unknown>) => Promise<void>;
+  onUpdateCaptions?: (args: Record<string, unknown>) => Promise<boolean | void>;
   onOpenTranscriptWorkspace?: () => void;
+  onOpenEffectsLibrary?: () => void;
   drawerMode?: boolean;
   drawerOpen?: boolean;
   onCloseDrawer?: () => void;
 }
 
-export function InspectorPanel({
+export const InspectorPanel = memo(function InspectorPanel({
   timeline,
   selectedItem,
   selectedItems,
   playheadFrame,
+  getPlayheadFrame,
   disabled,
   decodeBaseUrl,
   decodeToken,
@@ -289,6 +292,7 @@ export function InspectorPanel({
   isPlaying = false,
   onUpdateCaptions,
   onOpenTranscriptWorkspace,
+  onOpenEffectsLibrary,
   drawerMode = false,
   drawerOpen = true,
   onCloseDrawer,
@@ -296,10 +300,30 @@ export function InspectorPanel({
   const { locale, tt } = useT();
   const tabGroupId = useId();
   const [activeTab, setActiveTab] = useState<InspectorTab>('basic');
+  const tabsWrapRef = useRef<HTMLDivElement | null>(null);
+  const [tabScrollState, setTabScrollState] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
+
+  const syncTabScrollState = useCallback(() => {
+    const scroller = tabsWrapRef.current?.querySelector<HTMLElement>('.zrjd-insp-tabs');
+    if (!scroller) {
+      setTabScrollState({ left: false, right: false });
+      return;
+    }
+    const left = scroller.scrollLeft > 2;
+    const right = scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 2;
+    setTabScrollState((prev) =>
+      prev.left === left && prev.right === right ? prev : { left, right },
+    );
+  }, []);
+  const autoTabRestoreRef = useRef<{ prevTab: InspectorTab; appliedTab: InspectorTab } | null>(null);
   const [captionInspectorTab, setCaptionInspectorTab] = useState<'list' | 'style'>('list');
   const [captionSearch, setCaptionSearch] = useState('');
   const [captionTrackOverride, setCaptionTrackOverride] = useState<TrackId | null>(null);
   const [captionFontPickerOpen, setCaptionFontPickerOpen] = useState(false);
+  const [draftStartFrame, setDraftStartFrame] = useState('');
   const [draftDuration, setDraftDuration] = useState('');
   const [saveStyleOpen, setSaveStyleOpen] = useState(false);
   const [saveStyleName, setSaveStyleName] = useState('');
@@ -309,6 +333,10 @@ export function InspectorPanel({
   >(null);
   const [openCurveProp, setOpenCurveProp] = useState<KeyframeProp | null>(null);
   const [normalizingLoudness, setNormalizingLoudness] = useState(false);
+  const [watermarkTextDraft, setWatermarkTextDraft] = useState('');
+  const watermarkComposingRef = useRef(false);
+  const [textContentDraft, setTextContentDraft] = useState('');
+  const textContentComposingRef = useRef(false);
 
   const captionTracks = useMemo(() => {
     const ids = timelineTrackIds(timeline).filter(
@@ -351,44 +379,92 @@ export function InspectorPanel({
   useEffect(() => {
     setOpenCurveProp(null);
     if (primaryItem) {
+      setDraftStartFrame(String(primaryItem.startFrame));
       setDraftDuration(String(primaryItem.durationInFrames));
       setTargetSecDraft((primaryItem.durationInFrames / safeFps).toFixed(2));
+      if (!textContentComposingRef.current) {
+        setTextContentDraft(String(primaryItem.props?.text ?? ''));
+      }
     } else {
+      setDraftStartFrame('');
       setDraftDuration('');
       setTargetSecDraft('');
+      setTextContentDraft('');
     }
-  }, [primaryItem?.id, primaryItem?.durationInFrames, safeFps]);
+  }, [primaryItem?.id, primaryItem?.startFrame, primaryItem?.durationInFrames, primaryItem?.props?.text, safeFps]);
 
-  const availableTabs: Record<InspectorTab, boolean> = primaryItem
-    ? {
-        basic: activeItems.some((it) => it.kind !== 'audio'),
-        audio: activeItems.every((it) => it.kind === 'audio' || it.kind === 'video'),
-        speed: activeItems.every(
-          (it) => it.kind === 'audio' || it.kind === 'video' || it.kind === 'sequence',
-        ),
-        animation: activeItems.every(
-          (it) => it.kind !== 'audio' && it.kind !== 'mosaic' && it.kind !== 'camera',
-        ),
-        mask: activeItems.every(
-          (it) => it.kind !== 'audio' && it.kind !== 'mosaic' && it.kind !== 'camera',
-        ),
-        effects: activeItems.every((it) => it.kind !== 'audio' && it.kind !== 'camera'),
-        adjust: activeItems.every(
-          (it) => it.kind !== 'audio' && it.kind !== 'mosaic' && it.kind !== 'camera',
-        ),
-      }
-    : {
-        basic: true,
-        audio: false,
-        speed: false,
-        animation: false,
-        mask: false,
-        effects: false,
-        adjust: false,
-      };
+  useEffect(() => {
+    if (!watermarkComposingRef.current) {
+      setWatermarkTextDraft(timeline.watermark?.text ?? '');
+    }
+  }, [timeline.watermark?.text]);
+
+  const primaryId = primaryItem?.id;
+  const activeKeySignature = activeItems.map((it) => `${it.id}:${it.kind}`).join(',');
+  const availableTabs: Record<InspectorTab, boolean> = useMemo(
+    () =>
+      primaryId
+        ? {
+            basic: activeItems.some((it) => it.kind !== 'audio'),
+            audio: activeItems.every((it) => it.kind === 'audio' || it.kind === 'video'),
+            speed: activeItems.every(
+              (it) => it.kind === 'audio' || it.kind === 'video' || it.kind === 'sequence',
+            ),
+            animation: activeItems.every(
+              (it) => it.kind !== 'audio' && it.kind !== 'mosaic' && it.kind !== 'camera',
+            ),
+            mask: activeItems.every(
+              (it) => it.kind !== 'audio' && it.kind !== 'mosaic' && it.kind !== 'camera',
+            ),
+            effects: activeItems.every((it) => it.kind !== 'audio' && it.kind !== 'camera'),
+            adjust: activeItems.every(
+              (it) => it.kind !== 'audio' && it.kind !== 'mosaic' && it.kind !== 'camera',
+            ),
+          }
+        : {
+            basic: true,
+            audio: false,
+            speed: false,
+            animation: false,
+            mask: false,
+            effects: false,
+            adjust: false,
+          },
+    [primaryId, activeKeySignature],
+  );
 
   const fallbackTab = INSPECTOR_TAB_ORDER.find((tabId) => availableTabs[tabId]) ?? 'basic';
   const visibleTab = availableTabs[activeTab] ? activeTab : fallbackTab;
+
+  useEffect(() => {
+    const wrap = tabsWrapRef.current;
+    const scroller = wrap?.querySelector<HTMLElement>('.zrjd-insp-tabs');
+    if (!scroller) return;
+    syncTabScrollState();
+    const onScroll = () => syncTabScrollState();
+    const onWheel = (e: WheelEvent) => {
+      if (scroller.scrollWidth <= scroller.clientWidth + 2) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        scroller.scrollLeft += e.deltaY;
+      }
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    scroller.addEventListener('wheel', onWheel, { passive: false });
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => syncTabScrollState()) : null;
+    ro?.observe(scroller);
+    return () => {
+      scroller.removeEventListener('scroll', onScroll);
+      scroller.removeEventListener('wheel', onWheel);
+      ro?.disconnect();
+    };
+  }, [syncTabScrollState, primaryId, activeKeySignature]);
+
+  useEffect(() => {
+    const activeBtn = document.getElementById(`${tabGroupId}-${visibleTab}-tab`);
+    activeBtn?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    syncTabScrollState();
+  }, [tabGroupId, visibleTab, syncTabScrollState]);
 
   useEffect(() => {
     if (!availableTabs[activeTab] && activeTab !== fallbackTab) {
@@ -397,16 +473,33 @@ export function InspectorPanel({
   }, [activeTab, fallbackTab, availableTabs.basic, availableTabs.audio, availableTabs.speed, availableTabs.animation, availableTabs.mask, availableTabs.effects, availableTabs.adjust]);
 
   useEffect(() => {
-    if (!selectedSubTarget || !primaryItem) return;
-    if (selectedSubTarget.kind === 'transition') {
-      if (availableTabs.animation) setActiveTab('animation');
+    if (!selectedSubTarget || !primaryItem) {
+      const pending = autoTabRestoreRef.current;
+      if (pending) {
+        autoTabRestoreRef.current = null;
+        if (activeTab === pending.appliedTab && availableTabs[pending.prevTab]) {
+          setActiveTab(pending.prevTab);
+        }
+      }
       return;
     }
-    if (selectedSubTarget.itemId !== primaryItem.id) return;
-    if (selectedSubTarget.kind === 'effect' && availableTabs.effects) {
-      setActiveTab('effects');
-    } else if (selectedSubTarget.kind === 'mask' && availableTabs.mask) {
-      setActiveTab('mask');
+    let targetTab: InspectorTab | null = null;
+    if (selectedSubTarget.kind === 'transition') {
+      if (availableTabs.animation) targetTab = 'animation';
+    } else if (selectedSubTarget.itemId === primaryItem.id) {
+      if (selectedSubTarget.kind === 'effect' && availableTabs.effects) {
+        targetTab = 'effects';
+      } else if (selectedSubTarget.kind === 'mask' && availableTabs.mask) {
+        targetTab = 'mask';
+      }
+    }
+    if (targetTab && activeTab !== targetTab) {
+      if (!autoTabRestoreRef.current) {
+        autoTabRestoreRef.current = { prevTab: activeTab, appliedTab: targetTab };
+      } else {
+        autoTabRestoreRef.current.appliedTab = targetTab;
+      }
+      setActiveTab(targetTab);
     }
   }, [selectedSubTarget, primaryItem?.id, availableTabs.effects, availableTabs.mask, availableTabs.animation]);
 
@@ -1026,8 +1119,23 @@ export function InspectorPanel({
                 type="text"
                 className="zrjd-input"
                 disabled={disabled}
-                value={wm.text}
-                onChange={(e) => void onUpdateWatermark({ text: e.target.value })}
+                value={watermarkTextDraft}
+                onCompositionStart={() => {
+                  watermarkComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  watermarkComposingRef.current = false;
+                  const val = e.currentTarget.value;
+                  setWatermarkTextDraft(val);
+                  void onUpdateWatermark({ text: val });
+                }}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setWatermarkTextDraft(val);
+                  if (!watermarkComposingRef.current && !(e.nativeEvent as InputEvent).isComposing) {
+                    void onUpdateWatermark({ text: val });
+                  }
+                }}
                 placeholder={tt('输入水印内容', 'Enter watermark text')}
               />
             </label>
@@ -1076,10 +1184,7 @@ export function InspectorPanel({
           </InspectorSection>
 
           <div className="zrjd-empty-hint">
-            {tt(
-              '在时间轴点击任意片段，即可在右侧切换「画面 / 音频 / 变速 / 动画 / 蒙版 / 特效 / 调整」。',
-              'Select any clip on the timeline to edit Properties, Audio, Speed, Animation, Mask, Effects, and Color.',
-            )}
+            {tt('未选中片段', 'No clip selected')}
           </div>
         </div>
       </aside>
@@ -1150,17 +1255,29 @@ export function InspectorPanel({
     value: number,
     easing?: KeyframeEasing,
   ) => {
+    const liveGlobal = getPlayheadFrame ? getPlayheadFrame() : effectivePlayhead;
+    const liveLocal = Math.max(
+      0,
+      Math.min(Math.max(0, primaryItem.durationInFrames - 1), liveGlobal - primaryItem.startFrame),
+    );
+    const targetFrame = frame === localFrame ? liveLocal : frame;
     const existing = primaryItem.keyframes?.[prop];
-    const nextList = upsertKeyframe(existing, frame, value, easing);
+    const nextList = upsertKeyframe(existing, targetFrame, value, easing);
     void onUpdateItem(primaryItem.id, {
       keyframes: { [prop]: nextList },
     });
   };
 
   const commitKeyframeRemove = (prop: KeyframeProp, frame: number) => {
+    const liveGlobal = getPlayheadFrame ? getPlayheadFrame() : effectivePlayhead;
+    const liveLocal = Math.max(
+      0,
+      Math.min(Math.max(0, primaryItem.durationInFrames - 1), liveGlobal - primaryItem.startFrame),
+    );
+    const targetFrame = frame === localFrame ? liveLocal : frame;
     const existing = primaryItem.keyframes?.[prop];
     if (!existing?.length) return;
-    const nextList = existing.filter((k) => k.frame !== frame);
+    const nextList = existing.filter((k) => k.frame !== targetFrame);
     if (nextList.length === 0 && openCurveProp === prop) {
       setOpenCurveProp(null);
     }
@@ -1219,7 +1336,7 @@ export function InspectorPanel({
             {!isMulti && (
               <KeyframeRowControls
                 keyframes={kfs}
-                playheadFrame={localFrame}
+                playheadFrame={rawLocalFrame}
                 currentValue={displayVal}
                 inRange={inClipRange}
                 disabled={controlsDisabled}
@@ -1284,6 +1401,14 @@ export function InspectorPanel({
   const sharedVolume = resolveSharedNumber((it) => it.volume, 1);
   const sharedFadeIn = resolveSharedNumber((it) => it.fadeInFrames, 0);
   const sharedFadeOut = resolveSharedNumber((it) => it.fadeOutFrames, 0);
+  const sharedAudioFadeIn = resolveSharedNumber(
+    (it) => (it.kind === 'video' ? (it.audioFadeInFrames ?? it.fadeInFrames) : it.fadeInFrames),
+    0,
+  );
+  const sharedAudioFadeOut = resolveSharedNumber(
+    (it) => (it.kind === 'video' ? (it.audioFadeOutFrames ?? it.fadeOutFrames) : it.fadeOutFrames),
+    0,
+  );
 
   const capData =
     primaryItem.kind === 'captions'
@@ -1324,6 +1449,7 @@ export function InspectorPanel({
       !isMulti &&
         (primaryItem.keyframes?.x?.length ||
           primaryItem.keyframes?.y?.length ||
+          primaryItem.keyframes?.scale?.length ||
           primaryItem.keyframes?.scaleX?.length ||
           primaryItem.keyframes?.scaleY?.length ||
           primaryItem.keyframes?.rotation?.length ||
@@ -1340,7 +1466,8 @@ export function InspectorPanel({
         (primaryItem.keyframes?.perspective?.length ||
           primaryItem.keyframes?.rotateX?.length ||
           primaryItem.keyframes?.rotateY?.length ||
-          primaryItem.keyframes?.skewX?.length),
+          primaryItem.keyframes?.skewX?.length ||
+          primaryItem.keyframes?.skewY?.length),
     );
 
   const hasLayerStylingChange =
@@ -1410,6 +1537,7 @@ export function InspectorPanel({
     }
     if (!nextTab) return;
     event.preventDefault();
+    autoTabRestoreRef.current = null;
     setActiveTab(nextTab);
     requestAnimationFrame(() => document.getElementById(`${tabGroupId}-${nextTab}-tab`)?.focus());
   };
@@ -1466,7 +1594,19 @@ export function InspectorPanel({
       onReset={() =>
         void commitItemPatch({
           transform: { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0, opacity: 1 },
-          clearKeyframes: isMulti ? undefined : true,
+          ...(isMulti
+            ? {}
+            : {
+                keyframes: {
+                  x: [],
+                  y: [],
+                  scale: [],
+                  scaleX: [],
+                  scaleY: [],
+                  rotation: [],
+                  opacity: [],
+                },
+              }),
         })
       }
     >
@@ -1546,6 +1686,17 @@ export function InspectorPanel({
       onReset={() =>
         void commitItemPatch({
           transform: { perspective: 0, rotateX: 0, rotateY: 0, skewX: 0 },
+          ...(isMulti
+            ? {}
+            : {
+                keyframes: {
+                  perspective: [],
+                  rotateX: [],
+                  rotateY: [],
+                  skewX: [],
+                  skewY: [],
+                },
+              }),
         })
       }
     >
@@ -1602,12 +1753,28 @@ export function InspectorPanel({
             className="zrjd-input zrjd-input-sm"
             disabled={controlsDisabled}
             min={0}
-            value={primaryItem.startFrame}
-            onChange={(e) =>
-              void onUpdateItem(primaryItem.id, {
-                startFrame: Math.max(0, Math.round(Number(e.target.value))),
-              })
-            }
+            value={draftStartFrame}
+            onChange={(e) => setDraftStartFrame(e.target.value)}
+            onBlur={() => {
+              const parsed = Math.round(Number(draftStartFrame));
+              if (Number.isFinite(parsed) && parsed >= 0) {
+                if (parsed !== primaryItem.startFrame) {
+                  void onUpdateItem(primaryItem.id, { startFrame: parsed });
+                } else {
+                  setDraftStartFrame(String(primaryItem.startFrame));
+                }
+              } else {
+                setDraftStartFrame(String(primaryItem.startFrame));
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                (e.currentTarget as HTMLInputElement).blur();
+              } else if (e.key === 'Escape') {
+                setDraftStartFrame(String(primaryItem.startFrame));
+                (e.currentTarget as HTMLInputElement).blur();
+              }
+            }}
           />
         </label>
         <label className="zrjd-field">
@@ -1741,8 +1908,23 @@ export function InspectorPanel({
             className="zrjd-textarea"
             rows={2}
             disabled={controlsDisabled}
-            value={String(props.text ?? '')}
-            onChange={(e) => void commitPropsPatch({ text: e.target.value })}
+            value={textContentDraft}
+            onCompositionStart={() => {
+              textContentComposingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              textContentComposingRef.current = false;
+              const val = e.currentTarget.value;
+              setTextContentDraft(val);
+              void commitPropsPatch({ text: val });
+            }}
+            onChange={(e) => {
+              const val = e.target.value;
+              setTextContentDraft(val);
+              if (!textContentComposingRef.current && !(e.nativeEvent as InputEvent).isComposing) {
+                void commitPropsPatch({ text: val });
+              }
+            }}
           />
         </label>
 
@@ -2100,77 +2282,206 @@ export function InspectorPanel({
         </InspectorSection>
       )}
 
-      {primaryItem.kind === 'solid' && (
-        <InspectorSection title={tt('底板纸张与色彩', 'Backdrop Appearance')}>
-          <label className="zrjd-field">
-            <span>{tt('底板风格', 'Backdrop Style')}</span>
-            <PillSelect
-              disabled={controlsDisabled}
-              value={String(props.paperPreset ?? 'none')}
-              aria-label={tt('底板风格', 'Backdrop Style')}
-              onChange={(val) => void commitPropsPatch({ paperPreset: val })}
-              options={PAPER_PRESET_IDS.map((pid) => ({
-                value: pid,
-                label: paperPresetLabel(pid),
-              }))}
-            />
-          </label>
-          {scalarRow(
-            tt('纸张颗粒感', 'Paper Grain'),
-            Number(props.paperGrain ?? 20),
-            0,
-            100,
-            1,
-            (v) => void commitPropsPatch({ paperGrain: v }),
-            { defaultValue: 20 },
-          )}
-          {scalarRow(
-            tt('四周暗角', 'Corner Vignette'),
-            Number(props.paperVignette ?? 30),
-            0,
-            100,
-            1,
-            (v) => void commitPropsPatch({ paperVignette: v }),
-            { defaultValue: 30 },
-          )}
-        </InspectorSection>
-      )}
+      {primaryItem.kind === 'solid' && (() => {
+        const paperPreset = String(props.paperPreset ?? 'none');
+        const solidHex = toHexColor(props.paperMidColor ?? props.color, '#1a1a1a');
+        const centerHex = toHexColor(props.paperCenterColor, '#2a2d36');
+        const midHex = toHexColor(props.paperMidColor ?? props.color, '#1a1a1a');
+        const edgeHex = toHexColor(props.paperEdgeColor, '#0d0e12');
+        return (
+          <InspectorSection title={tt('底板纸张与色彩', 'Backdrop Appearance')}>
+            <label className="zrjd-field">
+              <span>{tt('底板风格', 'Backdrop Style')}</span>
+              <PillSelect
+                disabled={controlsDisabled}
+                value={paperPreset}
+                aria-label={tt('底板风格', 'Backdrop Style')}
+                onChange={(val) => void commitPropsPatch({ paperPreset: val })}
+                options={PAPER_PRESET_IDS.map((pid) => ({
+                  value: pid,
+                  label: paperPresetLabel(pid),
+                }))}
+              />
+            </label>
+            {paperPreset === 'none' && (
+              <div className="zrjd-slider-head" style={{ alignItems: 'center', marginTop: 2 }}>
+                <span>{tt('纯色颜色', 'Solid Color')}</span>
+                <label className="zrjd-insp-color-chip">
+                  <input
+                    type="color"
+                    aria-label={tt('纯色颜色', 'Solid Color')}
+                    disabled={controlsDisabled}
+                    value={solidHex}
+                    onChange={(e) =>
+                      void commitPropsPatch({ color: e.target.value, paperMidColor: e.target.value })
+                    }
+                  />
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
+                    {solidHex.toUpperCase()}
+                  </span>
+                </label>
+              </div>
+            )}
+            {paperPreset === 'custom' && (
+              <>
+                <div className="zrjd-slider-head" style={{ alignItems: 'center', marginTop: 2 }}>
+                  <span>{tt('中心颜色', 'Center Color')}</span>
+                  <label className="zrjd-insp-color-chip">
+                    <input
+                      type="color"
+                      aria-label={tt('中心颜色', 'Center Color')}
+                      disabled={controlsDisabled}
+                      value={centerHex}
+                      onChange={(e) => void commitPropsPatch({ paperCenterColor: e.target.value })}
+                    />
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
+                      {centerHex.toUpperCase()}
+                    </span>
+                  </label>
+                </div>
+                <div className="zrjd-slider-head" style={{ alignItems: 'center', marginTop: 2 }}>
+                  <span>{tt('过渡主色', 'Mid Color')}</span>
+                  <label className="zrjd-insp-color-chip">
+                    <input
+                      type="color"
+                      aria-label={tt('过渡主色', 'Mid Color')}
+                      disabled={controlsDisabled}
+                      value={midHex}
+                      onChange={(e) =>
+                        void commitPropsPatch({ paperMidColor: e.target.value, color: e.target.value })
+                      }
+                    />
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
+                      {midHex.toUpperCase()}
+                    </span>
+                  </label>
+                </div>
+                <div className="zrjd-slider-head" style={{ alignItems: 'center', marginTop: 2 }}>
+                  <span>{tt('边缘颜色', 'Edge Color')}</span>
+                  <label className="zrjd-insp-color-chip">
+                    <input
+                      type="color"
+                      aria-label={tt('边缘颜色', 'Edge Color')}
+                      disabled={controlsDisabled}
+                      value={edgeHex}
+                      onChange={(e) => void commitPropsPatch({ paperEdgeColor: e.target.value })}
+                    />
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
+                      {edgeHex.toUpperCase()}
+                    </span>
+                  </label>
+                </div>
+              </>
+            )}
+            {paperPreset !== 'none' && (
+              <>
+                {scalarRow(
+                  tt('纸张颗粒感', 'Paper Grain'),
+                  Number(props.paperGrain ?? 20),
+                  0,
+                  100,
+                  1,
+                  (v) => void commitPropsPatch({ paperGrain: v }),
+                  { defaultValue: 20 },
+                )}
+                {scalarRow(
+                  tt('四周暗角', 'Corner Vignette'),
+                  Number(props.paperVignette ?? 30),
+                  0,
+                  100,
+                  1,
+                  (v) => void commitPropsPatch({ paperVignette: v }),
+                  { defaultValue: 30 },
+                )}
+              </>
+            )}
+          </InspectorSection>
+        );
+      })()}
 
-      {primaryItem.kind === 'shape' && (
-        <InspectorSection title={tt('图形标注外观', 'Shape Appearance')}>
-          <label className="zrjd-field">
-            <span>{tt('图形样式', 'Shape Type')}</span>
-            <PillSelect
-              disabled={controlsDisabled}
-              value={String(props.shapeKind ?? 'arrow')}
-              aria-label={tt('图形样式', 'Shape Type')}
-              onChange={(val) => void commitPropsPatch({ shapeKind: val })}
-              options={VECTOR_SHAPE_KINDS.map((sk) => ({
-                value: sk.id,
-                label: tCatalog(sk.label, locale),
-              }))}
-            />
-          </label>
-          {scalarRow(
-            tt('线条粗细', 'Line Thickness'),
-            Number(props.strokeWidth ?? 6),
-            1,
-            30,
-            1,
-            (v) => void commitPropsPatch({ strokeWidth: v }),
-            { defaultValue: 6 },
-          )}
-          {scalarRow(
-            tt('动画描绘时长 (秒)', 'Draw Duration (s)'),
-            Number(props.drawDurationSec ?? 0.6),
-            0,
-            5,
-            0.1,
-            (v) => void commitPropsPatch({ drawDurationSec: v }),
-            { defaultValue: 0.6 },
-          )}
-        </InspectorSection>
-      )}
+      {primaryItem.kind === 'shape' && (() => {
+        const shapeKind = String(props.shapeKind ?? 'arrow');
+        const strokeHex = toHexColor(props.color, '#d4af37');
+        const fillHex = toHexColor(props.fillColor, '#000000');
+        return (
+          <InspectorSection title={tt('图形标注外观', 'Shape Appearance')}>
+            <label className="zrjd-field">
+              <span>{tt('图形样式', 'Shape Type')}</span>
+              <PillSelect
+                disabled={controlsDisabled}
+                value={shapeKind}
+                aria-label={tt('图形样式', 'Shape Type')}
+                onChange={(val) => void commitPropsPatch({ shapeKind: val })}
+                options={VECTOR_SHAPE_KINDS.map((sk) => ({
+                  value: sk.id,
+                  label: tCatalog(sk.label, locale),
+                }))}
+              />
+            </label>
+            <div className="zrjd-slider-head" style={{ alignItems: 'center', marginTop: 2 }}>
+              <span>{tt('线条颜色', 'Stroke Color')}</span>
+              <label className="zrjd-insp-color-chip">
+                <input
+                  type="color"
+                  aria-label={tt('线条颜色', 'Stroke Color')}
+                  disabled={controlsDisabled}
+                  value={strokeHex}
+                  onChange={(e) => void commitPropsPatch({ color: e.target.value })}
+                />
+                <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
+                  {strokeHex.toUpperCase()}
+                </span>
+              </label>
+            </div>
+            {shapeKind === 'rect' && (
+              <>
+                <div className="zrjd-slider-head" style={{ alignItems: 'center', marginTop: 2 }}>
+                  <span>{tt('填充颜色', 'Fill Color')}</span>
+                  <label className="zrjd-insp-color-chip">
+                    <input
+                      type="color"
+                      aria-label={tt('填充颜色', 'Fill Color')}
+                      disabled={controlsDisabled}
+                      value={fillHex}
+                      onChange={(e) => void commitPropsPatch({ fillColor: e.target.value })}
+                    />
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>
+                      {fillHex.toUpperCase()}
+                    </span>
+                  </label>
+                </div>
+                {scalarRow(
+                  tt('填充不透明度', 'Fill Opacity'),
+                  Number(props.fillOpacity ?? 0),
+                  0,
+                  100,
+                  1,
+                  (v) => void commitPropsPatch({ fillOpacity: v }),
+                  { defaultValue: 0, formatVal: (v) => `${Math.round(v)}%` },
+                )}
+              </>
+            )}
+            {scalarRow(
+              tt('线条粗细', 'Line Thickness'),
+              Number(props.strokeWidth ?? 6),
+              1,
+              30,
+              1,
+              (v) => void commitPropsPatch({ strokeWidth: v }),
+              { defaultValue: 6 },
+            )}
+            {scalarRow(
+              tt('动画描绘时长 (秒)', 'Draw Duration (s)'),
+              Number(props.drawDurationSec ?? 0.6),
+              0,
+              5,
+              0.1,
+              (v) => void commitPropsPatch({ drawDurationSec: v }),
+              { defaultValue: 0.6 },
+            )}
+          </InspectorSection>
+        );
+      })()}
 
       {selectedExplainers.length >= 2 && (() => {
         const refExp = selectedExplainers[0]!;
@@ -2203,17 +2514,14 @@ export function InspectorPanel({
             badge={String(selectedExplainers.length)}
           >
             <div className="zrjd-insp-muted" data-batch-explainer-styling="true">
-              {tt(
-                '已选中 {n} 个科普图卡，点击任意配色或一键应用即可统一样式与字体。',
-                '{n} info cards selected — unify theme, palette, and font in one click.',
-                { n: selectedExplainers.length },
-              )}
+              {tt('已选中 {n} 个图卡', '{n} cards selected', { n: selectedExplainers.length })}
             </div>
 
             <div className="zrjd-field">
               <span>{tt('一键套用主题风格', 'One-Click Theme Preset')}</span>
               <PillSelect
                 disabled={controlsDisabled}
+                data-batch-explainer-theme="true"
                 value={curThemeId}
                 aria-label={tt('一键套用主题风格', 'One-Click Theme Preset')}
                 onChange={(val) => applyThemePresetBatch(val)}
@@ -2967,7 +3275,15 @@ export function InspectorPanel({
     </>
   );
 
-  const renderAudioTab = () => (
+  const renderAudioTab = () => {
+    const audioFadeFieldIn = primaryItem.kind === 'video' ? 'audioFadeInFrames' : 'fadeInFrames';
+    const audioFadeFieldOut = primaryItem.kind === 'video' ? 'audioFadeOutFrames' : 'fadeOutFrames';
+    const maxAudioFadeSec = Math.max(
+      0.2,
+      Math.min(5, primaryItem.durationInFrames / safeFps / 2),
+    );
+    const hasVolumeKfs = Boolean(!isMulti && primaryItem.keyframes?.volume?.length);
+    return (
     <>
       <InspectorSection
         title={tt('音量与淡入淡出', 'Volume & Fades')}
@@ -2975,10 +3291,31 @@ export function InspectorPanel({
         resetDisabled={
           controlsDisabled ||
           (Math.abs(sharedVolume.value - 1) < 1e-4 &&
-            sharedFadeIn.value === 0 &&
-            sharedFadeOut.value === 0)
+            !hasVolumeKfs &&
+            sharedAudioFadeIn.value === 0 &&
+            sharedAudioFadeOut.value === 0)
         }
-        onReset={() => void commitItemPatch({ volume: 1, fadeInFrames: 0, fadeOutFrames: 0 })}
+        onReset={() => {
+          if (activeItems.length === 0) return;
+          if (isMulti && onUpdateItemsBatch) {
+            void onUpdateItemsBatch(
+              activeItems.map((it) => ({
+                itemId: it.id,
+                volume: 1,
+                ...(it.kind === 'video'
+                  ? { audioFadeInFrames: 0, audioFadeOutFrames: 0 }
+                  : { fadeInFrames: 0, fadeOutFrames: 0 }),
+              })),
+            );
+          } else {
+            void commitItemPatch({
+              volume: 1,
+              [audioFadeFieldIn]: 0,
+              [audioFadeFieldOut]: 0,
+              ...(isMulti ? {} : { keyframes: { volume: [] } }),
+            });
+          }
+        }}
       >
         {animatableScalarRow(
           'volume',
@@ -3042,27 +3379,55 @@ export function InspectorPanel({
         )}
         {scalarRow(
           tt('声音淡入 (秒)', 'Audio Fade In (s)'),
-          Number((sharedFadeIn.value / safeFps).toFixed(2)),
+          Number((sharedAudioFadeIn.value / safeFps).toFixed(2)),
           0,
-          5,
+          maxAudioFadeSec,
           0.05,
-          (sec) => void commitItemPatch({ fadeInFrames: Math.round(sec * safeFps) }),
+          (sec) => {
+            const frames = Math.round(sec * safeFps);
+            if (isMulti && onUpdateItemsBatch) {
+              void onUpdateItemsBatch(
+                activeItems.map((it) => ({
+                  itemId: it.id,
+                  ...(it.kind === 'video'
+                    ? { audioFadeInFrames: frames }
+                    : { fadeInFrames: frames }),
+                })),
+              );
+            } else {
+              void commitItemPatch({ [audioFadeFieldIn]: frames });
+            }
+          },
           {
             defaultValue: 0,
-            mixed: sharedFadeIn.mixed,
+            mixed: sharedAudioFadeIn.mixed,
             formatVal: (v) => `${v.toFixed(2)}s`,
           },
         )}
         {scalarRow(
           tt('声音淡出 (秒)', 'Audio Fade Out (s)'),
-          Number((sharedFadeOut.value / safeFps).toFixed(2)),
+          Number((sharedAudioFadeOut.value / safeFps).toFixed(2)),
           0,
-          5,
+          maxAudioFadeSec,
           0.05,
-          (sec) => void commitItemPatch({ fadeOutFrames: Math.round(sec * safeFps) }),
+          (sec) => {
+            const frames = Math.round(sec * safeFps);
+            if (isMulti && onUpdateItemsBatch) {
+              void onUpdateItemsBatch(
+                activeItems.map((it) => ({
+                  itemId: it.id,
+                  ...(it.kind === 'video'
+                    ? { audioFadeOutFrames: frames }
+                    : { fadeOutFrames: frames }),
+                })),
+              );
+            } else {
+              void commitItemPatch({ [audioFadeFieldOut]: frames });
+            }
+          },
           {
             defaultValue: 0,
-            mixed: sharedFadeOut.mixed,
+            mixed: sharedAudioFadeOut.mixed,
             formatVal: (v) => `${v.toFixed(2)}s`,
           },
         )}
@@ -3129,7 +3494,8 @@ export function InspectorPanel({
         </InspectorSection>
       )}
     </>
-  );
+    );
+  };
 
   const renderMaskTab = () => (
     <InspectorSection
@@ -3214,12 +3580,7 @@ export function InspectorPanel({
           </label>
         </>
       ) : (
-        <div className="zrjd-insp-muted">
-          {tt(
-            '选择遮罩形状后，可以直接在中间预览画面上拖动边缘调节大小与位置。',
-            'Pick a mask shape above, then drag its edges directly on the preview canvas.',
-          )}
-        </div>
+        <div className="zrjd-insp-muted">{tt('未添加遮罩', 'No mask')}</div>
       )}
     </InspectorSection>
   );
@@ -3235,12 +3596,6 @@ export function InspectorPanel({
         </div>
       ) : effects.length === 0 ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-          <div className="zrjd-insp-muted">
-            {tt(
-              '当前片段还没有添加特效。可直接点下面常用特效快速添加，或在左侧「特效/调色」里挑选更多。',
-              'No effects applied yet. Add a quick effect below or pick from Effects on the left.',
-            )}
-          </div>
           {onApplyQuickEffect && (
             <div className="zrjd-quick-fx-grid">
               {QUICK_EFFECT_IDS.map((assetId) => {
@@ -3263,7 +3618,8 @@ export function InspectorPanel({
           )}
         </div>
       ) : (
-        effects.map((fx) => {
+        <>
+          {effects.map((fx) => {
           const def = FX_CATALOG[fx.assetId] ?? LUT_CATALOG[fx.assetId];
           const fxLabel = tCatalog(def?.name ?? fx.assetId, locale);
           const isFxSelected =
@@ -3377,7 +3733,20 @@ export function InspectorPanel({
               })}
             </div>
           );
-        })
+        })}
+          {onOpenEffectsLibrary && (
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm"
+              style={{ width: '100%', marginTop: 4 }}
+              disabled={controlsDisabled}
+              onClick={onOpenEffectsLibrary}
+            >
+              <Plus size={13} />
+              <span>{tt('添加特效', 'Add Effect')}</span>
+            </button>
+          )}
+        </>
       )}
     </InspectorSection>
   );
@@ -3436,6 +3805,16 @@ export function InspectorPanel({
         onReset={() =>
           void commitItemPatch({
             filters: { brightness: 1, contrast: 1, saturate: 1, blur: 0 },
+            ...(isMulti
+              ? {}
+              : {
+                  keyframes: {
+                    brightness: [],
+                    contrast: [],
+                    saturate: [],
+                    blur: [],
+                  },
+                }),
           })
         }
       >
@@ -3522,35 +3901,71 @@ export function InspectorPanel({
           </div>
         </div>
 
-        <SegmentedTabsContainer
-          activeKey={visibleTab}
-          className="zrjd-insp-tabs"
-          role="tablist"
-          aria-label={tt('属性分类', 'Inspector Categories')}
+        <div
+          ref={tabsWrapRef}
+          className={`zrjd-insp-tabs-wrap${tabScrollState.left ? ' can-scroll-left' : ''}${tabScrollState.right ? ' can-scroll-right' : ''}`}
         >
-          {tabMeta
-            .filter((t) => availableTabs[t.id])
-            .map((tabItem) => {
-              const selected = visibleTab === tabItem.id;
-              return (
-                <button
-                  key={tabItem.id}
-                  id={`${tabGroupId}-${tabItem.id}-tab`}
-                  type="button"
-                  role="tab"
-                  aria-controls={`${tabGroupId}-panel`}
-                  aria-selected={selected}
-                  tabIndex={selected ? 0 : -1}
-                  className={`zrjd-insp-tab${selected ? ' active' : ''}`}
-                  onClick={() => setActiveTab(tabItem.id)}
-                  onKeyDown={(e) => handleTabKeyDown(tabItem.id, e)}
-                >
-                  <span>{tabItem.label}</span>
-                  {tabItem.hasDot && <span className="zrjd-insp-tab-dot" aria-hidden="true" />}
-                </button>
-              );
-            })}
-        </SegmentedTabsContainer>
+          {tabScrollState.left && (
+            <button
+              type="button"
+              className="zrjd-insp-tabs-scroll-btn left"
+              aria-label={tt('向左滚动属性分类', 'Scroll categories left')}
+              title={tt('向左滚动查看隐藏分类', 'Scroll left')}
+              onClick={() => {
+                const scroller = tabsWrapRef.current?.querySelector<HTMLElement>('.zrjd-insp-tabs');
+                scroller?.scrollBy({ left: -96, behavior: 'smooth' });
+              }}
+            >
+              <ChevronLeft size={12} />
+            </button>
+          )}
+          <SegmentedTabsContainer
+            activeKey={visibleTab}
+            className="zrjd-insp-tabs"
+            role="tablist"
+            aria-label={tt('属性分类', 'Inspector Categories')}
+          >
+            {tabMeta
+              .filter((t) => availableTabs[t.id])
+              .map((tabItem) => {
+                const selected = visibleTab === tabItem.id;
+                return (
+                  <button
+                    key={tabItem.id}
+                    id={`${tabGroupId}-${tabItem.id}-tab`}
+                    type="button"
+                    role="tab"
+                    aria-controls={`${tabGroupId}-panel`}
+                    aria-selected={selected}
+                    tabIndex={selected ? 0 : -1}
+                    className={`zrjd-insp-tab${selected ? ' active' : ''}`}
+                    onClick={() => {
+                      autoTabRestoreRef.current = null;
+                      setActiveTab(tabItem.id);
+                    }}
+                    onKeyDown={(e) => handleTabKeyDown(tabItem.id, e)}
+                  >
+                    <span>{tabItem.label}</span>
+                    {tabItem.hasDot && <span className="zrjd-insp-tab-dot" aria-hidden="true" />}
+                  </button>
+                );
+              })}
+          </SegmentedTabsContainer>
+          {tabScrollState.right && (
+            <button
+              type="button"
+              className="zrjd-insp-tabs-scroll-btn right"
+              aria-label={tt('向右滚动属性分类', 'Scroll categories right')}
+              title={tt('向右滚动查看隐藏分类', 'Scroll right')}
+              onClick={() => {
+                const scroller = tabsWrapRef.current?.querySelector<HTMLElement>('.zrjd-insp-tabs');
+                scroller?.scrollBy({ left: 96, behavior: 'smooth' });
+              }}
+            >
+              <ChevronRight size={12} />
+            </button>
+          )}
+        </div>
 
         <div
           id={`${tabGroupId}-panel`}
@@ -3608,4 +4023,4 @@ export function InspectorPanel({
       />
     </>
   );
-}
+});

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 
-export type SkinFamily = 'liquid-glass' | 'constructivism' | 'studio' | 'minimalism';
+export type SkinFamily = 'liquid-glass' | 'constructivism' | 'studio' | 'minimalism' | 'prism';
 export type SkinModePref = 'system' | 'dark' | 'light';
 export type ResolvedSkinMode = 'dark' | 'light';
 
@@ -83,6 +83,13 @@ export const SKIN_FAMILIES: readonly SkinFamilyMeta[] = [
     nameEn: 'Minimalism',
     taglineZh: '哑光细线分隔 · 极简橙点',
     taglineEn: 'Matte hairline borders & Braun orange dot',
+  },
+  {
+    id: 'prism',
+    nameZh: '棱镜流光',
+    nameEn: 'Prism',
+    taglineZh: '超椭圆浮卡 · 弹簧液态动效',
+    taglineEn: 'Superellipse cards & spring motion',
   },
 ];
 
@@ -430,6 +437,92 @@ const MINIMALISM_LIGHT: SkinTokens = {
   clipInk: '#ffffff',
 };
 
+const PRISM_DARK: SkinTokens = {
+  bg: '#171310',
+  inset: '#1f1b18',
+  panel: '#25211e',
+  panelAlt: '#312c28',
+  hover: '#3b3530',
+  border: '#3a342f',
+  borderLight: '#524942',
+  text: '#f6f0ea',
+  textMuted: '#c1b5aa',
+  textDim: '#a3978c',
+  textStrong: '#ffffff',
+  headingBg: '#ff9d47',
+  headingInk: '#1b1006',
+  headingEdge: '#ffb770',
+  accent: '#ff9d47',
+  accentDeep: '#e67e22',
+  accentRgb: '255,157,71',
+  onAccent: '#1b1006',
+  inkRgb: '246,240,234',
+  shadowRgb: '0,0,0',
+  colorScheme: 'dark',
+  gold: '#f5b841',
+  select: '#ff9d47',
+  success: '#4ade80',
+  danger: '#ff7b72',
+  onDanger: '#1c0504',
+  tlTrack: '#1c1815',
+  tlSidePanel: '#25211e',
+  trackVideo: '#60a5fa',
+  trackAudioA1: '#4ade80',
+  trackAudioA2: '#fb923c',
+  trackCaption: '#c084fc',
+  trackVideoInk: '#091526',
+  trackAudioInk: '#052110',
+  trackCaptionInk: '#1b0929',
+  clipVideo: '#2c4a6e',
+  clipAudio: '#24523d',
+  clipMg: '#704225',
+  clipText: '#553a6b',
+  clipInk: '#ffffff',
+};
+
+const PRISM_LIGHT: SkinTokens = {
+  bg: '#eeedf1',
+  inset: '#e4e5eb',
+  panel: '#fcfbfe',
+  panelAlt: '#f1f2f7',
+  hover: '#e6e8f0',
+  border: '#dcdde6',
+  borderLight: '#c3c6d4',
+  text: '#14171f',
+  textMuted: '#4c5261',
+  textDim: '#5b6172',
+  textStrong: '#090b10',
+  headingBg: '#005fe0',
+  headingInk: '#ffffff',
+  headingEdge: '#3b8dff',
+  accent: '#005fe0',
+  accentDeep: '#004bb5',
+  accentRgb: '0,95,224',
+  onAccent: '#ffffff',
+  inkRgb: '20,23,31',
+  shadowRgb: '15,23,42',
+  colorScheme: 'light',
+  gold: '#8a5200',
+  select: '#005fe0',
+  success: '#15733b',
+  danger: '#c2182b',
+  onDanger: '#ffffff',
+  tlTrack: '#f4f5f9',
+  tlSidePanel: '#fcfbfe',
+  trackVideo: '#1d5bbf',
+  trackAudioA1: '#15733b',
+  trackAudioA2: '#0b6d8f',
+  trackCaption: '#6d3ba6',
+  trackVideoInk: '#ffffff',
+  trackAudioInk: '#ffffff',
+  trackCaptionInk: '#ffffff',
+  clipVideo: '#33629e',
+  clipAudio: '#266e51',
+  clipMg: '#854c68',
+  clipText: '#563d7a',
+  clipInk: '#ffffff',
+};
+
 const TOKEN_MATRIX: Record<SkinFamily, Record<ResolvedSkinMode, SkinTokens>> = {
   'liquid-glass': {
     dark: LIQUID_GLASS_DARK,
@@ -446,6 +539,10 @@ const TOKEN_MATRIX: Record<SkinFamily, Record<ResolvedSkinMode, SkinTokens>> = {
   minimalism: {
     dark: MINIMALISM_DARK,
     light: MINIMALISM_LIGHT,
+  },
+  prism: {
+    dark: PRISM_DARK,
+    light: PRISM_LIGHT,
   },
 };
 
@@ -489,6 +586,7 @@ function normalizeFamily(raw: string | null | undefined): SkinFamily {
   }
   if (raw === 'studio' || raw.startsWith('studio-')) return 'studio';
   if (raw === 'minimalism' || raw.startsWith('minimalism-')) return 'minimalism';
+  if (raw === 'prism' || raw.startsWith('prism-') || raw === 'flclash') return 'prism';
   return DEFAULT_FAMILY;
 }
 

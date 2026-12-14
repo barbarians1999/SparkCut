@@ -1209,7 +1209,7 @@ async function testWorkflows(workDir: string): Promise<void> {
         autoCommit: true,
         updates: [
           {
-            itemId: cam1Id,
+            itemId: slotId,
             transcript: [
               { text: '第一段开场解说重点', start: 0, end: 1500 },
               { text: '第二段实证对比分析', start: 1600, end: 3200 },
@@ -1518,11 +1518,14 @@ async function testElectronCanvasWysiwygAndSelectivePaste(workDir: string): Prom
       await cdp.evalJs(`(() => {
         const sel = document.querySelector('[data-canvas-zoom-select="true"]');
         if (!sel) throw new Error('Canvas zoom select missing');
-        const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-        setter.call(sel, '${z}');
-        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        sel.click();
         return true;
       })()`);
+      await cdp.waitFor(
+        `Boolean(document.querySelector('[role="listbox"] [role="option"][data-value="${z}"]'))`,
+        `Canvas zoom option ${z} visible`,
+      );
+      await cdp.evalJs(`document.querySelector('[role="listbox"] [role="option"][data-value="${z}"]').click()`);
       await cdp.waitFor(
         `Number(document.querySelector('[data-preview-stage="true"]')?.getAttribute('data-canvas-zoom')) === ${Number(z)}`,
         `Canvas zoom changed to ${z}`,
@@ -1750,11 +1753,15 @@ async function testElectronCanvasWysiwygAndSelectivePaste(workDir: string): Prom
     );
     await cdp.evalJs(`(() => {
       const sel = document.querySelector('[data-batch-explainer-theme="true"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-      setter.call(sel, 'crimson-archive');
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      if (!sel) throw new Error('Batch explainer theme select missing');
+      sel.click();
       return true;
     })()`);
+    await cdp.waitFor(
+      `Boolean(document.querySelector('[role="listbox"] [role="option"][data-value="crimson-archive"]'))`,
+      'Batch explainer theme options opened',
+    );
+    await cdp.evalJs(`document.querySelector('[role="listbox"] [role="option"][data-value="crimson-archive"]').click()`);
     await cdp.waitFor(`!document.querySelector('[data-save-state="saving"]')`, 'Batch theme applied');
     const unifiedThemes = await cdp.evalJs<string[]>(`(async () => {
       const tl = await window.zrjdApi.executeTool('read_timeline', { projectId: 'm2-wysiwyg-ui' });

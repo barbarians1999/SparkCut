@@ -7,7 +7,6 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
-  type WheelEvent as ReactWheelEvent,
 } from 'react';
 import {
   Anchor,
@@ -69,7 +68,11 @@ import { ClipContextMenu } from './timeline/ClipContextMenu';
 import { MarkerPopover } from './timeline/MarkerPopover';
 import type { DroppedAssetPayload } from './timeline/NewTrackDropZone';
 import { SlipTwoUpPreview } from './timeline/SlipTwoUpPreview';
-import { TimelineSpeedPopover } from './timeline/TimelineSpeedPopover';
+import {
+  MAX_SPEED_RATE,
+  MIN_SPEED_RATE,
+  TimelineSpeedPopover,
+} from './timeline/TimelineSpeedPopover';
 import { TimelineTabs } from './timeline/TimelineTabs';
 import { TrackContextMenu } from './timeline/TrackContextMenu';
 import { TransitionContextMenu } from './timeline/TransitionContextMenu';
@@ -123,7 +126,13 @@ export interface TimelinePanelProps {
   onDeleteSelected: () => Promise<void>;
   onUpdateItemTiming: (
     itemId: string,
-    patch: { track?: TrackId; startFrame?: number; durationInFrames?: number },
+    patch: {
+      track?: TrackId;
+      startFrame?: number;
+      durationInFrames?: number;
+      srcInFrame?: number;
+      trimEdge?: 'left' | 'right';
+    },
   ) => Promise<void>;
   // Phase 2 optional props
   project?: ProjectDoc;
@@ -142,6 +151,7 @@ export interface TimelinePanelProps {
     startFrame: number,
     opts?: { srcInFrame?: number; durationInFrames?: number },
   ) => Promise<void>;
+  onInsertAudioAtTrack?: (trackId: TrackId, startFrame: number) => Promise<void>;
   onToast?: (msg: string) => void;
   decodeBaseUrl?: string;
   decodeToken?: string;
@@ -974,6 +984,7 @@ export function TimelinePanel({
   onEnterSubdraft,
   onExitSubdraft,
   onAddAssetToTrack,
+  onInsertAudioAtTrack,
   onToast,
   decodeBaseUrl,
   decodeToken,
@@ -1325,6 +1336,7 @@ export function TimelinePanel({
   // Track inline rename
   const [renamingTrackId, setRenamingTrackId] = useState<TrackId | null>(null);
   const [renameTrackText, setRenameTrackText] = useState('');
+  const trackRenameComposingRef = useRef(false);
 
   // Track delete confirmation
   const [deleteConfirmTrack, setDeleteConfirmTrack] = useState<{
@@ -1473,6 +1485,23 @@ export function TimelinePanel({
   const lastProgramScrollAtRef = useRef(0);
   const prevIsPlayingRef = useRef(isPlaying);
   const prevPlayheadForScrollRef = useRef(playheadFrame);
+  const lanesClientWidthRef = useRef(0);
+
+  useEffect(() => {
+    const el = lanesRef.current;
+    if (!el) return;
+    lanesClientWidthRef.current = el.clientWidth;
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.target === el) {
+          lanesClientWidthRef.current = entry.contentRect.width;
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const handleLanesScroll = useCallback(() => {
     const el = lanesRef.current;
@@ -1480,7 +1509,8 @@ export function TimelinePanel({
     if (performance.now() - lastProgramScrollAtRef.current < 150) return;
     if (!isPlaying) return;
     const playheadPx = playheadFrameRef.current * pxPerFrameRef.current;
-    const visible = playheadPx >= el.scrollLeft && playheadPx <= el.scrollLeft + el.clientWidth;
+    const viewW = lanesClientWidthRef.current || el.clientWidth;
+    const visible = playheadPx >= el.scrollLeft && playheadPx <= el.scrollLeft + viewW;
     userScrolledDuringPlayRef.current = !visible;
   }, [isPlaying]);
 
@@ -1493,7 +1523,7 @@ export function TimelinePanel({
     prevPlayheadForScrollRef.current = playheadFrame;
     if (!el) return;
 
-    const viewW = el.clientWidth;
+    const viewW = lanesClientWidthRef.current || el.clientWidth;
     if (viewW <= 0) return;
     const playheadPx = playheadFrame * pxPerFrame;
     const leftEdge = el.scrollLeft;
@@ -1681,7 +1711,7 @@ export function TimelinePanel({
   };
 
   // ── Explicit Separation: rAF-coalesced Ctrl+Wheel Zoom & Shift+Wheel Horizontal Scroll ──
-  const handleLanesWheelImpl = (e: ReactWheelEvent<HTMLDivElement>) => {
+  const handleLanesWheelImpl = (e: WheelEvent) => {
     const el = lanesRef.current;
     if (!el) return;
     if (e.ctrlKey || e.metaKey) {
@@ -1734,12 +1764,6 @@ export function TimelinePanel({
         el.scrollLeft = Math.max(0, el.scrollLeft + delta);
       }
       return;
-    }
-    if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && el.scrollWidth > el.clientWidth) {
-      // Allow vertical wheel if tracks overflow vertically; otherwise pan horizontally smoothly
-      if (el.scrollHeight <= el.clientHeight + 2) {
-        el.scrollLeft += e.deltaY;
-      }
     }
   };
 
@@ -1848,7 +1872,7 @@ export function TimelinePanel({
             }
           }
         }
-      } else if ((ripple || mainTrackMagnet) && timeline.interaction?.linkage === true) {
+      } else if ((ripple || mainTrackMagnet) && linkage) {
         for (const id of [...expanded]) {
           const it = timeline.items[id];
           if (it?.mainClipId && expanded.has(it.mainClipId)) {
@@ -2171,12 +2195,15 @@ export function TimelinePanel({
       return;
     }
 
+    const wasAlreadyMultiSelected =
+      mode === 'move' && effectiveSelectedIdSet.has(item.id) && effectiveSelectedIds.length > 1;
     if (!effectiveSelectedIdSet.has(item.id)) {
       commitSelection([item.id]);
     }
     selectionAnchorRef.current = item.id;
 
     if (disabled || trackLocked) {
+      if (wasAlreadyMultiSelected) commitSelection([item.id]);
       if (trackLocked) notify(tt('该轨道已锁定，无法修改', 'Track is locked'));
       return;
     }
@@ -2313,9 +2340,11 @@ export function TimelinePanel({
     } | null = null;
 
     let dragScrubActive = false;
+    let pointerMoved = false;
     emitPreviewAxisFrame(null);
 
     const onMove = (ev: MouseEvent) => {
+      if (Math.abs(ev.clientX - originX) >= 3) pointerMoved = true;
       const rawDeltaFrames = Math.round((ev.clientX - originX) / pxPerFrame);
       let guide: number | null = null;
       let nextForbidden: typeof latestForbidden = null;
@@ -2407,7 +2436,18 @@ export function TimelinePanel({
           };
         }
       } else if (mode === 'trim-left') {
-        let clampedDelta = Math.min(origDur - 1, Math.max(-origStart, rawDeltaFrames));
+        const isFiniteMedia =
+          item.kind === 'video' ||
+          item.kind === 'audio' ||
+          item.kind === 'gif' ||
+          item.kind === 'sequence';
+        const trimRate = Math.max(0.01, item.playbackRate ?? 1);
+        const origSrcIn = Math.max(0, item.srcInFrame ?? 0);
+        const minDelta = isFiniteMedia
+          ? Math.max(-origStart, -Math.floor(origSrcIn / trimRate))
+          : -origStart;
+        const clampLeftDelta = (d: number) => Math.min(origDur - 1, Math.max(minDelta, d));
+        let clampedDelta = clampLeftDelta(rawDeltaFrames);
         if (snapping) {
           const candStart = origStart + clampedDelta;
           const snap = findNearestSnapFast(
@@ -2419,7 +2459,7 @@ export function TimelinePanel({
             safePlayheadSnap,
           );
           if (snap.guideFrame !== null) {
-            clampedDelta = Math.min(origDur - 1, Math.max(-origStart, clampedDelta + snap.delta));
+            clampedDelta = clampLeftDelta(clampedDelta + snap.delta);
             guide = snap.guideFrame;
           }
         }
@@ -2447,7 +2487,22 @@ export function TimelinePanel({
           durationInFrames: nextDur,
         };
       } else {
-        let nextDur = Math.max(1, origDur + rawDeltaFrames);
+        const isFiniteMedia =
+          item.kind === 'video' ||
+          item.kind === 'audio' ||
+          item.kind === 'gif' ||
+          item.kind === 'sequence';
+        const trimRate = Math.max(0.01, item.playbackRate ?? 1);
+        const origSrcIn = Math.max(0, item.srcInFrame ?? 0);
+        const rawSrcDur =
+          item.sourceDurationInFrames ??
+          (item.sourceAssetId ? project?.media[item.sourceAssetId]?.durationInFrames : undefined);
+        const maxDur =
+          isFiniteMedia && typeof rawSrcDur === 'number' && Number.isFinite(rawSrcDur) && rawSrcDur > 0
+            ? Math.max(origDur, Math.max(1, Math.floor(Math.max(1, rawSrcDur - origSrcIn) / trimRate)))
+            : Number.POSITIVE_INFINITY;
+        const clampRightDur = (d: number) => Math.min(maxDur, Math.max(1, d));
+        let nextDur = clampRightDur(origDur + rawDeltaFrames);
         if (snapping) {
           const candEnd = origStart + nextDur;
           const snap = findNearestSnapFast(
@@ -2459,7 +2514,7 @@ export function TimelinePanel({
             safePlayheadSnap,
           );
           if (snap.guideFrame !== null) {
-            nextDur = Math.max(1, nextDur + snap.delta);
+            nextDur = clampRightDur(nextDur + snap.delta);
             guide = snap.guideFrame;
           }
         }
@@ -2558,6 +2613,10 @@ export function TimelinePanel({
         return;
       }
 
+      if (wasAlreadyMultiSelected && !pointerMoved) {
+        commitSelection([item.id]);
+      }
+
       const primaryLatest = latestOverrides[item.id];
       if (!primaryLatest) return;
 
@@ -2566,6 +2625,8 @@ export function TimelinePanel({
         track?: TrackId;
         startFrame: number;
         durationInFrames: number;
+        srcInFrame?: number;
+        trimEdge?: 'left' | 'right';
       }> = [];
       for (const [id, nextVal] of Object.entries(latestOverrides)) {
         const orig = origMap.get(id);
@@ -2575,11 +2636,31 @@ export function TimelinePanel({
           nextVal.durationInFrames !== orig.durationInFrames ||
           (nextVal.track && nextVal.track !== orig.track)
         ) {
+          const origTimelineItem = timeline.items[id];
+          const isFiniteMedia =
+            origTimelineItem &&
+            (origTimelineItem.kind === 'video' ||
+              origTimelineItem.kind === 'audio' ||
+              origTimelineItem.kind === 'gif' ||
+              origTimelineItem.kind === 'sequence');
+          const leftDelta = nextVal.startFrame - orig.startFrame;
+          const nextSrcInFrame =
+            mode === 'trim-left' && isFiniteMedia && leftDelta !== 0
+              ? Math.max(
+                  0,
+                  Math.round(
+                    (origTimelineItem.srcInFrame ?? 0) +
+                      leftDelta * (origTimelineItem.playbackRate ?? 1),
+                  ),
+                )
+              : undefined;
           changedUpdates.push({
             itemId: id,
             ...(nextVal.track && nextVal.track !== orig.track ? { track: nextVal.track } : {}),
             startFrame: nextVal.startFrame,
             durationInFrames: nextVal.durationInFrames,
+            ...(mode === 'trim-left' ? { trimEdge: 'left' as const } : {}),
+            ...(typeof nextSrcInFrame === 'number' ? { srcInFrame: nextSrcInFrame } : {}),
           });
         }
       }
@@ -2587,7 +2668,7 @@ export function TimelinePanel({
       const changedIdSet = new Set(changedUpdates.map((u) => u.itemId));
       const mainTrackIdForCommit = getMainTrackId(timeline);
       const effectiveUpdates =
-        mode === 'move' && timeline.interaction?.linkage === true
+        mode === 'move' && linkage
           ? changedUpdates.filter((u) => {
               const origItem = timeline.items[u.itemId];
               if (
@@ -2651,10 +2732,13 @@ export function TimelinePanel({
           effectiveUpdates.some((u) => Boolean(u.track)))
       ) {
         if (effectiveUpdates.length === 1 && shouldRippleTrim) {
+          const single = effectiveUpdates[0]!;
           await runTool('set_item_timing', {
-            itemId: effectiveUpdates[0]!.itemId,
-            startFrame: effectiveUpdates[0]!.startFrame,
-            durationInFrames: effectiveUpdates[0]!.durationInFrames,
+            itemId: single.itemId,
+            startFrame: single.startFrame,
+            durationInFrames: single.durationInFrames,
+            ...(single.trimEdge ? { trimEdge: single.trimEdge } : {}),
+            ...(typeof single.srcInFrame === 'number' ? { srcInFrame: single.srcInFrame } : {}),
             ripple: true,
           });
         } else {
@@ -2666,6 +2750,8 @@ export function TimelinePanel({
           ...(first.track ? { track: first.track } : {}),
           startFrame: first.startFrame,
           durationInFrames: first.durationInFrames,
+          ...(first.trimEdge ? { trimEdge: first.trimEdge } : {}),
+          ...(typeof first.srcInFrame === 'number' ? { srcInFrame: first.srcInFrame } : {}),
         });
       }
     };
@@ -3024,10 +3110,18 @@ export function TimelinePanel({
     (e: ReactMouseEvent<HTMLDivElement>) => latestHandlersRef.current.handleRulerMouseDownImpl(e),
     [],
   );
-  const handleLanesWheel = useCallback(
-    (e: ReactWheelEvent<HTMLDivElement>) => latestHandlersRef.current.handleLanesWheelImpl(e),
-    [],
-  );
+
+  useEffect(() => {
+    const el = lanesRef.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      latestHandlersRef.current.handleLanesWheelImpl(e);
+    };
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onNativeWheel);
+    };
+  }, []);
   const handleCreateTrack = useCallback(
     (kind: TrackKind, visualRole?: 'text' | 'effect', name?: string) =>
       latestHandlersRef.current.handleCreateTrackImpl(kind, visualRole, name),
@@ -3994,6 +4088,12 @@ export function TimelinePanel({
                       value={renameTrackText}
                       onChange={(e) => setRenameTrackText(e.target.value)}
                       onClick={(e) => e.stopPropagation()}
+                      onCompositionStart={() => {
+                        trackRenameComposingRef.current = true;
+                      }}
+                      onCompositionEnd={() => {
+                        trackRenameComposingRef.current = false;
+                      }}
                       onBlur={() => {
                         const next = renameTrackText.trim();
                         setRenamingTrackId(null);
@@ -4006,6 +4106,9 @@ export function TimelinePanel({
                         }
                       }}
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || trackRenameComposingRef.current || e.keyCode === 229) {
+                          return;
+                        }
                         if (e.key === 'Enter') {
                           e.currentTarget.blur();
                         } else if (e.key === 'Escape') {
@@ -4180,7 +4283,6 @@ export function TimelinePanel({
           decodeToken={decodeToken}
           kindLabel={kindLabel}
           frameFromClientX={frameFromClientX}
-          onWheel={handleLanesWheel}
           onLanesScroll={handleLanesScroll}
           onMouseLeave={handleLanesMouseLeave}
           onCanvasMouseDown={handleLanesCanvasMouseDown}
@@ -4306,7 +4408,7 @@ export function TimelinePanel({
             canMoveUp={canMoveTrackInGroup(timeline, tid, 'up')}
             canMoveDown={canMoveTrackInGroup(timeline, tid, 'down')}
             onInsert={
-              onRunTool
+              onRunTool || onInsertAudioAtTrack || onAddAssetToTrack
                 ? () => {
                     if (kind === 'caption') {
                       void runTool('edit_captions', {
@@ -4318,6 +4420,16 @@ export function TimelinePanel({
                           endMs: Math.round((playheadFrame / fps) * 1000) + 2000,
                         },
                       });
+                    } else if (kind === 'audio') {
+                      if (onInsertAudioAtTrack) {
+                        void onInsertAudioAtTrack(tid, playheadFrame);
+                      } else if (
+                        selectedLibraryAssetId &&
+                        project?.media[selectedLibraryAssetId]?.kind === 'audio' &&
+                        onAddAssetToTrack
+                      ) {
+                        void onAddAssetToTrack(selectedLibraryAssetId, tid, playheadFrame);
+                      }
                     } else if (kind === 'video') {
                       void runTool('edit_item', {
                         adds: [
@@ -4345,11 +4457,19 @@ export function TimelinePanel({
                   .map((i) => i.id),
               )
             }
-            onClearTrack={() =>
-              void runTool('edit_item', {
-                deletes: itemsOnTrack.map((i) => ({ itemId: i.id, ripple: false })),
-              })
-            }
+            onClearTrack={() => {
+              if (kind === 'caption') {
+                void runTool('edit_captions', {
+                  action: 'cue_remove',
+                  captionTrackId: tid,
+                  json: { clearAll: true },
+                });
+              } else {
+                void runTool('edit_item', {
+                  deletes: itemsOnTrack.map((i) => ({ itemId: i.id, ripple: false })),
+                });
+              }
+            }}
             onToggleHidden={() => void onToggleTrackProp(tid, 'hidden')}
             onToggleMuted={() => void onToggleTrackProp(tid, 'muted')}
             onToggleSolo={() =>
@@ -4441,9 +4561,33 @@ export function TimelinePanel({
             });
           }}
           onSetSpeed={(rate) => {
-            void runTool('edit_item', {
-              updates: [{ itemId: clipMenu.item.id, playbackRate: rate }],
-            });
+            const clamped = Math.max(MIN_SPEED_RATE, Math.min(MAX_SPEED_RATE, rate));
+            const speedRate = Number(clamped.toFixed(4));
+            const targetIds = getBatchIdsFor(clipMenu.item.id);
+            const updates = targetIds
+              .map((id) => timeline.items[id])
+              .filter(
+                (it): it is TimelineItem =>
+                  Boolean(it) &&
+                  !timeline.tracks[it.track]?.locked &&
+                  ['video', 'audio', 'gif', 'sequence'].includes(it.kind),
+              )
+              .map((it) => {
+                const sourceSpan = Math.max(
+                  1,
+                  Math.round(it.durationInFrames * (it.playbackRate ?? 1)),
+                );
+                const resultingFrames = Math.max(1, Math.round(sourceSpan / clamped));
+                return {
+                  itemId: it.id,
+                  playbackRate: speedRate,
+                  durationInFrames: resultingFrames,
+                  scaleKeyframes: true,
+                };
+              });
+            if (updates.length > 0) {
+              void runTool('edit_item', { updates });
+            }
           }}
           onGroup={() => void handleGroupSelection(false)}
           onUngroup={() => void handleGroupSelection(true)}

@@ -533,6 +533,17 @@ function runWhisperProcess(
     const streamedLines: string[] = [];
     const streamedWords: TranscriptWord[] = [];
     let settled = false;
+    let lastStreamEmitMs = 0;
+    let streamDirty = false;
+
+    const flushStream = (force = false) => {
+      if (!streamDirty) return;
+      const now = Date.now();
+      if (!force && now - lastStreamEmitMs < 250) return;
+      lastStreamEmitMs = now;
+      streamDirty = false;
+      onStream(latestPct, streamedLines.join('\n'), [...streamedWords]);
+    };
 
     const handleLine = (line: string) => {
       const progMatch = /progress\s*=\s*(\d+(?:\.\d+)?)%/i.exec(line);
@@ -540,7 +551,8 @@ function runWhisperProcess(
         const pct = Math.max(0, Math.min(100, Math.round(Number(progMatch[1]))));
         if (pct >= latestPct) {
           latestPct = pct;
-          onStream(latestPct, streamedLines.join('\n'), [...streamedWords]);
+          streamDirty = true;
+          flushStream(false);
         }
       }
       const segMatch =
@@ -554,7 +566,8 @@ function runWhisperProcess(
           const toMs = parseTimestampMs(segMatch[2]!) + offsetMs;
           streamedLines.push(segText);
           streamedWords.push(...distributeSegmentWords(segText, fromMs, toMs));
-          onStream(latestPct, streamedLines.join('\n'), [...streamedWords]);
+          streamDirty = true;
+          flushStream(false);
         }
       }
     };
@@ -600,6 +613,7 @@ function runWhisperProcess(
         reject(new Error(`离线语音识别退出异常 (code ${code}): ${stderr.slice(-400)}`));
         return;
       }
+      flushStream(true);
       resolve({
         jsonPath: `${outBase}.json`,
         streamedWords,

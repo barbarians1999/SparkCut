@@ -1,7 +1,7 @@
 {
   "name": "zuoren-jiandao-2",
   "private": true,
-  "version": "0.1.7",
+  "version": "0.2.0",
   "description": "SparkCut (星火剪) — Cross-platform local-first video editor with unified GPU compositor and AI MCP/CLI automation.",
   "license": "AGPL-3.0-or-later",
   "type": "module",

@@ -56,7 +56,6 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
   const { locale, tt } = useT();
   const {
     preset,
-    customBase,
     keymap,
     conflicts,
     setPreset,
@@ -77,6 +76,7 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
     }
     if (recordingId) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -144,13 +144,6 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
 
   if (!open) return null;
 
-  const activePresetMeta =
-    PRESET_OPTIONS.find((p) => p.id === preset) ?? PRESET_OPTIONS[0]!;
-  const rawPresetDesc = locale === 'en' ? activePresetMeta.descEn : activePresetMeta.descZh;
-  const presetDesc = isMacPlatform()
-    ? rawPresetDesc.replace(/\b(Ctrl|Mod)\b/g, '⌘')
-    : rawPresetDesc.replace(/\bMod\b/g, 'Ctrl');
-
   const actionTitle = (id: ShortcutActionId): string => {
     const def = SHORTCUT_ACTION_BY_ID[id];
     return locale === 'en' ? def.labelEn : def.labelZh;
@@ -175,9 +168,6 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
             <h3>{tt('快捷键设置', 'Keyboard Shortcuts')}</h3>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              {tt('点击右侧按键即可改绑', 'Click any key pill to rebind')}
-            </span>
             <button
               type="button"
               className="zrjd-icon-btn zrjd-btn-sm"
@@ -208,12 +198,17 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
             <div className="zrjd-chip-group" role="tablist" aria-label={tt('快捷键方案', 'Shortcut Presets')}>
               {PRESET_OPTIONS.map((opt) => {
                 const selected = preset === opt.id;
+                const rawOptDesc = locale === 'en' ? opt.descEn : opt.descZh;
+                const optTitle = isMacPlatform()
+                  ? rawOptDesc.replace(/\b(Ctrl|Mod)\b/g, '⌘')
+                  : rawOptDesc.replace(/\bMod\b/g, 'Ctrl');
                 return (
                   <button
                     key={opt.id}
                     type="button"
                     role="tab"
                     aria-selected={selected}
+                    title={optTitle}
                     className={`zrjd-chip${selected ? ' active' : ''}`}
                     style={{ borderRadius: 999, fontWeight: selected ? 600 : 500 }}
                     onClick={() => {
@@ -229,9 +224,6 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
                 );
               })}
             </div>
-            <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-              {presetDesc}
-            </span>
           </div>
 
           {/* Search + Category filter row (40px uniform row tier) */}
@@ -263,8 +255,10 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
               <PillSelect
                 style={{ width: 'auto', height: 40 }}
                 aria-label={tt('自定义基准方案', 'Custom Base Preset')}
-                value={customBase}
+                value=""
+                placeholder={tt('重置自定义按键…', 'Reset Custom Keys…')}
                 onChange={(val) => {
+                  if (!val) return;
                   setRecordingId(null);
                   resetAll(val as BuiltinShortcutPreset);
                   void window.zrjdApi?.updateAppSettings

@@ -54,6 +54,17 @@ function killProc(proc: ChildProcess | null): void {
   } catch {
     // ignore
   }
+  if (process.platform === 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+    try {
+      const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.unref();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 async function resolveFfmpegSafe(customPath?: string): Promise<string | null> {
@@ -665,11 +676,13 @@ function decodeMonoBeatFrames(
     let carry: Buffer | null = null;
     let stderr = '';
     let settled = false;
+    let timedOut = false;
 
     const onAbort = () => killProc(proc);
     job.abortController.signal.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
+      timedOut = true;
       killProc(proc);
     }, AUDIO_TIMEOUT_MS);
 
@@ -715,6 +728,10 @@ function decodeMonoBeatFrames(
         reject(createAbortError('节拍分析已取消'));
         return;
       }
+      if (timedOut) {
+        reject(new Error(`节拍分析解码超时 (${AUDIO_TIMEOUT_MS}ms)`));
+        return;
+      }
       if (code !== 0) {
         reject(new Error(`节拍分析解码失败 (FFmpeg exit ${code}): ${stderr.slice(-300)}`));
         return;
@@ -725,13 +742,13 @@ function decodeMonoBeatFrames(
   });
 }
 
-function estimateBeatsFromHopEnergy(
+async function estimateBeatsFromHopEnergy(
   hopEnergy: Float32Array,
   durationSec: number,
   offsetSec: number,
   minBpm = 60,
   maxBpm = 180,
-): Omit<BeatAnalysisResult, 'ok' | 'available' | 'reason'> {
+): Promise<Omit<BeatAnalysisResult, 'ok' | 'available' | 'reason'>> {
   const n = hopEnergy.length;
   if (n < 16 || durationSec <= 0.2) {
     return {
@@ -820,6 +837,9 @@ function estimateBeatsFromHopEnergy(
     if (normCorr > bestScore) {
       bestScore = normCorr;
       bestLag = lag;
+    }
+    if (lagCount % 32 === 0) {
+      await new Promise<void>((r) => setImmediate(r));
     }
   }
 
@@ -931,7 +951,7 @@ async function runAnalyzeBeats(
       endSec,
     });
     const durationSec = totalSamples / PCM_BEAT_SR;
-    const est = estimateBeatsFromHopEnergy(
+    const est = await estimateBeatsFromHopEnergy(
       hopEnergy,
       durationSec,
       startSec,

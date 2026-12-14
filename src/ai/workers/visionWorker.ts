@@ -49,6 +49,17 @@ function killProc(proc: ChildProcess | null): void {
   } catch {
     // ignore
   }
+  if (process.platform === 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+    try {
+      const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.unref();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 async function resolveFfmpegSafe(customPath?: string): Promise<string | null> {
@@ -481,11 +492,13 @@ function decodeGrayFrames(
     const chunks: Buffer[] = [];
     let stderr = '';
     let settled = false;
+    let timedOut = false;
 
     const onAbort = () => killProc(proc);
     job.abortController.signal.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
+      timedOut = true;
       killProc(proc);
     }, SCENE_TIMEOUT_MS);
 
@@ -513,6 +526,10 @@ function decodeGrayFrames(
       job.abortController.signal.removeEventListener('abort', onAbort);
       if (job.abortController.signal.aborted) {
         reject(createAbortError('目标追踪已取消'));
+        return;
+      }
+      if (timedOut) {
+        reject(new Error(`目标追踪帧解码超时 (${SCENE_TIMEOUT_MS}ms)`));
         return;
       }
       if (code !== 0) {
@@ -720,6 +737,12 @@ async function runTrackObject(
         height: Math.round((ph / TRACK_GRID_H) * 10000) / 10000,
         confidence: Math.round(Math.max(0, Math.min(1, bestScore)) * 1000) / 1000,
       });
+      if ((f + 1) % 8 === 0) {
+        await new Promise<void>((r) => setImmediate(r));
+        if (job.abortController.signal.aborted) {
+          throw createAbortError('目标追踪已取消');
+        }
+      }
     }
 
     return {

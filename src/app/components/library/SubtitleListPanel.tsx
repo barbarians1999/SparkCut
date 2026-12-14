@@ -52,7 +52,7 @@ export interface SubtitleListPanelProps {
   selectedCueId?: string | null;
   onSelectCue?: (cueId: string | null) => void;
   onSeekFrame?: (frame: number) => void;
-  onUpdateCaptions: (args: Record<string, unknown>) => Promise<void>;
+  onUpdateCaptions: (args: Record<string, unknown>) => Promise<boolean | void>;
   onOpenTranscriptWorkspace?: () => void;
   onToast?: (msg: string) => void;
 }
@@ -125,6 +125,8 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
   const [draftText, setDraftText] = useState(text);
   const [draftStart, setDraftStart] = useState('');
   const [draftEnd, setDraftEnd] = useState('');
+  const initialStartRef = useRef('');
+  const initialEndRef = useRef('');
   const textCommittedRef = useRef(false);
   const timeCommittedRef = useRef(false);
   const timeWrapRef = useRef<HTMLDivElement | null>(null);
@@ -139,8 +141,12 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
   useEffect(() => {
     if (isEditingTime) {
       timeCommittedRef.current = false;
-      setDraftStart(formatCueMs(startMs));
-      setDraftEnd(formatCueMs(endMs));
+      const fmtStart = formatCueMs(startMs);
+      const fmtEnd = formatCueMs(endMs);
+      initialStartRef.current = fmtStart;
+      initialEndRef.current = fmtEnd;
+      setDraftStart(fmtStart);
+      setDraftEnd(fmtEnd);
     }
   }, [isEditingTime, startMs, endMs]);
 
@@ -157,6 +163,13 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
   const commitTimeOnce = () => {
     if (timeCommittedRef.current) return;
     timeCommittedRef.current = true;
+    if (
+      draftStart.trim() === initialStartRef.current &&
+      draftEnd.trim() === initialEndRef.current
+    ) {
+      onCancelEditTime();
+      return;
+    }
     onCommitEditTime(cueId, cueIndex, draftStart, draftEnd, startMs, endMs);
   };
 
@@ -334,9 +347,17 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
           title={
             actionsDisabled
               ? text
-              : tt('点击修改文字（Enter 保存 / Shift+Enter 换行）', 'Click to edit text (Enter saves, Shift+Enter newline)')
+              : tt('单击定位，双击修改文字（Enter 保存 / Shift+Enter 换行）', 'Click to seek, double-click to edit text')
           }
           onClick={(e) => {
+            e.stopPropagation();
+            if (isSelected && !actionsDisabled) {
+              onStartEditText(cueId);
+            } else {
+              onSelectAndSeek(cueId, startMs);
+            }
+          }}
+          onDoubleClick={(e) => {
             if (actionsDisabled) return;
             e.stopPropagation();
             onSelectAndSeek(cueId, startMs);
@@ -642,11 +663,12 @@ export function SubtitleListPanel({
     try {
       const text = await file.text();
       const parsed = parseSrt(text);
-      await onUpdateCaptions({
+      const ok = await onUpdateCaptions({
         action: 'import_srt',
         captionTrackId: activeTrackId,
         json: { srt: text, mode: 'replace' },
       });
+      if (ok === false) return;
       onToast?.(
         tt('已导入 {n} 条字幕', 'Imported {n} subtitle cues', { n: parsed.length }),
       );
@@ -661,11 +683,12 @@ export function SubtitleListPanel({
       const srt = formatSrt(
         cues.map((c) => ({ text: c.text, start: c.startMs, end: c.endMs })),
       );
-      await onUpdateCaptions({
+      const ok = await onUpdateCaptions({
         action: 'import_srt',
         captionTrackId: activeTrackId,
         json: { srt, mode: 'replace' },
       });
+      if (ok === false) return;
       onToast?.(
         tt('已转为可编辑字幕（共 {n} 条）', 'Converted {n} cues for editing', {
           n: cues.length,
@@ -678,11 +701,12 @@ export function SubtitleListPanel({
 
   const handleBatchReplace = async () => {
     if (disabled || readOnly || replacePreview.updates.length === 0) return;
-    await onUpdateCaptions({
+    const ok = await onUpdateCaptions({
       action: 'cue_update',
       captionTrackId: activeTrackId,
       json: { cues: replacePreview.updates },
     });
+    if (ok === false) return;
     onToast?.(
       tt(
         '已替换 {count} 处（涉及 {cues} 句），可按 Ctrl+Z 撤回',
@@ -708,11 +732,12 @@ export function SubtitleListPanel({
       onToast?.(tt('所有字幕位置未发生变化', 'No cues needed shifting'));
       return;
     }
-    await onUpdateCaptions({
+    const ok = await onUpdateCaptions({
       action: 'cue_update',
       captionTrackId: activeTrackId,
       json: { cues: updates },
     });
+    if (ok === false) return;
     const signLabel = secVal > 0 ? `+${secVal}` : `${secVal}`;
     onToast?.(
       tt(
@@ -890,7 +915,7 @@ export function SubtitleListPanel({
                     count: replacePreview.replacementCount,
                     cues: replacePreview.matchedCues,
                   })
-                : tt('输入要批量替换的词句', 'Enter text to replace across all cues')}
+                : ''}
             </span>
             <button
               type="button"
@@ -913,6 +938,7 @@ export function SubtitleListPanel({
               className="zrjd-input zrjd-input-sm"
               style={{ flex: 1 }}
               aria-label={tt('平移秒数', 'Shift seconds')}
+              title={tt('正数延后，负数提前', '+ delay, - earlier')}
               value={shiftSecInput}
               onChange={(e) => setShiftSecInput(e.target.value)}
             />
@@ -939,9 +965,6 @@ export function SubtitleListPanel({
                 </button>
               ))}
             </div>
-            <span className="zrjd-sublist-drawer-hint">
-              {tt('正数延后，负数提前', '+ delay, - earlier')}
-            </span>
           </div>
         </div>
       )}

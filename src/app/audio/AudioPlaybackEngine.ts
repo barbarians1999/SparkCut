@@ -527,6 +527,7 @@ export class AudioPlaybackEngine {
       this.structuralFingerprint = '';
       this.fullFingerprint = '';
       this.prebufferedWindow = null;
+      this.zeroVolumeItemIds.clear();
     }
     if (changed && this.playing) {
       const cur = Math.max(0, Math.min(this.totalDurationSec, this.getCurrentTimeSec()));
@@ -639,7 +640,13 @@ export class AudioPlaybackEngine {
     this.playing = true;
     this.clockAnchored = false;
 
-    const ctx = this.ensureContext();
+    let ctx: AudioContext;
+    try {
+      ctx = this.ensureContext();
+    } catch (err) {
+      this.playing = false;
+      throw err;
+    }
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
     }
@@ -670,7 +677,13 @@ export class AudioPlaybackEngine {
     this.playing = true;
     this.clockAnchored = false;
 
-    const ctx = this.ensureContext();
+    let ctx: AudioContext;
+    try {
+      ctx = this.ensureContext();
+    } catch (err) {
+      this.playing = false;
+      throw err;
+    }
     if (ctx.state === 'suspended') {
       await ctx.resume().catch(() => {});
     }
@@ -1355,16 +1368,16 @@ export class AudioPlaybackEngine {
         }
       }
 
-      const source = this.ctx.createBufferSource();
-      source.buffer = audioBuf;
-      source.playbackRate.value = 1.0; // Pitch preserved via WSOLA PCM stretching
-      source.connect(this.gainNode);
-
+      const chunkDur = frameCount / pcm.sampleRate;
+      let startAt = 0;
+      let startOffset = 0;
+      let shouldStart = false;
       if (isStartupAnchor && !this.clockAnchored) {
         const anchorNow = this.ctx.currentTime;
         this.anchorCtxTime = anchorNow;
         this.clockAnchored = true;
-        source.start(anchorNow);
+        startAt = anchorNow;
+        shouldStart = true;
       } else {
         const targetCtxStart =
           speed > 0
@@ -1372,20 +1385,35 @@ export class AudioPlaybackEngine {
             : this.anchorCtxTime + (this.anchorMediaSec - (windowStartSec + windowDurationSec)) / absSpeed;
         const now = this.ctx.currentTime;
         if (targetCtxStart >= now) {
-          source.start(targetCtxStart);
+          startAt = targetCtxStart;
+          shouldStart = true;
         } else {
           const offset = now - targetCtxStart;
           if (offset < audioBuf.duration) {
-            source.start(now, offset);
+            startAt = now;
+            startOffset = offset;
+            shouldStart = true;
           }
         }
       }
 
-      const chunkDur = frameCount / pcm.sampleRate;
-      this.activeSources.push({ windowStartSec, durationSec: chunkDur, source });
-      source.onended = () => {
-        this.activeSources = this.activeSources.filter((s) => s.source !== source);
-      };
+      if (shouldStart) {
+        const source = this.ctx.createBufferSource();
+        source.buffer = audioBuf;
+        source.playbackRate.value = 1.0; // Pitch preserved via WSOLA PCM stretching
+        source.connect(this.gainNode);
+        if (startOffset > 0) source.start(startAt, startOffset);
+        else source.start(startAt);
+        this.activeSources.push({ windowStartSec, durationSec: chunkDur, source });
+        source.onended = () => {
+          this.activeSources = this.activeSources.filter((s) => s.source !== source);
+          try {
+            source.disconnect();
+          } catch {
+            // ignore
+          }
+        };
+      }
 
       this.scheduledUpToSec =
         speed > 0
@@ -1488,33 +1516,48 @@ export class AudioPlaybackEngine {
         }
       }
 
-      const source = this.ctx.createBufferSource();
-      source.buffer = audioBuf;
-      source.connect(this.gainNode);
-
+      const chunkDur = frameCount / pcm.sampleRate;
+      let startAt = 0;
+      let startOffset = 0;
+      let shouldStart = false;
       if (isStartupAnchor && !this.clockAnchored) {
         const anchorNow = this.ctx.currentTime;
         this.anchorCtxTime = anchorNow;
         this.clockAnchored = true;
-        source.start(anchorNow);
+        startAt = anchorNow;
+        shouldStart = true;
       } else {
         const targetCtxStart = this.anchorCtxTime + (windowStartSec - this.anchorMediaSec);
         const now = this.ctx.currentTime;
         if (targetCtxStart >= now) {
-          source.start(targetCtxStart);
+          startAt = targetCtxStart;
+          shouldStart = true;
         } else {
           const offset = now - targetCtxStart;
           if (offset < audioBuf.duration) {
-            source.start(now, offset);
+            startAt = now;
+            startOffset = offset;
+            shouldStart = true;
           }
         }
       }
 
-      const chunkDur = frameCount / pcm.sampleRate;
-      this.activeSources.push({ windowStartSec, durationSec: chunkDur, source });
-      source.onended = () => {
-        this.activeSources = this.activeSources.filter((s) => s.source !== source);
-      };
+      if (shouldStart) {
+        const source = this.ctx.createBufferSource();
+        source.buffer = audioBuf;
+        source.connect(this.gainNode);
+        if (startOffset > 0) source.start(startAt, startOffset);
+        else source.start(startAt);
+        this.activeSources.push({ windowStartSec, durationSec: chunkDur, source });
+        source.onended = () => {
+          this.activeSources = this.activeSources.filter((s) => s.source !== source);
+          try {
+            source.disconnect();
+          } catch {
+            // ignore
+          }
+        };
+      }
 
       this.scheduledUpToSec = windowStartSec + Math.max(windowDurationSec, chunkDur);
     } catch {

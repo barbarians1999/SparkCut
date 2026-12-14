@@ -228,6 +228,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
   private floatLinear = false;
   private contextLost = false;
   private disposed = false;
+  private pollChannel: MessageChannel | null = null;
   private masterWidth = 1920;
   private masterHeight = 1080;
   private masterTarget: PooledTarget | null = null;
@@ -332,7 +333,15 @@ export class WebGL2Compositor implements UnifiedCompositor {
       targetCanvas.addEventListener('webglcontextlost', this.onContextLostBound);
     }
 
-    await loadBundledCubeLuts();
+    try {
+      await loadBundledCubeLuts();
+    } catch (err) {
+      this.dispose();
+      throw err;
+    }
+    if (this.disposed) {
+      throw new Error('WebGL2Compositor disposed during initialization');
+    }
 
     return {
       backend: 'webgl2',
@@ -507,7 +516,9 @@ export class WebGL2Compositor implements UnifiedCompositor {
       return { tex, release: () => {} };
     }
 
-    const entry = pool.acquireTexture(w, h);
+    const srcW = gpuSrc && 'width' in gpuSrc && typeof gpuSrc.width === 'number' && gpuSrc.width > 0 ? Math.round(gpuSrc.width) : w;
+    const srcH = gpuSrc && 'height' in gpuSrc && typeof gpuSrc.height === 'number' && gpuSrc.height > 0 ? Math.round(gpuSrc.height) : h;
+    const entry = pool.acquireTexture(srcW, srcH);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, entry.tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -515,11 +526,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE);
     if (gpuSrc) {
-      try {
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, gpuSrc);
-      } catch {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, gpuSrc);
-      }
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, gpuSrc);
     } else {
       const raw = surface.data;
       const bytes =
@@ -1573,11 +1580,11 @@ export class WebGL2Compositor implements UnifiedCompositor {
                 prefetchedMasks,
               );
             } catch (gpuErr) {
-              if (this.isContextLost || !this.cpuAssist) throw gpuErr;
               pool.releaseAcquiredSince(snap);
               for (const nv of [...this.inUseNv12Textures]) {
                 if (!nv12Snap.has(nv)) this.releaseNv12Textures(nv);
               }
+              if (this.isContextLost || !this.cpuAssist) throw gpuErr;
               try {
                 const surf = await this.cpuAssist.renderLayerContent(
                   op.layer,
@@ -1642,11 +1649,11 @@ export class WebGL2Compositor implements UnifiedCompositor {
                 prefetchedMasks,
               );
             } catch (gpuErr) {
-              if (this.isContextLost || !this.cpuAssist) throw gpuErr;
               pool.releaseAcquiredSince(snap);
               for (const nv of [...this.inUseNv12Textures]) {
                 if (!nv12Snap.has(nv)) this.releaseNv12Textures(nv);
               }
+              if (this.isContextLost || !this.cpuAssist) throw gpuErr;
               try {
                 const surf = await this.cpuAssist.renderTransitionContent(
                   op.transition,
@@ -2051,6 +2058,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
     const sync = slotState.sync;
     const deadline = performance.now() + ASYNC_READBACK_TIMEOUT_MS;
     try {
+      let pollCount = 0;
       while (true) {
         if (this.disposed || !slotState.busy || slotState.sync !== sync) {
           throw new Error('Async readback discarded or compositor disposed');
@@ -2062,10 +2070,13 @@ export class WebGL2Compositor implements UnifiedCompositor {
         if (status === gl.ALREADY_SIGNALED || status === gl.CONDITION_SATISFIED) {
           break;
         }
+        if (status === gl.WAIT_FAILED) {
+          throw new Error('WebGL2 gl.clientWaitSync returned WAIT_FAILED');
+        }
         if (performance.now() >= deadline) {
           throw new Error(`WebGL2 async readback timed out after ${ASYNC_READBACK_TIMEOUT_MS}ms`);
         }
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        await this.yieldPboPoll(pollCount++);
       }
     } catch (err) {
       if (slotState.sync === sync) {
@@ -2121,6 +2132,20 @@ export class WebGL2Compositor implements UnifiedCompositor {
     return outView;
   }
 
+  private yieldPboPoll(pollCount: number): Promise<void> {
+    if (pollCount < 2 && typeof MessageChannel !== 'undefined') {
+      if (!this.pollChannel) {
+        this.pollChannel = new MessageChannel();
+      }
+      const ch = this.pollChannel;
+      return new Promise<void>((resolve) => {
+        ch.port1.onmessage = () => resolve();
+        ch.port2.postMessage(null);
+      });
+    }
+    return new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+
   discardPendingReadbacks(): void {
     const gl = this.gl;
     for (const slotState of this.pboRing) {
@@ -2148,6 +2173,16 @@ export class WebGL2Compositor implements UnifiedCompositor {
     if (this.disposed) return;
     this.discardPendingReadbacks();
     this.disposed = true;
+    if (this.pollChannel) {
+      try {
+        this.pollChannel.port1.onmessage = null;
+        this.pollChannel.port1.close();
+        this.pollChannel.port2.close();
+      } catch {
+        // ignore
+      }
+      this.pollChannel = null;
+    }
     const gl = this.gl;
     if (this.canvas && this.onContextLostBound && 'removeEventListener' in this.canvas) {
       this.canvas.removeEventListener('webglcontextlost', this.onContextLostBound);

@@ -1,10 +1,26 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 contextBridge.exposeInMainWorld('zrjdApi', {
   platform: process.platform,
+  getPathForFile: (file: File) => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return (file as File & { path?: string }).path ?? '';
+    }
+  },
   getRuntimeConfig: () => ipcRenderer.invoke('zrjd:get-runtime-config'),
   windowControl: (action: 'minimize' | 'maximize' | 'close' | 'isMaximized') =>
     ipcRenderer.invoke('zrjd:window-control', action),
+  onWindowMaximizedChanged: (callback: (maximized: boolean) => void) => {
+    const listener = (_ev: Electron.IpcRendererEvent, maximized: boolean) => {
+      callback(Boolean(maximized));
+    };
+    ipcRenderer.on('zrjd:window-maximized-changed', listener);
+    return () => {
+      ipcRenderer.removeListener('zrjd:window-maximized-changed', listener);
+    };
+  },
   getStatus: () => ipcRenderer.invoke('zrjd:get-status'),
   getHwPolicy: () => ipcRenderer.invoke('zrjd:get-hw-policy'),
   getFontDirs: () => ipcRenderer.invoke('zrjd:get-font-dirs'),
@@ -36,6 +52,8 @@ contextBridge.exposeInMainWorld('zrjdApi', {
   ) => ipcRenderer.invoke('zrjd:import-files-dialog', projectId, opts),
   importFolderDialog: (projectId: string) =>
     ipcRenderer.invoke('zrjd:import-folder-dialog', projectId),
+  importAssetPaths: (projectId: string, paths: string[]) =>
+    ipcRenderer.invoke('zrjd:import-asset-paths', projectId, paths),
   saveExportDialog: (defaultName: string, ext: string) =>
     ipcRenderer.invoke('zrjd:save-export-dialog', defaultName, ext),
   probeMedia: (source: string, projectId?: string) =>
@@ -57,6 +75,8 @@ contextBridge.exposeInMainWorld('zrjdApi', {
     ipcRenderer.invoke('zrjd:submit-export', params),
   submitRenderJob: (params: Record<string, unknown>) =>
     ipcRenderer.invoke('zrjd:submit-render-job', params),
+  cancelExport: (renderId: string) =>
+    ipcRenderer.invoke('zrjd:cancel-export', renderId),
   trackExport: (opts: Record<string, unknown>) =>
     ipcRenderer.invoke('zrjd:track-export', opts),
   verifyExport: (opts: Record<string, unknown>) =>

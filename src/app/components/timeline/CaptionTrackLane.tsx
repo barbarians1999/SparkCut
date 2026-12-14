@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -39,7 +40,7 @@ interface CuePreviewState {
   overrides: Record<string, { startMs: number; endMs: number }>;
 }
 
-export function CaptionTrackLane({
+export const CaptionTrackLane = memo(function CaptionTrackLane({
   timeline,
   trackId,
   playheadFrame,
@@ -65,6 +66,7 @@ export function CaptionTrackLane({
   const [preview, setPreview] = useState<CuePreviewState | null>(null);
   const [editingCueId, setEditingCueId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
+  const editingComposingRef = useRef(false);
   const [cueMenu, setCueMenu] = useState<{
     cue: EditableCaptionCue;
     nextCue?: EditableCaptionCue;
@@ -125,6 +127,7 @@ export function CaptionTrackLane({
     cueIdx: number,
     mode: 'move' | 'trim-left' | 'trim-right',
   ) => {
+    if (e.button !== 0) return;
     e.stopPropagation();
     onPausePlayback?.();
     const cue = cues[cueIdx];
@@ -363,12 +366,8 @@ export function CaptionTrackLane({
         const frame = Math.max(0, Math.round((e.clientX - rect.left) / Math.max(0.01, pxPerFrame)));
         void addCueAtFrame(frame);
       }}
+      title={disabled || locked ? undefined : tt('双击添加字幕句块', 'Double-click to add caption cue')}
     >
-      {cues.length === 0 && (
-        <div className="zrjd-caption-empty-hint">
-          <span>{tt('双击此处添加字幕句块', 'Double-click to add caption cue')}</span>
-        </div>
-      )}
 
       {cues.map((cue, idx) => {
         const ov = preview?.overrides[cue.id];
@@ -412,6 +411,7 @@ export function CaptionTrackLane({
               <div
                 className="zrjd-caption-cue-handle left"
                 onMouseDown={(e) => {
+                  if (e.button !== 0) return;
                   e.stopPropagation();
                   handleCueDrag(e, idx, 'trim-left');
                 }}
@@ -425,8 +425,15 @@ export function CaptionTrackLane({
                 value={editingText}
                 onChange={(e) => setEditingText(e.target.value)}
                 onMouseDown={(e) => e.stopPropagation()}
+                onCompositionStart={() => {
+                  editingComposingRef.current = true;
+                }}
+                onCompositionEnd={() => {
+                  editingComposingRef.current = false;
+                }}
                 onBlur={() => void commitInlineText(cue)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || editingComposingRef.current || e.keyCode === 229) return;
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     void commitInlineText(cue);
@@ -443,6 +450,7 @@ export function CaptionTrackLane({
               <div
                 className="zrjd-caption-cue-handle right"
                 onMouseDown={(e) => {
+                  if (e.button !== 0) return;
                   e.stopPropagation();
                   handleCueDrag(e, idx, 'trim-right');
                 }}
@@ -531,4 +539,4 @@ export function CaptionTrackLane({
       )}
     </div>
   );
-}
+});

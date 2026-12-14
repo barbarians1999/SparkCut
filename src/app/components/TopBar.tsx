@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowUpCircle,
@@ -8,6 +8,7 @@ import {
   History,
   Keyboard,
   Mic,
+  Pencil,
   Redo2,
   RefreshCw,
   ScanLine,
@@ -20,7 +21,7 @@ import type { RenderTelemetry } from '../../core/contracts';
 import type { ProjectDoc, TimelineDoc } from '../../core/types';
 import type { HwPolicy } from '../../platform/types';
 import { useT } from '../i18n/locale';
-import { useShortcuts, type ShortcutPreset } from '../shortcuts';
+import { formatShortcutForDisplay, useShortcuts, type ShortcutPreset } from '../shortcuts';
 import type { ProjectLockStatus, ReleaseUpdateInfo } from '../types';
 import { formatAspectLabel } from '../utils/format';
 import { SkinPicker } from './SkinPicker';
@@ -56,8 +57,12 @@ interface TopBarProps {
   onOpenSettings?: () => void;
   onOpenUpdates?: () => void;
   availableUpdate?: ReleaseUpdateInfo | null;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onRenameProject?: (name: string) => Promise<void> | void;
   onOpenTranscriptWorkspace?: () => void;
   onOpenSceneDetect?: () => void;
+  isMaximized?: boolean;
   onWindowControl: (action: 'minimize' | 'maximize' | 'close') => void;
 }
 
@@ -84,14 +89,36 @@ export function TopBar({
   onOpenSettings,
   onOpenUpdates,
   availableUpdate = null,
+  canUndo = true,
+  canRedo = true,
+  onRenameProject,
   onOpenTranscriptWorkspace,
   onOpenSceneDetect,
+  isMaximized = false,
   onWindowControl,
 }: TopBarProps) {
   const { tt } = useT();
-  const { preset, setPreset } = useShortcuts();
+  const { preset, keymap, setPreset } = useShortcuts();
+  const isMacPlatform = platform === 'darwin';
+  const undoKeyLabel = formatShortcutForDisplay(keymap.undo, isMacPlatform);
+  const redoKeyLabel = formatShortcutForDisplay(keymap.redo, isMacPlatform);
+  const versionKeyLabel = formatShortcutForDisplay(keymap.saveVersion, isMacPlatform);
   const [staleSessions, setStaleSessions] = useState<StaleSessionEntry[]>([]);
   const [releasingStale, setReleasingStale] = useState(false);
+  const [renamingProject, setRenamingProject] = useState(false);
+  const [renameDraft, setRenameDraft] = useState(project.name);
+  const renameComposingRef = useRef(false);
+
+  useEffect(() => {
+    if (!renamingProject) setRenameDraft(project.name);
+  }, [project.name, renamingProject]);
+
+  const commitTopBarRename = async () => {
+    const trimmed = renameDraft.trim();
+    setRenamingProject(false);
+    if (!trimmed || trimmed === project.name || !onRenameProject) return;
+    await onRenameProject(trimmed);
+  };
 
   const refreshStaleSessions = useCallback(async () => {
     const api = window.zrjdApi as Record<string, any> | undefined;
@@ -167,9 +194,69 @@ export function TopBar({
         </button>
 
         <div className="zrjd-topbar-project">
-          <span className="zrjd-topbar-title" title={project.name}>
-            {project.name}
-          </span>
+          {renamingProject ? (
+            <input
+              type="text"
+              className="zrjd-input zrjd-input-sm"
+              style={{ width: 170, fontWeight: 600 }}
+              value={renameDraft}
+              autoFocus
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onCompositionStart={() => {
+                renameComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                renameComposingRef.current = false;
+              }}
+              onBlur={() => void commitTopBarRename()}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || renameComposingRef.current || e.keyCode === 229) {
+                  return;
+                }
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void commitTopBarRename();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setRenamingProject(false);
+                }
+              }}
+            />
+          ) : (
+            <>
+              <span
+                className="zrjd-topbar-title"
+                title={
+                  onRenameProject && !externalLock
+                    ? `${project.name}（${tt('双击重命名', 'Double-click to rename')}）`
+                    : project.name
+                }
+                onDoubleClick={() => {
+                  if (!onRenameProject || externalLock) return;
+                  setRenameDraft(project.name);
+                  setRenamingProject(true);
+                }}
+              >
+                {project.name}
+              </span>
+              {onRenameProject && !externalLock && (
+                <button
+                  type="button"
+                  className="zrjd-icon-btn"
+                  style={{ width: 24, height: 24, padding: 0 }}
+                  onClick={() => {
+                    setRenameDraft(project.name);
+                    setRenamingProject(true);
+                  }}
+                  title={tt('重命名作品', 'Rename Project')}
+                  aria-label={tt('重命名作品', 'Rename Project')}
+                >
+                  <Pencil size={12} />
+                </button>
+              )}
+            </>
+          )}
           <span className="zrjd-badge zrjd-topbar-meta" style={{ whiteSpace: 'nowrap' }}>
             {formatAspectLabel(timeline.width, timeline.height)} · {timeline.fps}{' '}
             {tt('帧/秒', 'fps')}
@@ -200,8 +287,8 @@ export function TopBar({
             type="button"
             className="zrjd-icon-btn"
             onClick={onUndo}
-            disabled={Boolean(externalLock)}
-            title={tt('撤销 (Ctrl+Z)', 'Undo (Ctrl+Z)')}
+            disabled={Boolean(externalLock) || !canUndo}
+            title={tt('撤销 ({key})', 'Undo ({key})', { key: undoKeyLabel })}
             aria-label={tt('撤销', 'Undo')}
           >
             <Undo2 size={15} />
@@ -211,8 +298,8 @@ export function TopBar({
             type="button"
             className="zrjd-icon-btn"
             onClick={onRedo}
-            disabled={Boolean(externalLock)}
-            title={tt('重做 (Ctrl+Y)', 'Redo (Ctrl+Y)')}
+            disabled={Boolean(externalLock) || !canRedo}
+            title={tt('重做 ({key})', 'Redo ({key})', { key: redoKeyLabel })}
             aria-label={tt('重做', 'Redo')}
           >
             <Redo2 size={15} />
@@ -430,7 +517,7 @@ export function TopBar({
             type="button"
             className="zrjd-icon-btn"
             onClick={onOpenVersionHistory}
-            title={tt('版本历史快照 (Ctrl+S)', 'Version History (Ctrl+S)')}
+            title={tt('版本历史快照 ({key})', 'Version History ({key})', { key: versionKeyLabel })}
             aria-label={tt('版本历史', 'Version History')}
           >
             <History size={15} />
@@ -499,10 +586,10 @@ export function TopBar({
               type="button"
               className="zrjd-win-btn"
               onClick={() => onWindowControl('maximize')}
-              title={tt('最大化', 'Maximize')}
-              aria-label={tt('最大化', 'Maximize')}
+              title={isMaximized ? tt('还原', 'Restore') : tt('最大化', 'Maximize')}
+              aria-label={isMaximized ? tt('还原', 'Restore') : tt('最大化', 'Maximize')}
             >
-              □
+              {isMaximized ? '❐' : '□'}
             </button>
             <button
               type="button"

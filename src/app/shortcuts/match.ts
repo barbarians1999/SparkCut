@@ -75,15 +75,32 @@ export function isMacPlatform(): boolean {
   return /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
 }
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  'range',
+  'checkbox',
+  'radio',
+  'button',
+  'submit',
+  'reset',
+  'color',
+  'file',
+  'image',
+]);
+
 export function isEditableTarget(target: EventTarget | null): boolean {
   if (!target || typeof target !== 'object') return false;
   const el = target as {
     tagName?: string;
+    type?: string;
     isContentEditable?: boolean;
     closest?: (selector: string) => unknown;
   };
   const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const inputType = typeof el.type === 'string' ? el.type.toLowerCase() : 'text';
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
   if (el.isContentEditable) return true;
   try {
     return Boolean(el.closest?.('[contenteditable]:not([contenteditable="false"])'));
@@ -311,7 +328,6 @@ export function matchShortcutEvent(
   keymap: Partial<Record<ShortcutActionId, string>>,
   options?: { isMac?: boolean },
 ): ShortcutActionId | null {
-  if (e.isComposing || (e as { keyCode?: number }).keyCode === 229) return null;
   if (isEditableTarget(e.target)) return null;
 
   const key = eventShortcutKey(e);

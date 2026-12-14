@@ -135,9 +135,11 @@ async function readCubeText(url: string): Promise<string> {
     Boolean(process.versions?.node);
 
   if (isNode && !/^https?:\/\//i.test(url)) {
+    const fsSpec = 'node:' + 'fs/promises';
+    const pathSpec = 'node:' + 'path';
     const [{ readFile }, pathMod] = await Promise.all([
-      import('node:fs/promises'),
-      import('node:path'),
+      import(/* @vite-ignore */ fsSpec) as Promise<typeof import('node:fs/promises')>,
+      import(/* @vite-ignore */ pathSpec) as Promise<typeof import('node:path')>,
     ]);
     const clean = url.replace(/^file:\/\//i, '');
     const candidates: string[] = [];

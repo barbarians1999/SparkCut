@@ -380,39 +380,46 @@ export function findElectronBinary(appRoot = resolveAppRoot()): string {
   }
 
   const cliDir = import.meta.dirname ?? process.cwd();
-  const packagedCandidates: string[] = [];
+  const adjacentPackagedCandidates: string[] = [];
+  const installedPackagedCandidates: string[] = [];
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
     const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
-    packagedCandidates.push(
+    adjacentPackagedCandidates.push(
       path.resolve(cliDir, '..', '..', 'SparkCut.exe'),
+      path.resolve(cliDir, '..', '..', 'ZuorenJiandao2.exe'),
+    );
+    installedPackagedCandidates.push(
       path.join(localAppData, 'Programs', '星火剪', 'SparkCut.exe'),
       path.join(localAppData, 'Programs', 'SparkCut', 'SparkCut.exe'),
       path.join(programFiles, '星火剪', 'SparkCut.exe'),
       path.join(programFiles, 'SparkCut', 'SparkCut.exe'),
-      path.resolve(cliDir, '..', '..', 'ZuorenJiandao2.exe'),
       path.join(localAppData, 'Programs', '左人剪刀 2.0', 'ZuorenJiandao2.exe'),
       path.join(localAppData, 'Programs', 'ZuorenJiandao 2.0', 'ZuorenJiandao2.exe'),
       path.join(programFiles, '左人剪刀 2.0', 'ZuorenJiandao2.exe'),
     );
   } else if (process.platform === 'darwin') {
-    packagedCandidates.push(
+    adjacentPackagedCandidates.push(
       path.resolve(cliDir, '..', '..', 'MacOS', 'SparkCut'),
-      '/Applications/SparkCut.app/Contents/MacOS/SparkCut',
       path.resolve(cliDir, '..', '..', 'MacOS', 'ZuorenJiandao 2.0'),
+    );
+    installedPackagedCandidates.push(
+      '/Applications/SparkCut.app/Contents/MacOS/SparkCut',
       '/Applications/ZuorenJiandao 2.0.app/Contents/MacOS/ZuorenJiandao 2.0',
     );
   } else if (process.platform === 'linux') {
     const appImage = process.env.APPIMAGE?.trim();
-    if (appImage) packagedCandidates.push(appImage);
-    packagedCandidates.push(
+    if (appImage) adjacentPackagedCandidates.push(appImage);
+    adjacentPackagedCandidates.push(
       path.resolve(cliDir, '..', '..', 'SparkCut'),
-      '/opt/SparkCut/sparkcut',
-      '/opt/SparkCut/zuoren-jiandao-2',
-      path.join(os.homedir(), 'Applications', 'SparkCut.AppImage'),
       path.resolve(cliDir, '..', '..', 'zuoren-jiandao-2'),
       path.resolve(cliDir, '..', '..', 'ZuorenJiandao2'),
       path.resolve(cliDir, '..', '..', 'ZuorenJiandao 2.0'),
+    );
+    installedPackagedCandidates.push(
+      '/opt/SparkCut/sparkcut',
+      '/opt/SparkCut/zuoren-jiandao-2',
+      path.join(os.homedir(), 'Applications', 'SparkCut.AppImage'),
       '/opt/ZuorenJiandao2/zuoren-jiandao-2',
       '/opt/ZuorenJiandao 2.0/zuoren-jiandao-2',
       '/usr/local/bin/zuoren-jiandao-2',
@@ -423,7 +430,7 @@ export function findElectronBinary(appRoot = resolveAppRoot()): string {
     );
   }
 
-  for (const c of packagedCandidates) {
+  for (const c of adjacentPackagedCandidates) {
     if (existsSync(c)) return c;
   }
 
@@ -448,8 +455,12 @@ export function findElectronBinary(appRoot = resolveAppRoot()): string {
   for (const c of candidates) {
     if (existsSync(c)) return c;
   }
+
+  for (const c of installedPackagedCandidates) {
+    if (existsSync(c)) return c;
+  }
   throw new Error(
-    `未找到 Electron 可执行文件（已检查 ${[...packagedCandidates, ...candidates].join(', ')}）。请确认已在工程目录运行 npm install 或设置 ZRJD_ELECTRON_PATH。`,
+    `未找到 Electron 可执行文件（已检查 ${[...adjacentPackagedCandidates, ...candidates, ...installedPackagedCandidates].join(', ')}）。请确认已在工程目录运行 npm install 或设置 ZRJD_ELECTRON_PATH。`,
   );
 }
 
@@ -634,6 +645,7 @@ export class HeadlessExportRunner {
   private readonly dataDir: string;
   private readonly jobs = new Map<string, ExportJobRecord>();
   private readonly activeProcs = new Map<string, ChildProcess>();
+  private readonly cancelledJobIds = new Set<string>();
   private readonly progressListeners = new Set<(event: ExportProgressEvent) => void>();
 
   constructor(dataDir?: string) {
@@ -697,6 +709,36 @@ export class HeadlessExportRunner {
         return j.status === 'queued' || j.status === 'rendering';
       })
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async cancelRenderJob(
+    renderId: string,
+  ): Promise<{ ok: boolean; status?: string; message?: string }> {
+    const id = renderId.trim();
+    if (!id) return { ok: false, message: '缺少任务编号' };
+    const rec = this.jobs.get(id);
+    if (!rec) {
+      return { ok: false, message: '找不到导出任务' };
+    }
+    if (rec.status !== 'queued' && rec.status !== 'rendering') {
+      return { ok: false, status: rec.status, message: '该导出任务已结束' };
+    }
+    this.cancelledJobIds.add(id);
+    const child = this.activeProcs.get(id);
+    if (child) {
+      this.activeProcs.delete(id);
+      killProcessTree(child);
+    }
+    const cancelledRec: ExportJobRecord = {
+      ...rec,
+      status: 'cancelled',
+      etaTextZh: '已取消导出',
+      error: '已由用户取消导出',
+      finishedAt: new Date().toISOString(),
+    };
+    this.emitProgress(cancelledRec);
+    await this.saveHistoryRecord(cancelledRec);
+    return { ok: true, status: 'cancelled' };
   }
 
   async estimateExportPreflight(params: ExportPreflightParams): Promise<ExportPreflightEstimate> {
@@ -1056,6 +1098,10 @@ export class HeadlessExportRunner {
         if (pollTimer) clearInterval(pollTimer);
         this.activeProcs.delete(job.jobId);
         cleanupProfile();
+        if (this.cancelledJobIds.has(job.jobId)) {
+          reject(new Error('EXPORT_CANCELLED'));
+          return;
+        }
         try {
           if (existsSync(job.resultPath)) {
             const raw = await readFile(job.resultPath, 'utf8');
@@ -1278,6 +1324,22 @@ export class HeadlessExportRunner {
         await this.saveHistoryRecord(completedRec);
         return result;
       } catch (err) {
+        if (this.cancelledJobIds.has(renderId)) {
+          return {
+            ok: false,
+            jobId: renderId,
+            kind: 'export',
+            renderBackend: 'cpu-fallback',
+            startedAt: createdAt,
+            finishedAt: new Date().toISOString(),
+            durationMs: 0,
+            outputPath,
+            bytes: 0,
+            fps,
+            frameCount: totalFrames,
+            error: '已由用户取消导出',
+          };
+        }
         const message = err instanceof Error ? err.message : String(err);
         const failedRec: ExportJobRecord = {
           ...currentRecord,
@@ -1509,6 +1571,22 @@ export class HeadlessExportRunner {
       await this.saveHistoryRecord(completedRec);
       return enriched;
     } catch (err) {
+      if (this.cancelledJobIds.has(renderId)) {
+        return {
+          ok: false,
+          jobId: renderId,
+          kind: 'export',
+          renderBackend: 'webgl2',
+          startedAt: createdAt,
+          finishedAt: new Date().toISOString(),
+          durationMs: 0,
+          outputPath,
+          bytes: 0,
+          fps,
+          frameCount: totalFrames,
+          error: '已由用户取消导出',
+        };
+      }
       const message = err instanceof Error ? err.message : String(err);
       const failedRec: ExportJobRecord = {
         ...currentRecord,

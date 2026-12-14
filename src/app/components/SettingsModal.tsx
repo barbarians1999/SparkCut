@@ -299,6 +299,7 @@ export function SettingsModal({
   useEffect(() => {
     if (!open || showFontPicker) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -746,12 +747,6 @@ export function SettingsModal({
 
             {tab === 'shortcuts' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                  {tt(
-                    '选择熟悉的剪辑键位习惯，或进入快捷键面板自定义任意操作的键位。',
-                    'Choose a built-in shortcut preset or customize individual keybindings.',
-                  )}
-                </div>
                 <div className="zrjd-chip-group">
                   {(
                     [
@@ -798,12 +793,12 @@ export function SettingsModal({
             {tab === 'proxy' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <strong style={{ fontSize: 13 }}>
+                  <strong
+                    style={{ fontSize: 13 }}
+                    title={tt('只影响剪辑预览流畅度，导出成片永远使用原片画质', 'Preview only — exports always use original media')}
+                  >
                     {tt('预览画质与智能代理策略', 'Preview Quality & Smart Proxy')}
                   </strong>
-                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                    {tt('只影响剪辑预览流畅度，导出成片永远使用原片画质', 'Preview only — exports always use original media')}
-                  </span>
                 </div>
 
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
@@ -959,17 +954,14 @@ export function SettingsModal({
 
             {tab === 'fonts' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                  {tt(
-                    '导入的本地字体（.ttf / .otf / .ttc）会在所有工程之间通用，预览与导出画面保持一致。',
-                    'Imported fonts (.ttf / .otf / .ttc) are shared across all projects for both preview and export.',
-                  )}
-                </div>
-
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button
                     type="button"
                     className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
+                    title={tt(
+                      '导入的本地字体（.ttf / .otf / .ttc）会在所有工程之间通用，预览与导出画面保持一致。',
+                      'Imported fonts (.ttf / .otf / .ttc) are shared across all projects for both preview and export.',
+                    )}
                     onClick={() => void handleImportFonts()}
                   >
                     <FolderPlus size={14} />
@@ -1003,7 +995,7 @@ export function SettingsModal({
                   </strong>
                   {importedFonts.length === 0 ? (
                     <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      {tt('尚未导入自定义字体；内置字体与系统字体已可直接使用。', 'No custom fonts imported yet.')}
+                      {tt('暂无已导入字体', 'No custom fonts imported yet')}
                     </span>
                   ) : (
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
@@ -1021,17 +1013,15 @@ export function SettingsModal({
             {tab === 'ai' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                    <strong style={{ fontSize: 13 }}>
-                      {tt('本地智能模型与状态', 'Local Smart Models & Status')}
-                    </strong>
-                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      {tt(
-                        '所有智能能力运行在独立隔离服务中；未安装模型时仅对应增强功能不可用，不影响剪辑与导出。',
-                        'Smart capabilities run in isolated services; missing models never block core editing or export.',
-                      )}
-                    </span>
-                  </div>
+                  <strong
+                    style={{ fontSize: 13 }}
+                    title={tt(
+                      '所有智能能力运行在独立隔离服务中；未安装模型时仅对应增强功能不可用，不影响剪辑与导出。',
+                      'Smart capabilities run in isolated services; missing models never block core editing or export.',
+                    )}
+                  >
+                    {tt('本地智能模型与状态', 'Local Smart Models & Status')}
+                  </strong>
                   <button
                     type="button"
                     className="zrjd-btn zrjd-btn-sm"
@@ -1141,17 +1131,15 @@ export function SettingsModal({
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <strong style={{ fontSize: 13 }}>
-                        {tt('软件检查与安全更新', 'Software Updates')}
-                      </strong>
-                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                        {tt(
-                          '直连官方发布源获取新版，下载后会自动比对 SHA-512 安全指纹并支持失败自动回滚。',
-                          'Downloads directly from GitHub Releases with automatic SHA-512 verification and safe rollback.',
-                        )}
-                      </span>
-                    </div>
+                    <strong
+                      style={{ fontSize: 13 }}
+                      title={tt(
+                        '直连官方发布源获取新版，下载后会自动比对 SHA-512 安全指纹并支持失败自动回滚。',
+                        'Downloads directly from GitHub Releases with automatic SHA-512 verification and safe rollback.',
+                      )}
+                    >
+                      {tt('软件检查与安全更新', 'Software Updates')}
+                    </strong>
                     <span className="zrjd-badge" style={{ fontFamily: 'var(--font-mono)' }}>
                       {tt('当前版本 v{ver}', 'Current v{ver}', { ver: appVersion })}
                     </span>

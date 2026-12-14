@@ -202,7 +202,8 @@ function isHwPixFmtNv12(videoEncoder: string): boolean {
     videoEncoder.endsWith('_amf') ||
     videoEncoder.endsWith('_nvenc') ||
     videoEncoder.endsWith('_qsv') ||
-    videoEncoder.endsWith('_videotoolbox')
+    videoEncoder.endsWith('_videotoolbox') ||
+    videoEncoder.endsWith('_mf')
   );
 }
 

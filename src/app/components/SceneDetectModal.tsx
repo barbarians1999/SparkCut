@@ -214,13 +214,24 @@ export function SceneDetectModal({
       });
   }, [timeline]);
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+    if (justOpened && selectedItem && selectedItem.kind === 'video' && selectedItem.src) {
+      setPickedItemId(selectedItem.id);
+      return;
+    }
+    if (!justOpened && pickedItemId && timeline.items[pickedItemId]?.kind === 'video') return;
     if (selectedItem && selectedItem.kind === 'video' && selectedItem.src) {
       setPickedItemId(selectedItem.id);
       return;
     }
-    if (pickedItemId && timeline.items[pickedItemId]?.kind === 'video') return;
     const mainTrackId = timeline.interaction?.mainTrackId ?? 'V1';
     const preferred = videoItems.find((it) => it.track === mainTrackId) ?? videoItems[0];
     setPickedItemId(preferred?.id ?? '');
@@ -343,7 +354,7 @@ export function SceneDetectModal({
     if (!targetItem || selectedCuts.length === 0 || applying) return;
     setApplying(true);
     try {
-      await onRunTool('manage_markers', {
+      const res = await onRunTool('manage_markers', {
         action: 'create',
         markers: selectedCuts.map((c, idx) => ({
           scope: 'item',
@@ -354,6 +365,7 @@ export function SceneDetectModal({
           note: tt('镜头切点 #{n}', 'Scene Cut #{n}', { n: idx + 1 }),
         })),
       });
+      if (!res) return;
       onToast?.(
         tt('已在 {n} 个镜头切点添加标记', 'Added {n} scene cut marker(s)', {
           n: selectedCuts.length,
@@ -392,10 +404,13 @@ export function SceneDetectModal({
 
       for (const c of descCuts) {
         if (c.timelineFrame > targetItem.startFrame && c.timelineFrame < targetItem.startFrame + targetItem.durationInFrames) {
-          await onRunTool('split_item', {
+          const splitRes = await onRunTool('split_item', {
             itemId: targetItem.id,
             atFrame: c.timelineFrame,
           });
+          if (!splitRes) {
+            return;
+          }
           splitCount += 1;
         }
         for (const follower of linkedFollowers) {
@@ -408,6 +423,7 @@ export function SceneDetectModal({
         }
       }
 
+      if (splitCount === 0) return;
       onToast?.(
         tt('已在 {n} 个切点自动切分片段（共分成 {shots} 段镜头）', 'Split clip at {n} cut(s) into {shots} shots', {
           n: splitCount,

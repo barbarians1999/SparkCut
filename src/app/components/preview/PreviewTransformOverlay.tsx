@@ -1115,11 +1115,23 @@ export function PreviewTransformOverlay({
         prevCycle.ids.length === ids.length &&
         prevCycle.ids.every((id, idx) => id === ids[idx]);
 
+      const isDoubleClickFollowup =
+        sameStack &&
+        (event.detail >= 2 ||
+          (lastClickRef.current !== null &&
+            Date.now() - lastClickRef.current.at <= DOUBLE_CLICK_MS)) &&
+        prevCycle !== null &&
+        ['text', 'motion-graphic'].includes(hits[prevCycle.index]?.item.kind ?? '');
+
       if (selectedGeom && hits.some((h) => h.item.id === selectedGeom.item.id) && !sameStack) {
         targetGeom = hits.find((h) => h.item.id === selectedGeom.item.id) ?? hits[0]!;
         cycleRef.current = { point: uiPt, ids, index: hits.findIndex((h) => h.item.id === targetGeom!.item.id) };
       } else {
-        const nextIdx = sameStack ? (prevCycle!.index + 1) % hits.length : 0;
+        const nextIdx = sameStack
+          ? isDoubleClickFollowup
+            ? prevCycle!.index
+            : (prevCycle!.index + 1) % hits.length
+          : 0;
         targetGeom = hits[nextIdx]!;
         cycleRef.current = { point: uiPt, ids, index: nextIdx };
       }
@@ -1185,7 +1197,7 @@ export function PreviewTransformOverlay({
     };
   };
 
-  const onContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
+  const handleContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
     if (!onRequestOverlapMenu) return;
     const root = rootRef.current;
     if (!root) return;
@@ -1194,6 +1206,7 @@ export function PreviewTransformOverlay({
     const compPt = clientToCompositionPoint(event.clientX, event.clientY, rect, timeline);
     const hits = hitTestCompositionItems(project, timeline, playheadFrame, compPt);
     if (hits.length === 0) return;
+    if (isPlaying) onPausePlayback();
     event.preventDefault();
     event.stopPropagation();
     onRequestOverlapMenu(event.clientX, event.clientY, compPt, hits);
@@ -1260,7 +1273,28 @@ export function PreviewTransformOverlay({
     }
   };
 
-  if (isPlaying) return null;
+  if (isPlaying) {
+    return (
+      <div
+        ref={rootRef}
+        data-preview-transform-overlay="true"
+        data-crop-mode-active="false"
+        style={{
+          position: 'absolute',
+          inset: 0,
+          zIndex: 3,
+          outline: 'none',
+          touchAction: 'none',
+        }}
+        onPointerDown={(event) => {
+          if (event.button !== 0) return;
+          onPausePlayback();
+          onPointerDown(event);
+        }}
+        onContextMenu={handleContextMenu}
+      />
+    );
+  }
 
   const pct = (pt: PreviewPoint) => ({
     left: `${(pt.x / Math.max(1, timeline.width)) * 100}%`,
@@ -1300,7 +1334,7 @@ export function PreviewTransformOverlay({
         finishGesture(false);
       }}
       onDoubleClick={onDoubleClick}
-      onContextMenu={onContextMenu}
+      onContextMenu={handleContextMenu}
     >
       {/* Snap Guide Lines & Selection Outline */}
       <svg

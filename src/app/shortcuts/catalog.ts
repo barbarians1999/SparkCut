@@ -159,7 +159,7 @@ export const JIANYING_KEYMAP: Readonly<Record<ShortcutActionId, string>> = {
   zoomIn: 'Mod+=',
   zoomOut: 'Mod+-',
   zoomFit: 'Shift+Z',
-  saveVersion: 'Mod+S',
+  saveVersion: 'Mod+Shift+S',
   copy: 'Mod+C',
   cut: 'Mod+X',
   paste: 'Mod+V',

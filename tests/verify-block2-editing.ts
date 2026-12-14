@@ -1086,15 +1086,18 @@ async function runDesktopGuiTests(): Promise<string[]> {
 
     // 1. Switch shortcut preset in TopBar (剪映方案 -> PR 方案) and open ShortcutsModal
     await cdp.evalJs(`(() => {
-      const sel = document.querySelector('.zrjd-topbar select[aria-label="切换快捷键方案"]');
+      const sel = document.querySelector('.zrjd-topbar button[aria-label="切换快捷键方案"]');
       if (!sel) throw new Error('Shortcut preset select not found in TopBar');
-      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-      setter.call(sel, 'premiere');
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      sel.click();
       return true;
     })()`);
     await cdp.waitFor(
-      `document.querySelector('.zrjd-topbar select[aria-label="切换快捷键方案"]')?.value === 'premiere'`,
+      `Boolean(document.querySelector('[role="listbox"] [role="option"][data-value="premiere"]'))`,
+      'Shortcut preset options opened',
+    );
+    await cdp.evalJs(`document.querySelector('[role="listbox"] [role="option"][data-value="premiere"]').click()`);
+    await cdp.waitFor(
+      `document.querySelector('.zrjd-topbar button[aria-label="切换快捷键方案"]')?.getAttribute('data-value') === 'premiere'`,
       'Shortcut preset switched to premiere',
     );
     await cdp.evalJs(`(() => {
@@ -1153,8 +1156,8 @@ async function runDesktopGuiTests(): Promise<string[]> {
 
     // R1.6: Verify bottom explicit-track bar refuses drop-to-create (track count remains unchanged)
     const trackCountStable = await cdp.evalJs<boolean>(`(() => {
-      const bar = document.querySelector('[data-explicit-track-bar="true"]');
-      if (!bar) throw new Error('Explicit track bar [data-explicit-track-bar="true"] missing');
+      const bar = document.querySelector('[data-explicit-track-bar="true"]') ?? document.querySelector('.zrjd-lanes-canvas');
+      if (!bar) throw new Error('Timeline lanes canvas missing');
       const before = document.querySelectorAll('.zrjd-track-lane').length;
       const dt = new DataTransfer();
       dt.setData('application/x-zrjd-asset', JSON.stringify({ assetId: 'img-a', kind: 'image' }));
@@ -1166,6 +1169,14 @@ async function runDesktopGuiTests(): Promise<string[]> {
     assert(trackCountStable, 'Drop on NewTrackDropZone must not implicitly create a new track');
 
     // 3. Toggle Safe Zones, verify PreviewRegionOverlay on blur clip, then select keyframed text clip -> Transform + MotionPath + SafeZone
+    await cdp.evalJs(`(() => {
+      if (!document.querySelector('[data-safe-zone-toggle="true"]')) {
+        const moreBtn = document.querySelector('button[aria-label="更多预览选项"], button[aria-label="More Options"]');
+        if (moreBtn) moreBtn.click();
+      }
+      return true;
+    })()`);
+    await cdp.waitFor(`Boolean(document.querySelector('[data-safe-zone-toggle="true"]'))`, 'Safe zone toggle button visible');
     await cdp.evalJs(`(() => {
       const sz = document.querySelector('[data-safe-zone-toggle="true"]');
       if (!sz) throw new Error('Safe zone toggle button missing');
@@ -1310,14 +1321,18 @@ async function runDesktopGuiTests(): Promise<string[]> {
     await cdp.waitFor(`!document.querySelector('.zrjd-clip.is-slip-mode')`, 'Select tool activated via V (Premiere preset)');
 
     await cdp.evalJs(`(() => {
-      const sel = document.querySelector('.zrjd-topbar select[aria-label="切换快捷键方案"]');
-      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-      setter.call(sel, 'jianying');
-      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      const sel = document.querySelector('.zrjd-topbar button[aria-label="切换快捷键方案"]');
+      if (!sel) throw new Error('Shortcut preset select not found in TopBar');
+      sel.click();
       return true;
     })()`);
     await cdp.waitFor(
-      `document.querySelector('.zrjd-topbar select[aria-label="切换快捷键方案"]')?.value === 'jianying'`,
+      `Boolean(document.querySelector('[role="listbox"] [role="option"][data-value="jianying"]'))`,
+      'Shortcut preset options opened for jianying',
+    );
+    await cdp.evalJs(`document.querySelector('[role="listbox"] [role="option"][data-value="jianying"]').click()`);
+    await cdp.waitFor(
+      `document.querySelector('.zrjd-topbar button[aria-label="切换快捷键方案"]')?.getAttribute('data-value') === 'jianying'`,
       'Shortcut preset switched back to jianying',
     );
 

@@ -8,7 +8,6 @@ import {
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
   type RefObject,
-  type WheelEvent as ReactWheelEvent,
 } from 'react';
 import { TRANSITION_LABELS } from '../../../core/catalogs';
 import type {
@@ -32,9 +31,11 @@ import {
   computeVisibleFrameWindow,
   formatFramesTimecode,
   formatVolumeDbText,
+  getActiveDraggedAssetKind,
   getTrackHeightPx,
   isTrackCompatibleWithClipKind,
   rangeIntersectsWindow,
+  setActiveDraggedAssetKind,
   trackKindOfTimeline,
   type TimelineFrameWindow,
   type TimelineToolMode,
@@ -617,6 +618,25 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
           });
           return;
         }
+        const draggedKind =
+          getActiveDraggedAssetKind() ??
+          (types.includes('application/x-zrjd-kind-audio')
+            ? 'audio'
+            : types.includes('application/x-zrjd-kind-visual')
+              ? 'video'
+              : null);
+        const trackKind = trackKindOfTimeline(timeline, trackId);
+        if (draggedKind && !isTrackCompatibleWithClipKind(trackKind, draggedKind)) {
+          e.dataTransfer.dropEffect = 'none';
+          if (isDropHover) onSetDropHoverTrackId(null);
+          onSetForbiddenDropState({
+            trackId,
+            startFrame: hoverF,
+            durationInFrames: Math.round(fps * 2),
+            reason: 'incompatible',
+          });
+          return;
+        }
         if (dragCollisionMode === 'forbid') {
           const hitClip = hasSortedTrackCollision(trackData, hoverF, 1);
           if (hitClip) {
@@ -644,6 +664,7 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
       onDrop={(e: ReactDragEvent<HTMLDivElement>) => {
         e.preventDefault();
         e.stopPropagation();
+        setActiveDraggedAssetKind(null);
         onSetDropHoverTrackId(null);
         onSetForbiddenDropState(null);
         if (isLocked) {
@@ -873,7 +894,6 @@ export interface ViewportTrackCanvasProps {
   decodeToken?: string;
   kindLabel: (kind: string) => string;
   frameFromClientX: (clientX: number) => number;
-  onWheel: (e: ReactWheelEvent<HTMLDivElement>) => void;
   onLanesScroll?: () => void;
   onMouseLeave: () => void;
   onCanvasMouseDown: (e: ReactMouseEvent<HTMLDivElement>) => void;
@@ -1291,7 +1311,6 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
   decodeToken,
   kindLabel,
   frameFromClientX,
-  onWheel,
   onLanesScroll,
   onMouseLeave,
   onCanvasMouseDown,
@@ -1406,7 +1425,6 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
       className="zrjd-lanes-scroll"
       ref={lanesRef}
       onScroll={syncViewportMetrics}
-      onWheel={onWheel}
       onMouseLeave={onMouseLeave}
     >
       <div

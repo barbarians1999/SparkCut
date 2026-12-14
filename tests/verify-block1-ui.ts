@@ -724,9 +724,13 @@ async function main(): Promise<void> {
       const measureGaps = (parentSelector, ignoreSelector) => {
         const parent = document.querySelector(parentSelector);
         if (!parent) return [];
-        const children = Array.from(parent.children).filter(
-          (el) => !ignoreSelector || !el.matches(ignoreSelector),
-        );
+        const children = Array.from(parent.children).filter((el) => {
+          if (ignoreSelector && el.matches(ignoreSelector)) return false;
+          const st = getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden') return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        });
         const gaps = [];
         for (let i = 1; i < children.length; i++) {
           const prev = children[i - 1].getBoundingClientRect();
@@ -740,14 +744,17 @@ async function main(): Promise<void> {
         ...measureGaps('.zrjd-topbar-right', '.zrjd-win-controls'),
       ];
 
-      // 4. Timeline toolbar 32px controls & >=8px gaps
+      // 4. Timeline toolbar 32px visible controls & >=8px gaps
       const tlToolbarControlHeights = Array.from(
         document.querySelectorAll('.zrjd-timeline-toolbar .zrjd-btn-group, .zrjd-timeline-toolbar .zrjd-tl-zoom > .zrjd-icon-btn')
-      ).map((el) => ({
-        cls: el.className,
-        h: Math.round(el.getBoundingClientRect().height * 10) / 10,
-      }));
+      )
+        .filter((el) => !el.closest('.is-collapsed') && getComputedStyle(el).display !== 'none')
+        .map((el) => ({
+          cls: el.className,
+          h: Math.round(el.getBoundingClientRect().height * 10) / 10,
+        }));
       const tlToolbarGaps = [
+        ...measureGaps('.zrjd-tl-core-groups', null),
         ...measureGaps('.zrjd-tl-actions', null),
         ...measureGaps('.zrjd-tl-zoom', null),
       ];
@@ -841,7 +848,7 @@ async function main(): Promise<void> {
     savedScreenshots.push(shot2);
 
     const setSkinViaUi = async (opts: {
-      family?: 'liquid-glass' | 'constructivism' | 'minimalism';
+      family?: 'liquid-glass' | 'constructivism' | 'minimalism' | 'prism';
       mode?: 'dark' | 'light';
       locale?: 'zh' | 'en';
       keepOpen?: boolean;
@@ -917,7 +924,8 @@ async function main(): Promise<void> {
           clipSurface: pick('.zrjd-clip-surface'),
           library: pick('.zrjd-library'),
           inspector: pick('.zrjd-inspector'),
-          exportBtn: pick('.zrjd-topbar-export'),
+          previewPane: pick('.zrjd-preview-pane'),
+          timelinePane: pick('.zrjd-timeline-pane'),
         },
       };
     })()`);
@@ -979,6 +987,45 @@ async function main(): Promise<void> {
     await cdp.capturePng(shot8);
     savedScreenshots.push(shot8);
 
+    // 9. Prism Dark (FlClash-inspired) + 20px superellipse check
+    await setSkinViaUi({ family: 'prism', mode: 'dark', locale: 'zh' });
+    const prismDarkCheck = await cdp.evalJs<{
+      skin: string | null;
+      theme: string | null;
+      libraryRadius: string;
+    }>(`(() => {
+      const lib = document.querySelector('.zrjd-library');
+      return {
+        skin: document.documentElement.getAttribute('data-skin'),
+        theme: document.documentElement.getAttribute('data-theme'),
+        libraryRadius: lib ? getComputedStyle(lib).borderRadius : 'missing',
+      };
+    })()`);
+    assert(
+      prismDarkCheck.skin === 'prism' && prismDarkCheck.theme === 'dark',
+      `Expected prism dark, got ${JSON.stringify(prismDarkCheck)}`,
+    );
+    assert(
+      prismDarkCheck.libraryRadius === '20px',
+      `Expected 20px border-radius on .zrjd-library in prism, got ${prismDarkCheck.libraryRadius}`,
+    );
+    const shot9 = path.join(screenshotsDir, '09_editor_prism_dark.png');
+    await cdp.capturePng(shot9);
+    savedScreenshots.push(shot9);
+
+    // 10. Prism Light (FlClash-inspired)
+    await setSkinViaUi({ family: 'prism', mode: 'light' });
+    const prismLightAttrs = await cdp.evalJs<{ skin: string | null; theme: string | null }>(
+      `({ skin: document.documentElement.getAttribute('data-skin'), theme: document.documentElement.getAttribute('data-theme') })`,
+    );
+    assert(
+      prismLightAttrs.skin === 'prism' && prismLightAttrs.theme === 'light',
+      `Expected prism light, got ${JSON.stringify(prismLightAttrs)}`,
+    );
+    const shot10 = path.join(screenshotsDir, '10_editor_prism_light.png');
+    await cdp.capturePng(shot10);
+    savedScreenshots.push(shot10);
+
     // Close Electron cleanly via IPC window control
     await cdp.evalJs(`window.zrjdApi.windowControl('close')`).catch(() => {});
     cdp.close();
@@ -1000,7 +1047,7 @@ async function main(): Promise<void> {
       assert(leftovers.length === 0, `Orphan child processes left behind: ${leftovers.join(', ')}`);
     }
 
-    console.log('PASS: All 8 screenshots captured and verified with 0 orphan processes.');
+    console.log(`PASS: All ${savedScreenshots.length} screenshots captured and verified with 0 orphan processes.`);
     for (const s of savedScreenshots) {
       console.log(`  SCREENSHOT: ${s}`);
     }

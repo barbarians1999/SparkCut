@@ -47,6 +47,7 @@ export function VersionHistoryModal({
   const [busy, setBusy] = useState(false);
   const [newName, setNewName] = useState('');
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadVersions = useCallback(async () => {
@@ -70,6 +71,7 @@ export function VersionHistoryModal({
   useEffect(() => {
     if (!open) {
       setConfirmRestoreId(null);
+      setConfirmDeleteId(null);
       setError(null);
       return;
     }
@@ -79,6 +81,7 @@ export function VersionHistoryModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -147,6 +150,7 @@ export function VersionHistoryModal({
         autoCommit: true,
       });
       if (confirmRestoreId === versionId) setConfirmRestoreId(null);
+      if (confirmDeleteId === versionId) setConfirmDeleteId(null);
       await loadVersions();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -233,6 +237,7 @@ export function VersionHistoryModal({
             ) : (
               versions.map((v) => {
                 const confirming = confirmRestoreId === v.versionId;
+                const confirmingDelete = confirmDeleteId === v.versionId;
                 return (
                   <div
                     key={v.versionId}
@@ -243,9 +248,11 @@ export function VersionHistoryModal({
                       padding: '10px 12px',
                       borderRadius: 8,
                       background: 'var(--bg-elevated)',
-                      border: confirming
-                        ? '1px solid var(--cc-gold, #e6b84c)'
-                        : '1px solid var(--border-subtle)',
+                      border: confirmingDelete
+                        ? '1px solid var(--danger)'
+                        : confirming
+                          ? '1px solid var(--cc-gold, #e6b84c)'
+                          : '1px solid var(--border-subtle)',
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -267,28 +274,75 @@ export function VersionHistoryModal({
                           {tt('第 {n} 次保存', 'Save #{n}', { n: v.revision })}
                         </div>
                       </div>
-                      {!confirming && (
+                      {!confirming && !confirmingDelete && (
                         <button
                           type="button"
                           className="zrjd-btn zrjd-btn-sm"
                           disabled={busy}
-                          onClick={() => setConfirmRestoreId(v.versionId)}
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            setConfirmRestoreId(v.versionId);
+                          }}
                         >
                           <RotateCcw size={12} />
                           {tt('恢复此版本', 'Restore')}
                         </button>
                       )}
-                      <button
-                        type="button"
-                        className="zrjd-mini-btn warn"
-                        disabled={busy}
-                        onClick={() => void handleDelete(v.versionId)}
-                        title={tt('删除快照', 'Delete snapshot')}
-                        aria-label={tt('删除快照', 'Delete snapshot')}
-                      >
-                        <Trash2 size={13} />
-                      </button>
+                      {!confirmingDelete && (
+                        <button
+                          type="button"
+                          className="zrjd-mini-btn warn"
+                          disabled={busy}
+                          onClick={() => {
+                            setConfirmRestoreId(null);
+                            setConfirmDeleteId(v.versionId);
+                          }}
+                          title={tt('删除快照', 'Delete snapshot')}
+                          aria-label={tt('删除快照', 'Delete snapshot')}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      )}
                     </div>
+
+                    {confirmingDelete && (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          paddingTop: 6,
+                          borderTop: '1px solid var(--border-subtle)',
+                          fontSize: 12,
+                        }}
+                      >
+                        <span style={{ color: 'var(--danger)' }}>
+                          {tt(
+                            '确定删除此历史快照吗？删除后无法恢复。',
+                            'Delete this snapshot permanently? This cannot be undone.',
+                          )}
+                        </span>
+                        <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="zrjd-btn zrjd-btn-sm"
+                            disabled={busy}
+                            onClick={() => setConfirmDeleteId(null)}
+                          >
+                            {tt('取消', 'Cancel')}
+                          </button>
+                          <button
+                            type="button"
+                            className="zrjd-btn zrjd-btn-danger zrjd-btn-sm"
+                            disabled={busy}
+                            onClick={() => void handleDelete(v.versionId)}
+                          >
+                            {tt('确认删除', 'Delete')}
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {confirming && (
                       <div

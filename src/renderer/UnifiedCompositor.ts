@@ -24,6 +24,7 @@ import {
 export interface UnifiedCompositorOptions {
   forceCpu?: boolean;
   allowOffscreenReinit?: boolean;
+  fallbackCanvas?: unknown;
   simulateLayerFailureKinds?: readonly string[];
   simulateFrameFailureRange?: { readonly startFrame: number; readonly endFrame: number };
   onFallback?: (telemetry: RenderTelemetry) => void;
@@ -48,6 +49,7 @@ export class UnifiedCompositor implements IUnifiedCompositor {
   private segmentSkipProbeRemaining = 0;
   private lastSegmentAssistReason = '';
   private reinitAttempts = 0;
+  private disposed = false;
   private lastTelemetry: RenderTelemetry = {
     backend: 'webgl2',
     frameMs: 0,
@@ -63,6 +65,7 @@ export class UnifiedCompositor implements IUnifiedCompositor {
   }
 
   private async switchToCpu(reason: string): Promise<RenderTelemetry> {
+    if (this.disposed) return this.lastTelemetry;
     if (this.gpu) {
       try {
         this.gpu.discardPendingReadbacks();
@@ -81,7 +84,13 @@ export class UnifiedCompositor implements IUnifiedCompositor {
     if (!this.cpu) {
       this.cpu = new CpuFallbackCompositor(reason);
     }
-    const telemetry = await this.cpu.init(this.canvas);
+    const target = this.options.fallbackCanvas ?? this.canvas;
+    const telemetry = await this.cpu.init(target);
+    if (this.disposed) {
+      this.cpu.dispose();
+      this.cpu = null;
+      return this.lastTelemetry;
+    }
     this.lastTelemetry = telemetry;
     this.options.onFallback?.(telemetry);
     return telemetry;
@@ -197,6 +206,10 @@ export class UnifiedCompositor implements IUnifiedCompositor {
     try {
       const gpu = new WebGL2Compositor();
       const telemetry = await gpu.init(canvas);
+      if (this.disposed) {
+        gpu.dispose();
+        return this.lastTelemetry;
+      }
       this.configureGpuAssist(gpu);
       this.gpu = gpu;
       this.activeBackend = 'webgl2';
@@ -207,6 +220,7 @@ export class UnifiedCompositor implements IUnifiedCompositor {
       this.lastTelemetry = telemetry;
       return telemetry;
     } catch (err) {
+      if (this.disposed) return this.lastTelemetry;
       const msg = err instanceof Error ? err.message : String(err);
       return await this.switchToCpu(`webgl2-init-failed: ${msg}`);
     }
@@ -380,6 +394,7 @@ export class UnifiedCompositor implements IUnifiedCompositor {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.gpu) {
       this.gpu.dispose();
       this.gpu = null;

@@ -26,6 +26,7 @@ export function MarkerPopover({
 }: MarkerPopoverProps) {
   const { tt } = useT();
   const ref = useRef<HTMLDivElement | null>(null);
+  const lastMarkerIdRef = useRef(marker.id);
   const [note, setNote] = useState(marker.note);
   const [color, setColor] = useState<MarkerColor>(marker.color);
   const [durationSec, setDurationSec] = useState(() =>
@@ -34,9 +35,12 @@ export function MarkerPopover({
   const [pos, setPos] = useState({ left: x, top: y });
 
   useEffect(() => {
-    setNote(marker.note);
-    setColor(marker.color);
-    setDurationSec(Number((marker.durationFrames / Math.max(1, fps)).toFixed(2)));
+    if (lastMarkerIdRef.current !== marker.id) {
+      lastMarkerIdRef.current = marker.id;
+      setNote(marker.note);
+      setColor(marker.color);
+      setDurationSec(Number((marker.durationFrames / Math.max(1, fps)).toFixed(2)));
+    }
   }, [marker.id, marker.note, marker.color, marker.durationFrames, fps]);
 
   useLayoutEffect(() => {
@@ -49,21 +53,6 @@ export function MarkerPopover({
     });
   }, [x, y]);
 
-  useEffect(() => {
-    const onDown = (e: PointerEvent) => {
-      if (!ref.current?.contains(e.target as Node)) onClose();
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('pointerdown', onDown, true);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('pointerdown', onDown, true);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [onClose]);
-
   const commitAndClose = () => {
     const frames = Math.max(0, Math.round((Number.isFinite(durationSec) ? durationSec : 0) * Math.max(1, fps)));
     if (
@@ -75,6 +64,23 @@ export function MarkerPopover({
     }
     onClose();
   };
+  const commitAndCloseRef = useRef(commitAndClose);
+  commitAndCloseRef.current = commitAndClose;
+
+  useEffect(() => {
+    const onDown = (e: PointerEvent) => {
+      if (!ref.current?.contains(e.target as Node)) commitAndCloseRef.current();
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('pointerdown', onDown, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onDown, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [onClose]);
 
   return (
     <div

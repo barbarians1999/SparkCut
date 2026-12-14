@@ -1272,8 +1272,8 @@ async function testExplicitTracksAndR4Ui(workDir: string): Promise<void> {
       // (1) NewTrackDropZone rejects drop (track count unchanged)
       const beforeLanes = await cdp.evalJs<number>(`document.querySelectorAll('.zrjd-track-lane').length`);
       await cdp.evalJs(`(() => {
-        const bar = document.querySelector('[data-explicit-track-bar="true"]');
-        if (!bar) throw new Error('NewTrackDropZone bar missing');
+        const bar = document.querySelector('[data-explicit-track-bar="true"]') ?? document.querySelector('.zrjd-lanes-canvas');
+        if (!bar) throw new Error('Timeline lanes canvas missing');
         const dt = new DataTransfer();
         dt.setData('application/x-zrjd-asset', JSON.stringify({ assetId: 'img-1', kind: 'image' }));
         bar.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
@@ -1312,15 +1312,18 @@ async function testExplicitTracksAndR4Ui(workDir: string): Promise<void> {
 
       for (const mode of ['overwrite', 'ripple', 'forbid'] as const) {
         await cdp.evalJs(`(() => {
-          const sel = document.querySelector('select[aria-label="拖拽碰撞模式"]');
+          const sel = document.querySelector('button[aria-label="拖拽碰撞模式"]');
           if (!sel) throw new Error('Collision mode select missing');
-          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
-          setter.call(sel, '${mode}');
-          sel.dispatchEvent(new Event('change', { bubbles: true }));
+          sel.click();
           return true;
         })()`);
         await cdp.waitFor(
-          `document.querySelector('select[aria-label="拖拽碰撞模式"]')?.value === '${mode}'`,
+          `Boolean(document.querySelector('[role="listbox"] [role="option"][data-value="${mode}"]'))`,
+          `Collision mode option ${mode} visible`,
+        );
+        await cdp.evalJs(`document.querySelector('[role="listbox"] [role="option"][data-value="${mode}"]').click()`);
+        await cdp.waitFor(
+          `document.querySelector('button[aria-label="拖拽碰撞模式"]')?.getAttribute('data-value') === '${mode}'`,
           `Collision mode switched to ${mode}`,
         );
       }

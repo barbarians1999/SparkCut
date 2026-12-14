@@ -133,11 +133,12 @@ export function ScalarControl({
     if (editing) inputRef.current?.select();
   }, [editing]);
 
-  // Non-passive wheel fine-tuning on the scalar pill
+  // Non-passive wheel fine-tuning on the scalar pill only when holding Alt so normal panel scrolling stays smooth
   useEffect(() => {
     const el = buttonRef.current;
     if (!el || disabled || mixed || editing) return;
     const onWheel = (e: WheelEvent) => {
+      if (!e.altKey) return;
       e.preventDefault();
       e.stopPropagation();
       const next = wheelStepScalar(value, e.deltaY, step, min, max, {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { ArrowUpCircle, ExternalLink, PanelRightClose, PanelRightOpen, X } from 'lucide-react';
 import type {
   DirectoryWatchRule,
@@ -12,23 +12,41 @@ import type { MediaAsset, ProjectDoc, TimelineItem, TimelineLinkGroup, TrackId }
 import { AudioPlaybackEngine } from './audio/AudioPlaybackEngine';
 import { sharedFontRegistry } from '../layers/FontRegistry';
 import type { HwPolicy } from '../platform/types';
-import { ExportModal } from './components/ExportModal';
 import { InspectorPanel } from './components/InspectorPanel';
-import { LibraryPanel } from './components/LibraryPanel';
-import { McpGuideModal } from './components/McpGuideModal';
+import { LibraryPanel, type LibraryTab } from './components/LibraryPanel';
 import { MultiWindowConflictBanner } from './components/MultiWindowConflictBanner';
 import { PanelResizer } from './components/PanelResizer';
-import { PasteAttributesModal } from './components/PasteAttributesModal';
 import { PreviewCanvas } from './components/PreviewCanvas';
 import { ProjectDashboard } from './components/ProjectDashboard';
-import { SceneDetectModal } from './components/SceneDetectModal';
-import { SettingsModal, type SettingsTab } from './components/SettingsModal';
-import { ShortcutsModal } from './components/ShortcutsModal';
+import type { SettingsTab } from './components/SettingsModal';
 import { TimelinePanel } from './components/TimelinePanel';
 import { TopBar } from './components/TopBar';
-import { TranscriptWorkspace } from './components/TranscriptWorkspace';
-import { VersionHistoryModal } from './components/VersionHistoryModal';
 import { WindowCloseConfirmDialog } from './components/WindowCloseConfirmDialog';
+
+const ExportModal = lazy(() =>
+  import('./components/ExportModal').then((m) => ({ default: m.ExportModal })),
+);
+const McpGuideModal = lazy(() =>
+  import('./components/McpGuideModal').then((m) => ({ default: m.McpGuideModal })),
+);
+const PasteAttributesModal = lazy(() =>
+  import('./components/PasteAttributesModal').then((m) => ({ default: m.PasteAttributesModal })),
+);
+const SceneDetectModal = lazy(() =>
+  import('./components/SceneDetectModal').then((m) => ({ default: m.SceneDetectModal })),
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+const ShortcutsModal = lazy(() =>
+  import('./components/ShortcutsModal').then((m) => ({ default: m.ShortcutsModal })),
+);
+const TranscriptWorkspace = lazy(() =>
+  import('./components/TranscriptWorkspace').then((m) => ({ default: m.TranscriptWorkspace })),
+);
+const VersionHistoryModal = lazy(() =>
+  import('./components/VersionHistoryModal').then((m) => ({ default: m.VersionHistoryModal })),
+);
 import {
   extractEditableCuesForTrack,
   getMainTrackId,
@@ -211,6 +229,9 @@ export function App() {
   const [activeProject, setActiveProject] = useState<ProjectDoc | null>(null);
   const [activeTimelineId, setActiveTimelineId] = useState<string>('main');
   const [playheadFrame, setPlayheadFrame] = useState(0);
+  const playheadFrameRef = useRef(0);
+  playheadFrameRef.current = playheadFrame;
+  const [libraryTab, setLibraryTab] = useState<LibraryTab>('media');
   const [seekEvent, setSeekEvent] = useState<{ frame: number; seq: number } | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [shuttleSpeed, setShuttleSpeed] = useState(0);
@@ -243,10 +264,17 @@ export function App() {
   const [showTranscriptWorkspace, setShowTranscriptWorkspace] = useState(false);
   const [showSceneDetect, setShowSceneDetect] = useState(false);
   const [autoAsrOnImport, setAutoAsrOnImport] = useState(false);
+  const autoAsrOnImportRef = useRef(false);
+  autoAsrOnImportRef.current = autoAsrOnImport;
+  const autoAsrInflightRef = useRef<Set<string>>(new Set());
   const [previewQualityMode, setPreviewQualityMode] = useState<PreviewQualityPref>('smooth');
   const [proxyResolution, setProxyResolution] = useState<ProxyResolutionPref>('720p');
   const [isImportingMedia, setIsImportingMedia] = useState(false);
   const [saveState, setSaveState] = useState<'saved' | 'saving' | 'error'>('saved');
+  const [historyStats, setHistoryStats] = useState<{ undoDepth: number; redoDepth: number }>({
+    undoDepth: 0,
+    redoDepth: 0,
+  });
   const [toast, setToast] = useState<string | null>(null);
   const [selectedLibraryAssetId, setSelectedLibraryAssetId] = useState<string | null>(null);
   // 点素材库素材时临时在预览框展示原片；点时间轴或开始播放时恢复
@@ -263,6 +291,12 @@ export function App() {
   useEffect(() => {
     if (isPlaying) setSourcePreviewAssetId(null);
   }, [isPlaying]);
+  useEffect(() => {
+    if (libraryTab !== 'media') setSourcePreviewAssetId(null);
+  }, [libraryTab]);
+  useEffect(() => {
+    if (selectedItemId) setSourcePreviewAssetId(null);
+  }, [selectedItemId]);
   const [selectedTrackId, setSelectedTrackId] = useState<TrackId | null>(null);
   const [markerNoteTriggerSeq, setMarkerNoteTriggerSeq] = useState(0);
   const [clipboardCount, setClipboardCount] = useState(0);
@@ -295,6 +329,28 @@ export function App() {
       return 270;
     }
   });
+  const [isWindowMaximized, setIsWindowMaximized] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    void window.zrjdApi
+      .windowControl?.('isMaximized')
+      .then((max) => {
+        if (alive) setIsWindowMaximized(Boolean(max));
+      })
+      .catch(() => {});
+    const unsub = window.zrjdApi.onWindowMaximizedChanged?.((max) => {
+      setIsWindowMaximized(Boolean(max));
+    });
+    return () => {
+      alive = false;
+      unsub?.();
+    };
+  }, []);
+
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1440,
+  );
   const [isNarrowViewport, setIsNarrowViewport] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     if (typeof window.matchMedia === 'function') {
@@ -311,6 +367,7 @@ export function App() {
         ? window.matchMedia('(max-width: 1279px)')
         : null;
     const syncNarrow = () => {
+      setViewportWidth(window.innerWidth);
       const narrow = mql ? mql.matches : window.innerWidth < 1280;
       setIsNarrowViewport((prev) => {
         if (prev !== narrow) {
@@ -653,6 +710,9 @@ export function App() {
         const res = await window.zrjdApi.openProject(projectId);
         const doc = res.doc;
         setActiveProject(doc);
+        if (res.history) {
+          setHistoryStats(res.history);
+        }
         enqueueProjectProxies(doc);
         if (!preserveEditorState) {
           setActiveTimelineId(doc.activeTimelineId);
@@ -764,6 +824,56 @@ export function App() {
     return unsub;
   }, [activeProject?.id, runtimeConfig?.smokeMode, openProjectById]);
 
+  const triggerAutoAsrForAssets = useCallback(
+    (
+      projId: string,
+      importedList: ReadonlyArray<{ id?: string; kind?: string; src?: string; name?: string }>,
+    ) => {
+      const wantAutoAsr =
+        autoAsrOnImportRef.current ||
+        (typeof localStorage !== 'undefined' && localStorage.getItem('zrjd.autoAsrOnImport') === '1');
+      if (!wantAutoAsr || importedList.length === 0) return;
+      if (!window.zrjdApi.discoverAsrEnvironment || !window.zrjdApi.transcribeLocalAsr) return;
+
+      const candidates = importedList.filter((item) => {
+        if (!item?.src || (item.kind !== 'video' && item.kind !== 'audio')) return false;
+        const key = item.id ?? item.src;
+        if (autoAsrInflightRef.current.has(key)) return false;
+        autoAsrInflightRef.current.add(key);
+        return true;
+      });
+      if (candidates.length === 0) return;
+
+      void (async () => {
+        try {
+          const env = await window.zrjdApi.discoverAsrEnvironment();
+          if (!env?.ready || activeProjectIdRef.current !== projId) return;
+          let completedAny = false;
+          for (const item of candidates) {
+            if (activeProjectIdRef.current !== projId) return;
+            await window.zrjdApi.transcribeLocalAsr({
+              projectId: projId,
+              assetId: item.id,
+              srcPath: item.src!,
+            });
+            completedAny = true;
+          }
+          if (!completedAny || activeProjectIdRef.current !== projId) return;
+          await openProjectById(projId, true);
+          if (activeProjectIdRef.current !== projId) return;
+          showToast(tt('已完成新素材自动语音识别', 'Auto speech recognition completed for imported media'));
+        } catch {
+          // Background auto-ASR is optional and non-blocking
+        } finally {
+          for (const item of candidates) {
+            autoAsrInflightRef.current.delete(item.id ?? item.src ?? '');
+          }
+        }
+      })();
+    },
+    [openProjectById, showToast, tt],
+  );
+
   // Directory watch rules & auto-import event subscription
   useEffect(() => {
     if (!activeProject || runtimeConfig?.smokeMode) {
@@ -782,7 +892,16 @@ export function App() {
     const unsub = window.zrjdApi.onWatchImportEvent?.((ev) => {
       if (ev.projectId !== projectId) return;
       if (ev.status === 'imported') {
-        void openProjectById(projectId, true);
+        void openProjectById(projectId, true).then((reloadedDoc) => {
+          if (!reloadedDoc || activeProjectIdRef.current !== projectId) return;
+          const allAssets = Object.values(reloadedDoc.media);
+          const matched =
+            (ev.assetId ? reloadedDoc.media[ev.assetId] : undefined) ??
+            allAssets.find((a) => a.originalFilePath === ev.filePath || a.src === ev.filePath);
+          if (matched) {
+            triggerAutoAsrForAssets(projectId, [matched]);
+          }
+        });
         showToast(tt('监听目录已自动导入新素材', 'Auto-imported media from watched folder'));
       } else if (ev.status === 'error' && ev.message) {
         showToast(ev.message);
@@ -793,7 +912,7 @@ export function App() {
       alive = false;
       unsub?.();
     };
-  }, [activeProject?.id, openProjectById, runtimeConfig?.smokeMode, showToast, tt]);
+  }, [activeProject?.id, openProjectById, runtimeConfig?.smokeMode, showToast, triggerAutoAsrForAssets, tt]);
 
   // Poll project lock status to reflect external MCP/CLI editing sessions
   useEffect(() => {
@@ -936,6 +1055,49 @@ export function App() {
     lockStatus.locked && lockStatus.lock && lockStatus.lock.owner !== 'ui',
   );
 
+  const isPersistenceError = (toolName: string, message: string): boolean => {
+    if (toolName === 'undo_last_change' || toolName === 'redo_last_change') return false;
+    return /EACCES|EBUSY|ENOSPC|EPERM|ENOENT|写入失败|保存失败|锁|IPC|network|Failed to fetch/i.test(
+      message,
+    );
+  };
+
+  const deriveInspectorItemCoalesceKey = (
+    updates: ReadonlyArray<Record<string, unknown>>,
+  ): string | undefined => {
+    if (updates.length === 0) return undefined;
+    const parts: string[] = [];
+    for (const u of updates) {
+      const id = typeof u.itemId === 'string' ? u.itemId : '';
+      if (!id || u.clearKeyframes !== undefined) return undefined;
+      const keys: string[] = [];
+      for (const [k, v] of Object.entries(u)) {
+        if (k === 'itemId') continue;
+        if (typeof v === 'boolean') return undefined;
+        if (k === 'keyframes' && v && typeof v === 'object' && !Array.isArray(v)) {
+          for (const [prop, arr] of Object.entries(v as Record<string, unknown>)) {
+            const len = Array.isArray(arr) ? arr.length : 0;
+            keys.push(`kf:${prop}:len=${len}`);
+          }
+        } else if (
+          (k === 'transform' || k === 'colorGrade' || k === 'filters' || k === 'mask') &&
+          v &&
+          typeof v === 'object' &&
+          !Array.isArray(v)
+        ) {
+          const subKeys = Object.keys(v as Record<string, unknown>).sort().join(',');
+          keys.push(`${k}:${subKeys}`);
+        } else {
+          keys.push(k);
+        }
+      }
+      if (keys.length === 0) return undefined;
+      keys.sort();
+      parts.push(`${id}[${keys.join(',')}]`);
+    }
+    return `ui:item:${parts.join('|')}`;
+  };
+
   const runUiToolWithResult = useCallback(
     async (
       toolName: string,
@@ -945,7 +1107,7 @@ export function App() {
       inFlightUiToolCountRef.current += 1;
       setSaveState('saving');
       beginRendererBusy();
-      let failed = false;
+      let persistFailed = false;
       try {
         const res = await window.zrjdApi.executeTool(toolName, {
           projectId: activeProject.id,
@@ -957,14 +1119,17 @@ export function App() {
         lastFailedMutationRef.current = null;
         return res;
       } catch (err) {
-        failed = true;
-        lastFailedMutationRef.current = { toolName, args };
-        setSaveState('error');
-        showToast(err instanceof Error ? err.message : String(err));
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isPersistenceError(toolName, msg)) {
+          persistFailed = true;
+          lastFailedMutationRef.current = { toolName, args };
+          setSaveState('error');
+        }
+        showToast(msg);
         return undefined;
       } finally {
         inFlightUiToolCountRef.current = Math.max(0, inFlightUiToolCountRef.current - 1);
-        if (!failed && inFlightUiToolCountRef.current === 0) {
+        if (!persistFailed && inFlightUiToolCountRef.current === 0) {
           setSaveState('saved');
         }
         endRendererBusy();
@@ -1816,6 +1981,21 @@ export function App() {
         showToast(tt('目标轨道已锁定，无法替换片段', 'Target track is locked; cannot replace clip'));
         return;
       }
+      const replaceableKinds = ['video', 'image', 'gif', 'svg', 'audio'];
+      if (
+        !replaceableKinds.includes(targetItem.kind) ||
+        (targetItem.kind === 'audio') !== (asset.kind === 'audio')
+      ) {
+        showToast(
+          (targetItem.kind === 'audio') !== (asset.kind === 'audio')
+            ? tt(
+                '不支持跨类型原地替换：视频/图片片段只能替换为视觉素材，音频片段只能替换为音频素材',
+                'Cannot replace across audio and visual clip types',
+              )
+            : tt('当前片段类型不支持原地替换', 'Selected clip type does not support in-place replace'),
+        );
+        return;
+      }
       await runUiTool('edit_item', {
         updates: [
           {
@@ -1918,7 +2098,10 @@ export function App() {
   );
 
   // Full customizable keyboard shortcut dispatcher (Jianying / Premiere / Custom)
-  useEffect(() => {
+  const keydownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  const keyupHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+
+  keydownHandlerRef.current = (e: KeyboardEvent) => {
     const isAnyModalOpen = () =>
       showExport ||
       showShortcuts ||
@@ -1933,6 +2116,7 @@ export function App() {
           Boolean(document.querySelector('[data-inline-text-editor="true"]'))));
 
     if (!activeProject || !activeTimeline || isAnyModalOpen()) return;
+    if (isEditableTarget(e.target)) return;
 
     const currentSelection = selectedIds.length > 0
       ? selectedIds.filter((id) => Boolean(activeTimeline.items[id]))
@@ -1940,496 +2124,534 @@ export function App() {
         ? [selectedItemId]
         : [];
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isAnyModalOpen()) return;
-      if (isEditableTarget(e.target)) return;
-      if (e.key === 'Escape') {
-        if (selectedSubTarget !== null) {
-          e.preventDefault();
-          e.stopPropagation();
-          setSelectedSubTarget(null);
-          return;
-        }
-        if (selectedCueId !== null) {
-          e.preventDefault();
-          e.stopPropagation();
-          setSelectedCueId(null);
-          return;
-        }
+    if (e.key === 'Escape') {
+      if (sourcePreviewAssetId !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSourcePreviewAssetId(null);
+        return;
       }
-      const action = matchShortcutEvent(e, keymap);
-      if (!action) return;
-
+      if (selectedSubTarget !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedSubTarget(null);
+        return;
+      }
+      if (selectedCueId !== null) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedCueId(null);
+        return;
+      }
+    }
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      !e.shiftKey &&
+      !e.altKey &&
+      e.key.toLowerCase() === 's' &&
+      keymap.saveVersion !== 'Mod+S'
+    ) {
       e.preventDefault();
       e.stopPropagation();
+      showToast(tt('工程已自动保存', 'Project auto-saved'));
+      return;
+    }
+    const action = matchShortcutEvent(e, keymap);
+    if (!action) return;
 
-      switch (action) {
-        case 'playPause': {
-          if (e.code === 'Space') {
-            if (e.repeat) return;
-            const overCanvas =
-              typeof document !== 'undefined' &&
-              Boolean(document.querySelector('.zrjd-preview-stage:hover'));
-            if (overCanvas) {
-              spacePlayPendingRef.current = true;
-              spacePanUsedRef.current = false;
-              return;
-            }
+    const targetEl = e.target as HTMLInputElement | null;
+    if (
+      targetEl &&
+      typeof targetEl.tagName === 'string' &&
+      targetEl.tagName.toUpperCase() === 'INPUT' &&
+      (targetEl.type === 'range' || targetEl.type === 'checkbox' || targetEl.type === 'radio')
+    ) {
+      targetEl.blur?.();
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    const curFrame = playheadFrameRef.current;
+
+    switch (action) {
+      case 'playPause': {
+        if (e.code === 'Space') {
+          if (e.repeat) return;
+          const overCanvas =
+            typeof document !== 'undefined' &&
+            Boolean(document.querySelector('.zrjd-preview-stage:hover'));
+          if (overCanvas) {
+            spacePlayPendingRef.current = true;
+            spacePanUsedRef.current = false;
+            return;
           }
-          spacePlayPendingRef.current = false;
+        }
+        spacePlayPendingRef.current = false;
+        if (shuttleSpeedRef.current !== 0) {
           setShuttleSpeed(0);
+          setIsPlaying(false);
+        } else {
+          if (!isPlaying && playheadFrameRef.current >= Math.max(0, totalFrames - 1) && totalFrames > 1) {
+            seekToFrame(0);
+          }
           setIsPlaying((p) => !p);
-          return;
         }
-        case 'shuttleBack': {
-          if (e.repeat) return;
-          const cur = shuttleSpeedRef.current;
-          const next = cur >= 0 ? -1 : cur === -1 ? -2 : -4;
-          setIsPlaying(false);
-          setShuttleSpeed(next);
-          return;
-        }
-        case 'shuttleStop':
-          setShuttleSpeed(0);
-          setIsPlaying(false);
-          return;
-        case 'shuttleForward': {
-          if (e.repeat) return;
-          const cur = shuttleSpeedRef.current;
-          const next = cur <= 0 ? 1 : cur === 1 ? 2 : 4;
-          setIsPlaying(next === 1);
-          setShuttleSpeed(next);
-          return;
-        }
-        case 'stepBack':
-          setShuttleSpeed(0);
-          setIsPlaying(false);
-          seekToFrame(playheadFrame - 1);
-          return;
-        case 'stepForward':
-          setShuttleSpeed(0);
-          setIsPlaying(false);
-          seekToFrame(playheadFrame + 1);
-          return;
-        case 'home':
-          setShuttleSpeed(0);
-          setIsPlaying(false);
-          seekToFrame(0);
-          return;
-        case 'end':
-          setShuttleSpeed(0);
-          setIsPlaying(false);
-          seekToFrame(Math.max(0, totalFrames - 1));
-          return;
-        case 'toolSelect':
-          setActiveTool('select');
-          return;
-        case 'toolBlade':
-          setActiveTool('blade');
-          return;
-        case 'toolRipple':
-          setActiveTool('ripple');
-          return;
-        case 'toolSlip':
-          setActiveTool('slip');
-          return;
-        case 'prevMarker': {
-          const sorted = [...activeTimeline.markers].sort((a, b) => a.fromFrame - b.fromFrame);
-          if (!sorted.length) return;
-          const prev =
-            [...sorted].reverse().find((m) => m.fromFrame < playheadFrame) ??
-            sorted[sorted.length - 1]!;
-          seekToFrame(prev.fromFrame);
-          return;
-        }
-        case 'nextMarker': {
-          const sorted = [...activeTimeline.markers].sort((a, b) => a.fromFrame - b.fromFrame);
-          if (!sorted.length) return;
-          const next = sorted.find((m) => m.fromFrame > playheadFrame) ?? sorted[0]!;
-          seekToFrame(next.fromFrame);
-          return;
-        }
-        case 'zoomIn':
-          setZoomPxPerSec((z) => Math.min(180, z * 1.25));
-          return;
-        case 'zoomOut':
-          setZoomPxPerSec((z) => Math.max(8, z / 1.25));
-          return;
-        case 'zoomFit': {
-          const lanesEl = document.querySelector('.zrjd-lanes-scroll') as HTMLElement | null;
-          const vw = lanesEl?.clientWidth || 920;
-          const durSec = Math.max(5, totalFrames / Math.max(1, activeTimeline.fps));
-          setZoomPxPerSec(Math.max(8, Math.min(180, (vw * 0.88) / durSec)));
-          if (lanesEl) lanesEl.scrollLeft = 0;
-          return;
-        }
-        default:
-          break;
+        return;
       }
+      case 'shuttleBack': {
+        if (e.repeat) return;
+        const cur = shuttleSpeedRef.current;
+        const next = cur >= 0 ? -1 : cur === -1 ? -2 : -4;
+        setIsPlaying(false);
+        setShuttleSpeed(next);
+        return;
+      }
+      case 'shuttleStop':
+        setShuttleSpeed(0);
+        setIsPlaying(false);
+        return;
+      case 'shuttleForward': {
+        if (e.repeat) return;
+        const cur = shuttleSpeedRef.current;
+        const next = cur === 0 && isPlaying ? 2 : cur <= 0 ? 1 : cur === 1 ? 2 : 4;
+        setIsPlaying(next === 1);
+        setShuttleSpeed(next);
+        return;
+      }
+      case 'stepBack':
+        setShuttleSpeed(0);
+        setIsPlaying(false);
+        seekToFrame(curFrame - 1);
+        return;
+      case 'stepForward':
+        setShuttleSpeed(0);
+        setIsPlaying(false);
+        seekToFrame(curFrame + 1);
+        return;
+      case 'home':
+        setShuttleSpeed(0);
+        setIsPlaying(false);
+        seekToFrame(0);
+        return;
+      case 'end':
+        setShuttleSpeed(0);
+        setIsPlaying(false);
+        seekToFrame(Math.max(0, totalFrames - 1));
+        return;
+      case 'toolSelect':
+        setActiveTool('select');
+        return;
+      case 'toolBlade':
+        setActiveTool('blade');
+        return;
+      case 'toolRipple':
+        setActiveTool('ripple');
+        return;
+      case 'toolSlip':
+        setActiveTool('slip');
+        return;
+      case 'prevMarker': {
+        const sorted = [...activeTimeline.markers].sort((a, b) => a.fromFrame - b.fromFrame);
+        if (!sorted.length) return;
+        const prev =
+          [...sorted].reverse().find((m) => m.fromFrame < curFrame) ??
+          sorted[sorted.length - 1]!;
+        seekToFrame(prev.fromFrame);
+        return;
+      }
+      case 'nextMarker': {
+        const sorted = [...activeTimeline.markers].sort((a, b) => a.fromFrame - b.fromFrame);
+        if (!sorted.length) return;
+        const next = sorted.find((m) => m.fromFrame > curFrame) ?? sorted[0]!;
+        seekToFrame(next.fromFrame);
+        return;
+      }
+      case 'zoomIn':
+        setZoomPxPerSec((z) => Math.min(180, z * 1.25));
+        return;
+      case 'zoomOut':
+        setZoomPxPerSec((z) => Math.max(8, z / 1.25));
+        return;
+      case 'zoomFit': {
+        const lanesEl = document.querySelector('.zrjd-lanes-scroll') as HTMLElement | null;
+        const vw = lanesEl?.clientWidth || 920;
+        const durSec = Math.max(5, totalFrames / Math.max(1, activeTimeline.fps));
+        setZoomPxPerSec(Math.max(8, Math.min(180, (vw * 0.88) / durSec)));
+        if (lanesEl) lanesEl.scrollLeft = 0;
+        return;
+      }
+      default:
+        break;
+    }
 
-      if (externalLocked) return;
+    if (externalLocked) return;
 
-      const resolveTargetUnderPlayhead = (): TimelineItem | null => {
-        for (const id of currentSelection) {
+    const resolveTargetUnderPlayhead = (): TimelineItem | null => {
+      for (const id of currentSelection) {
+        const it = activeTimeline.items[id];
+        if (
+          it &&
+          !activeTimeline.tracks[it.track]?.locked &&
+          curFrame > it.startFrame &&
+          curFrame < it.startFrame + it.durationInFrames
+        ) {
+          return it;
+        }
+      }
+      const preferredTracks = [
+        ...(selectedTrackId ? [selectedTrackId] : []),
+        getMainTrackId(activeTimeline),
+        ...activeTimeline.trackOrder,
+      ];
+      const seenTracks = new Set<string>();
+      for (const tid of preferredTracks) {
+        if (seenTracks.has(tid)) continue;
+        seenTracks.add(tid);
+        if (activeTimeline.tracks[tid]?.locked) continue;
+        for (const id of activeTimeline.itemOrderByTrack[tid] ?? []) {
           const it = activeTimeline.items[id];
-          if (
-            it &&
-            !activeTimeline.tracks[it.track]?.locked &&
-            playheadFrame > it.startFrame &&
-            playheadFrame < it.startFrame + it.durationInFrames
-          ) {
+          if (it && curFrame > it.startFrame && curFrame < it.startFrame + it.durationInFrames) {
             return it;
           }
         }
-        const preferredTracks = [
-          ...(selectedTrackId ? [selectedTrackId] : []),
-          getMainTrackId(activeTimeline),
-          ...activeTimeline.trackOrder,
-        ];
-        const seenTracks = new Set<string>();
-        for (const tid of preferredTracks) {
-          if (seenTracks.has(tid)) continue;
-          seenTracks.add(tid);
-          if (activeTimeline.tracks[tid]?.locked) continue;
-          for (const id of activeTimeline.itemOrderByTrack[tid] ?? []) {
-            const it = activeTimeline.items[id];
-            if (it && playheadFrame > it.startFrame && playheadFrame < it.startFrame + it.durationInFrames) {
-              return it;
-            }
-          }
-        }
-        return null;
-      };
-
-      const mainId = getMainTrackId(activeTimeline);
-      const magnetOn = readInteractionMainMagnet(activeTimeline);
-
-      const expandAndFilterUnlocked = (): string[] => {
-        if (currentSelection.length === 0) return [];
-        const expanded = new Set<string>();
-        for (const id of currentSelection) {
-          if (!activeTimeline.items[id]) continue;
-          expanded.add(id);
-          const grp = groupByItemId.get(id);
-          if (grp) {
-            for (const memberId of grp.itemIds) {
-              if (activeTimeline.items[memberId]) expanded.add(memberId);
-            }
-          }
-        }
-        const unlocked = [...expanded].filter(
-          (id) =>
-            activeTimeline.items[id] &&
-            !activeTimeline.tracks[activeTimeline.items[id]!.track]?.locked,
-        );
-        if (unlocked.length === 0 && expanded.size > 0) {
-          showToast(
-            tt('所选片段所在轨道已锁定，无法执行此操作', 'Selected clips are on locked tracks'),
-          );
-        }
-        return unlocked;
-      };
-
-      switch (action) {
-        case 'undo':
-          void runUiTool('undo_last_change', {});
-          break;
-        case 'redo':
-          void runUiTool('redo_last_change', {});
-          break;
-        case 'split': {
-          const target = resolveTargetUnderPlayhead();
-          if (target) {
-            void runUiTool('split_item', { itemId: target.id, atFrame: playheadFrame });
-          }
-          break;
-        }
-        case 'trimLeft': {
-          const target = resolveTargetUnderPlayhead();
-          if (target) {
-            void runUiTool('edit_timeline_ops', {
-              action: 'trim_left',
-              itemId: target.id,
-              atFrame: playheadFrame,
-              ripple: magnetOn && target.track === mainId,
-            });
-          }
-          break;
-        }
-        case 'trimRight': {
-          const target = resolveTargetUnderPlayhead();
-          if (target) {
-            void runUiTool('edit_timeline_ops', {
-              action: 'trim_right',
-              itemId: target.id,
-              atFrame: playheadFrame,
-              ripple: magnetOn && target.track === mainId,
-            });
-          }
-          break;
-        }
-        case 'delete': {
-          void deleteCurrentSelection(false);
-          break;
-        }
-        case 'rippleDelete': {
-          void deleteCurrentSelection(true);
-          break;
-        }
-        case 'toggleDisable': {
-          const targetIds = expandAndFilterUnlocked();
-          if (targetIds.length > 0) {
-            const first = activeTimeline.items[targetIds[0]!];
-            const nextDisabled = !(first?.pictureDisabled === true);
-            void runUiTool('edit_item', {
-              updates: targetIds.map((itemId) => ({
-                itemId,
-                disabled: nextDisabled,
-              })),
-            });
-          }
-          break;
-        }
-        case 'toggleSnap':
-          void runUiTool('edit_timeline_ops', {
-            action: 'set_interaction',
-            snapping: !(activeTimeline.interaction?.snapping !== false),
-          });
-          break;
-        case 'mainTrackMagnet': {
-          const next = !magnetOn;
-          try {
-            if (typeof localStorage !== 'undefined') {
-              localStorage.setItem(`zrjd.tl.${activeTimeline.id}.mainTrackMagnet`, next ? '1' : '0');
-            }
-          } catch {
-            // ignore
-          }
-          void runUiTool('edit_timeline_ops', {
-            action: 'set_interaction',
-            mainTrackMagnet: next,
-            magnet: next,
-          });
-          showToast(
-            next
-              ? tt('已开启主轨磁吸', 'Main track magnet enabled')
-              : tt('已切换为自由模式', 'Free placement mode enabled'),
-          );
-          break;
-        }
-        case 'toggleLinkage':
-          void runUiTool('edit_timeline_ops', {
-            action: 'set_interaction',
-            linkage: !(activeTimeline.interaction?.linkage === true),
-          });
-          break;
-        case 'previewAxis': {
-          const next = !readInteractionPreviewAxis(activeTimeline);
-          try {
-            if (typeof localStorage !== 'undefined') {
-              localStorage.setItem(`zrjd.tl.${activeTimeline.id}.previewAxis`, next ? '1' : '0');
-            }
-          } catch {
-            // ignore
-          }
-          if (!next) setHoverPreviewFrame(null);
-          void runUiTool('edit_timeline_ops', {
-            action: 'set_interaction',
-            previewAxis: next,
-          });
-          showToast(
-            next
-              ? tt('已开启预览轴悬停预览', 'Preview axis enabled')
-              : tt('已关闭预览轴', 'Preview axis disabled'),
-          );
-          break;
-        }
-        case 'cropMode': {
-          const next = !cropModeActive;
-          setCropModeActive(next);
-          if (typeof window !== 'undefined') {
-            window.dispatchEvent(new CustomEvent('zrjd:toggle-crop-mode', { detail: { active: next } }));
-          }
-          showToast(
-            next
-              ? tt('已开启裁剪模式', 'Crop mode enabled')
-              : tt('已关闭裁剪模式', 'Crop mode disabled'),
-          );
-          break;
-        }
-        case 'group':
-          if (currentSelection.length >= 2) {
-            void runUiTool('edit_timeline_ops', {
-              action: 'group',
-              itemIds: currentSelection,
-            });
-          } else {
-            showToast(tt('请先框选至少 2 个片段后再成组', 'Select at least 2 clips to group'));
-          }
-          break;
-        case 'ungroup':
-          if (currentSelection.length > 0) {
-            void runUiTool('edit_timeline_ops', {
-              action: 'ungroup',
-              itemIds: currentSelection,
-            });
-          }
-          break;
-        case 'packCompound':
-          if (currentSelection.length > 0) {
-            void runUiTool('manage_timelines', {
-              action: 'pack_compound',
-              itemIds: currentSelection,
-              name: tt('复合片段', 'Compound Clip'),
-            });
-            handleSelectItemIds([]);
-          }
-          break;
-        case 'addMarker':
-          void runUiTool('manage_markers', {
-            action: 'create',
-            fromFrame: playheadFrame,
-            durationFrames: 0,
-            color: 'yellow',
-            note: tt('标记', 'Marker'),
-          });
-          break;
-        case 'addMarkerNote':
-          setMarkerNoteTriggerSeq((s) => s + 1);
-          break;
-        case 'copy':
-          handleCopyItems();
-          break;
-        case 'cut':
-          void handleCutItems();
-          break;
-        case 'paste':
-          void handlePasteItems();
-          break;
-        case 'pasteAttributes':
-          void handlePasteAttributes();
-          break;
-        case 'duplicate': {
-          const unlockedIds = expandAndFilterUnlocked();
-          if (unlockedIds.length === 1) {
-            void runUiTool('duplicate_item', { itemId: unlockedIds[0] });
-          } else if (unlockedIds.length > 1) {
-            const itemsToDup = unlockedIds
-              .map((id) => activeTimeline.items[id])
-              .filter((it): it is TimelineItem => Boolean(it));
-            if (itemsToDup.length > 0) {
-              const minStart = Math.min(...itemsToDup.map((it) => it.startFrame));
-              const maxEnd = Math.max(
-                ...itemsToDup.map((it) => it.startFrame + it.durationInFrames),
-              );
-              const spanDuration = Math.max(1, maxEnd - minStart);
-
-              const itemsByTrack = new Map<TrackId, TimelineItem[]>();
-              const trackMaxEnd = new Map<TrackId, number>();
-              for (const existing of Object.values(activeTimeline.items)) {
-                const arr = itemsByTrack.get(existing.track) ?? [];
-                arr.push(existing);
-                itemsByTrack.set(existing.track, arr);
-                const end = existing.startFrame + existing.durationInFrames;
-                const prevEnd = trackMaxEnd.get(existing.track) ?? 0;
-                if (end > prevEnd) trackMaxEnd.set(existing.track, end);
-              }
-
-              let shift = spanDuration;
-              const hasOverlapAtShift = (delta: number): boolean => {
-                for (const it of itemsToDup) {
-                  const s = it.startFrame + delta;
-                  const e = s + it.durationInFrames;
-                  for (const existing of itemsByTrack.get(it.track) ?? []) {
-                    const es = existing.startFrame;
-                    const ee = es + existing.durationInFrames;
-                    if (s < ee && e > es) return true;
-                  }
-                }
-                return false;
-              };
-              if (hasOverlapAtShift(shift)) {
-                const involvedMaxEnd = Math.max(
-                  ...itemsToDup.map((it) => trackMaxEnd.get(it.track) ?? 0),
-                );
-                shift = Math.max(spanDuration, involvedMaxEnd - minStart);
-              }
-
-              const adds = itemsToDup.map((it) =>
-                buildClonedAddPayload(it, {
-                  track: it.track,
-                  startFrame: it.startFrame + shift,
-                }),
-              );
-              if (adds.length > 0) {
-                void runUiTool('edit_item', { adds });
-              }
-            }
-          }
-          break;
-        }
-        case 'saveVersion':
-          setShowVersions(true);
-          break;
       }
+      return null;
     };
 
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && spacePlayPendingRef.current) {
-        const shouldToggle = !spacePanUsedRef.current;
-        spacePlayPendingRef.current = false;
-        spacePanUsedRef.current = false;
-        if (shouldToggle && !isAnyModalOpen()) {
+    const mainId = getMainTrackId(activeTimeline);
+    const magnetOn = readInteractionMainMagnet(activeTimeline);
+
+    const expandAndFilterUnlocked = (): string[] => {
+      if (currentSelection.length === 0) return [];
+      const expanded = new Set<string>();
+      for (const id of currentSelection) {
+        if (!activeTimeline.items[id]) continue;
+        expanded.add(id);
+        const grp = groupByItemId.get(id);
+        if (grp) {
+          for (const memberId of grp.itemIds) {
+            if (activeTimeline.items[memberId]) expanded.add(memberId);
+          }
+        }
+      }
+      const unlocked = [...expanded].filter(
+        (id) =>
+          activeTimeline.items[id] &&
+          !activeTimeline.tracks[activeTimeline.items[id]!.track]?.locked,
+      );
+      if (unlocked.length === 0 && expanded.size > 0) {
+        showToast(
+          tt('所选片段所在轨道已锁定，无法执行此操作', 'Selected clips are on locked tracks'),
+        );
+      }
+      return unlocked;
+    };
+
+    switch (action) {
+      case 'undo':
+        if (historyStats.undoDepth <= 0) {
+          showToast(tt('没有可撤销的操作', 'Nothing to undo'));
+        } else {
+          void runUiTool('undo_last_change', {});
+        }
+        break;
+      case 'redo':
+        if (historyStats.redoDepth <= 0) {
+          showToast(tt('没有可重做的操作', 'Nothing to redo'));
+        } else {
+          void runUiTool('redo_last_change', {});
+        }
+        break;
+      case 'split': {
+        const target = resolveTargetUnderPlayhead();
+        if (target) {
+          void runUiTool('split_item', { itemId: target.id, atFrame: curFrame });
+        }
+        break;
+      }
+      case 'trimLeft': {
+        const target = resolveTargetUnderPlayhead();
+        if (target) {
+          void runUiTool('edit_timeline_ops', {
+            action: 'trim_left',
+            itemId: target.id,
+            atFrame: curFrame,
+            ripple: magnetOn && target.track === mainId,
+          });
+        }
+        break;
+      }
+      case 'trimRight': {
+        const target = resolveTargetUnderPlayhead();
+        if (target) {
+          void runUiTool('edit_timeline_ops', {
+            action: 'trim_right',
+            itemId: target.id,
+            atFrame: curFrame,
+            ripple: magnetOn && target.track === mainId,
+          });
+        }
+        break;
+      }
+      case 'delete': {
+        void deleteCurrentSelection(false);
+        break;
+      }
+      case 'rippleDelete': {
+        void deleteCurrentSelection(true);
+        break;
+      }
+      case 'toggleDisable': {
+        const targetIds = expandAndFilterUnlocked();
+        if (targetIds.length > 0) {
+          const first = activeTimeline.items[targetIds[0]!];
+          const nextDisabled = !(first?.pictureDisabled === true);
+          void runUiTool('edit_item', {
+            updates: targetIds.map((itemId) => ({
+              itemId,
+              disabled: nextDisabled,
+            })),
+          });
+        }
+        break;
+      }
+      case 'toggleSnap':
+        void runUiTool('edit_timeline_ops', {
+          action: 'set_interaction',
+          snapping: !(activeTimeline.interaction?.snapping !== false),
+        });
+        break;
+      case 'mainTrackMagnet': {
+        const next = !magnetOn;
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(`zrjd.tl.${activeTimeline.id}.mainTrackMagnet`, next ? '1' : '0');
+          }
+        } catch {
+          // ignore
+        }
+        void runUiTool('edit_timeline_ops', {
+          action: 'set_interaction',
+          mainTrackMagnet: next,
+          magnet: next,
+        });
+        showToast(
+          next
+            ? tt('已开启主轨磁吸', 'Main track magnet enabled')
+            : tt('已切换为自由模式', 'Free placement mode enabled'),
+        );
+        break;
+      }
+      case 'toggleLinkage':
+        void runUiTool('edit_timeline_ops', {
+          action: 'set_interaction',
+          linkage: !(activeTimeline.interaction?.linkage !== false),
+        });
+        break;
+      case 'previewAxis': {
+        const next = !readInteractionPreviewAxis(activeTimeline);
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(`zrjd.tl.${activeTimeline.id}.previewAxis`, next ? '1' : '0');
+          }
+        } catch {
+          // ignore
+        }
+        if (!next) setHoverPreviewFrame(null);
+        void runUiTool('edit_timeline_ops', {
+          action: 'set_interaction',
+          previewAxis: next,
+        });
+        showToast(
+          next
+            ? tt('已开启预览轴悬停预览', 'Preview axis enabled')
+            : tt('已关闭预览轴', 'Preview axis disabled'),
+        );
+        break;
+      }
+      case 'cropMode': {
+        const next = !cropModeActive;
+        setCropModeActive(next);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('zrjd:toggle-crop-mode', { detail: { active: next } }));
+        }
+        showToast(
+          next
+            ? tt('已开启裁剪模式', 'Crop mode enabled')
+            : tt('已关闭裁剪模式', 'Crop mode disabled'),
+        );
+        break;
+      }
+      case 'group':
+        if (currentSelection.length >= 2) {
+          void runUiTool('edit_timeline_ops', {
+            action: 'group',
+            itemIds: currentSelection,
+          });
+        } else {
+          showToast(tt('请先框选至少 2 个片段后再成组', 'Select at least 2 clips to group'));
+        }
+        break;
+      case 'ungroup':
+        if (currentSelection.length > 0) {
+          void runUiTool('edit_timeline_ops', {
+            action: 'ungroup',
+            itemIds: currentSelection,
+          });
+        }
+        break;
+      case 'packCompound':
+        if (currentSelection.length > 0) {
+          void runUiTool('manage_timelines', {
+            action: 'pack_compound',
+            itemIds: currentSelection,
+            name: tt('复合片段', 'Compound Clip'),
+          });
+          handleSelectItemIds([]);
+        }
+        break;
+      case 'addMarker':
+        void runUiTool('manage_markers', {
+          action: 'create',
+          fromFrame: curFrame,
+          durationFrames: 0,
+          color: 'yellow',
+          note: tt('标记', 'Marker'),
+        });
+        break;
+      case 'addMarkerNote':
+        setMarkerNoteTriggerSeq((s) => s + 1);
+        break;
+      case 'copy':
+        handleCopyItems();
+        break;
+      case 'cut':
+        void handleCutItems();
+        break;
+      case 'paste':
+        void handlePasteItems();
+        break;
+      case 'pasteAttributes':
+        void handlePasteAttributes();
+        break;
+      case 'duplicate': {
+        const unlockedIds = expandAndFilterUnlocked();
+        if (unlockedIds.length === 1) {
+          void runUiTool('duplicate_item', { itemId: unlockedIds[0] });
+        } else if (unlockedIds.length > 1) {
+          const itemsToDup = unlockedIds
+            .map((id) => activeTimeline.items[id])
+            .filter((it): it is TimelineItem => Boolean(it));
+          if (itemsToDup.length > 0) {
+            const minStart = Math.min(...itemsToDup.map((it) => it.startFrame));
+            const maxEnd = Math.max(
+              ...itemsToDup.map((it) => it.startFrame + it.durationInFrames),
+            );
+            const spanDuration = Math.max(1, maxEnd - minStart);
+
+            const itemsByTrack = new Map<TrackId, TimelineItem[]>();
+            const trackMaxEnd = new Map<TrackId, number>();
+            for (const existing of Object.values(activeTimeline.items)) {
+              const arr = itemsByTrack.get(existing.track) ?? [];
+              arr.push(existing);
+              itemsByTrack.set(existing.track, arr);
+              const end = existing.startFrame + existing.durationInFrames;
+              const prevEnd = trackMaxEnd.get(existing.track) ?? 0;
+              if (end > prevEnd) trackMaxEnd.set(existing.track, end);
+            }
+
+            let shift = spanDuration;
+            const hasOverlapAtShift = (delta: number): boolean => {
+              for (const it of itemsToDup) {
+                const s = it.startFrame + delta;
+                const e = s + it.durationInFrames;
+                for (const existing of itemsByTrack.get(it.track) ?? []) {
+                  const es = existing.startFrame;
+                  const ee = es + existing.durationInFrames;
+                  if (s < ee && e > es) return true;
+                }
+              }
+              return false;
+            };
+            if (hasOverlapAtShift(shift)) {
+              const involvedMaxEnd = Math.max(
+                ...itemsToDup.map((it) => trackMaxEnd.get(it.track) ?? 0),
+              );
+              shift = Math.max(spanDuration, involvedMaxEnd - minStart);
+            }
+
+            const adds = itemsToDup.map((it) =>
+              buildClonedAddPayload(it, {
+                track: it.track,
+                startFrame: it.startFrame + shift,
+              }),
+            );
+            if (adds.length > 0) {
+              void runUiTool('edit_item', { adds });
+            }
+          }
+        }
+        break;
+      }
+      case 'saveVersion':
+        setShowVersions(true);
+        break;
+    }
+  };
+
+  keyupHandlerRef.current = (e: KeyboardEvent) => {
+    const isAnyModalOpen =
+      showExport ||
+      showShortcuts ||
+      showVersions ||
+      showMcpGuide ||
+      showSettings ||
+      showTranscriptWorkspace ||
+      showSceneDetect ||
+      pasteAttrsModalState !== null ||
+      (typeof document !== 'undefined' &&
+        (Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')) ||
+          Boolean(document.querySelector('[data-inline-text-editor="true"]'))));
+    if (!activeProject || !activeTimeline || isAnyModalOpen) return;
+    if (e.code === 'Space' && spacePlayPendingRef.current) {
+      const shouldToggle = !spacePanUsedRef.current;
+      spacePlayPendingRef.current = false;
+      spacePanUsedRef.current = false;
+      if (shouldToggle) {
+        if (shuttleSpeedRef.current !== 0) {
           setShuttleSpeed(0);
+          setIsPlaying(false);
+        } else {
+          if (!isPlaying && playheadFrameRef.current >= Math.max(0, totalFrames - 1) && totalFrames > 1) {
+            seekToFrame(0);
+          }
           setIsPlaying((p) => !p);
         }
       }
-    };
+    }
+  };
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => keydownHandlerRef.current(e);
+    const onKeyUp = (e: KeyboardEvent) => keyupHandlerRef.current(e);
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('keyup', onKeyUp, true);
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp, true);
     };
-  }, [
-    activeProject,
-    activeTimeline,
-    showExport,
-    showShortcuts,
-    showVersions,
-    showMcpGuide,
-    showSettings,
-    showTranscriptWorkspace,
-    showSceneDetect,
-    pasteAttrsModalState,
-    keymap,
-    totalFrames,
-    selectedItemId,
-    selectedIds,
-    selectedCueId,
-    selectedSubTarget,
-    deleteCurrentSelection,
-    playheadFrame,
-    externalLocked,
-    seekToFrame,
-    runUiTool,
-    handleSelectItemIds,
-    handleCopyItems,
-    handleCutItems,
-    handlePasteItems,
-    handlePasteAttributes,
-    readInteractionMainMagnet,
-    readInteractionPreviewAxis,
-    selectedTrackId,
-    cropModeActive,
-    groupByItemId,
-    showToast,
-    tt,
-  ]);
+  }, []);
 
   const handleWindowControl = (action: 'minimize' | 'maximize' | 'close') => {
-    void window.zrjdApi.windowControl(action);
+    void window.zrjdApi
+      .windowControl(action)
+      .then((res) => {
+        if (action === 'maximize' && typeof res === 'boolean') {
+          setIsWindowMaximized(res);
+        }
+      })
+      .catch(() => {});
   };
 
   const handleHideToBackground = useCallback(() => {
@@ -2504,6 +2726,35 @@ export function App() {
       </div>
     ) : null;
 
+  const libraryWatchProps: LibraryPanelWatchProps = useMemo(
+    () => ({
+      watchRules,
+      onUpdateWatchRules: handleUpdateWatchRules,
+      onReplaceClipInPlace: handleReplaceClipInPlace,
+    }),
+    [watchRules, handleUpdateWatchRules, handleReplaceClipInPlace],
+  );
+
+  const transcriptCutProps: TranscriptScriptCutProps = useMemo(
+    () => ({
+      onApplyScriptRoughCut: handleApplyScriptRoughCut,
+    }),
+    [handleApplyScriptRoughCut],
+  );
+
+  const selectedHasKeyframes = useMemo(() => {
+    const items = selectedItems.length > 0 ? selectedItems : selectedItem ? [selectedItem] : [];
+    return items.some((it) => Boolean(it.keyframes && Object.keys(it.keyframes).length > 0));
+  }, [selectedItems, selectedItem]);
+
+  const inspectorPlayheadRef = useRef(0);
+  const inspectorLivePlayhead =
+    !isPlaying || selectedHasKeyframes || selectedItem?.kind === 'captions' || selectedCueId !== null;
+  if (inspectorLivePlayhead) {
+    inspectorPlayheadRef.current = playheadFrame;
+  }
+  const inspectorPlayheadFrame = inspectorLivePlayhead ? playheadFrame : inspectorPlayheadRef.current;
+
   if (!activeProject || !activeTimeline) {
     return (
       <>
@@ -2523,69 +2774,134 @@ export function App() {
             await openProjectById(created.id, false);
           }}
           onDuplicateProject={async (id) => {
-            await window.zrjdApi.duplicateProject(id);
-            await refreshProjects();
+            try {
+              await window.zrjdApi.duplicateProject(id);
+              await refreshProjects();
+              showToast(tt('已创建作品副本', 'Project duplicated'));
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
           }}
           onDeleteProject={async (id, permanent) => {
-            await window.zrjdApi.deleteProject(id, { permanent });
-            await refreshProjects();
+            try {
+              await window.zrjdApi.deleteProject(id, { permanent });
+              await refreshProjects();
+              showToast(
+                permanent
+                  ? tt('已彻底删除作品', 'Project permanently deleted')
+                  : tt('已移入回收站', 'Moved to Trash'),
+              );
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
           }}
           onRestoreProject={async (id) => {
-            await window.zrjdApi.restoreProject(id);
-            await refreshProjects();
+            try {
+              await window.zrjdApi.restoreProject(id);
+              await refreshProjects();
+              showToast(tt('已从回收站恢复', 'Project restored'));
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onRenameProject={async (id, name) => {
+            try {
+              await window.zrjdApi.renameProject(id, name);
+              await refreshProjects();
+              showToast(tt('已重命名作品', 'Project renamed'));
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
           }}
           onOpenMcpGuide={() => setShowMcpGuide(true)}
           onOpenSettings={() => openSettingsAt('appearance')}
           onOpenUpdates={() => openSettingsAt('updates')}
+          isMaximized={isWindowMaximized}
           onWindowControl={handleWindowControl}
         />
-        <McpGuideModal
-          open={showMcpGuide}
-          onClose={() => setShowMcpGuide(false)}
-          onToast={showToast}
-        />
-        <SettingsModal
-          open={showSettings}
-          initialTab={settingsInitialTab}
-          initialUpdateInfo={availableUpdate}
-          onUpdateInfoChange={setAvailableUpdate}
-          onClose={() => {
-            setShowSettings(false);
-            void refreshImportedFonts();
-            void window.zrjdApi
-              .getAppSettings?.()
-              .then((cfg) => {
-                if (!cfg) return;
-                if (cfg.previewQualityMode === 'original' || cfg.previewQualityMode === 'smooth') {
-                  setPreviewQualityMode(cfg.previewQualityMode);
-                }
-                if (cfg.proxyResolution === '540p' || cfg.proxyResolution === '720p') {
-                  setProxyResolution(cfg.proxyResolution);
-                }
-                if (typeof cfg.autoAsrOnImport === 'boolean') setAutoAsrOnImport(cfg.autoAsrOnImport);
-              })
-              .catch(() => {});
-          }}
-          onOpenShortcuts={() => setShowShortcuts(true)}
-          onOpenMcpGuide={() => setShowMcpGuide(true)}
-          onToast={showToast}
-        />
+        <Suspense fallback={null}>
+          {showMcpGuide && (
+            <McpGuideModal
+              open={showMcpGuide}
+              onClose={() => setShowMcpGuide(false)}
+              onToast={showToast}
+            />
+          )}
+          {showShortcuts && (
+            <ShortcutsModal open={showShortcuts} onClose={() => setShowShortcuts(false)} />
+          )}
+          {showSettings && (
+            <SettingsModal
+              open={showSettings}
+              initialTab={settingsInitialTab}
+              initialUpdateInfo={availableUpdate}
+              onUpdateInfoChange={setAvailableUpdate}
+              onClose={() => {
+                setShowSettings(false);
+                void refreshImportedFonts();
+                void window.zrjdApi
+                  .getAppSettings?.()
+                  .then((cfg) => {
+                    if (!cfg) return;
+                    if (cfg.previewQualityMode === 'original' || cfg.previewQualityMode === 'smooth') {
+                      setPreviewQualityMode(cfg.previewQualityMode);
+                    }
+                    if (cfg.proxyResolution === '540p' || cfg.proxyResolution === '720p') {
+                      setProxyResolution(cfg.proxyResolution);
+                    }
+                    if (typeof cfg.autoAsrOnImport === 'boolean') setAutoAsrOnImport(cfg.autoAsrOnImport);
+                  })
+                  .catch(() => {});
+              }}
+              onOpenShortcuts={() => setShowShortcuts(true)}
+              onOpenMcpGuide={() => setShowMcpGuide(true)}
+              onToast={showToast}
+            />
+          )}
+        </Suspense>
         <WindowCloseConfirmDialog onHideToBackground={handleHideToBackground} />
-        {updateBannerEl}
-        {toast && <div className="zrjd-toast">{toast}</div>}
+        {(updateBannerEl || toast) && (
+          <div className="zrjd-toast-stack">
+            {updateBannerEl}
+            {toast && <div className="zrjd-toast">{toast}</div>}
+          </div>
+        )}
       </>
     );
   }
 
-  const libraryWatchProps: LibraryPanelWatchProps = {
-    watchRules,
-    onUpdateWatchRules: handleUpdateWatchRules,
-    onReplaceClipInPlace: handleReplaceClipInPlace,
-  };
+  const MIN_LEFT_W = 260;
+  const MAX_LEFT_W = 560;
+  const NARROW_LEFT_MAX = 340;
+  const MIN_RIGHT_W = 280;
+  const MAX_RIGHT_W = 520;
+  const MIN_PREVIEW_W = 360;
 
-  const transcriptCutProps: TranscriptScriptCutProps = {
-    onApplyScriptRoughCut: handleApplyScriptRoughCut,
-  };
+  let effectiveLeftW = Math.min(MAX_LEFT_W, Math.max(MIN_LEFT_W, leftPanelWidth));
+  let effectiveRightW = Math.min(MAX_RIGHT_W, Math.max(MIN_RIGHT_W, rightPanelWidth));
+  let effectiveLeftMax = MAX_LEFT_W;
+  let effectiveRightMax = MAX_RIGHT_W;
+
+  if (isNarrowViewport) {
+    effectiveLeftMax = Math.max(MIN_LEFT_W, Math.min(NARROW_LEFT_MAX, viewportWidth - 320));
+    effectiveLeftW = Math.min(effectiveLeftMax, effectiveLeftW);
+  } else {
+    const availForSides = Math.max(MIN_LEFT_W + MIN_RIGHT_W, viewportWidth - MIN_PREVIEW_W);
+    if (effectiveLeftW + effectiveRightW > availForSides) {
+      const excess = effectiveLeftW + effectiveRightW - availForSides;
+      const leftShrinkable = Math.max(0, effectiveLeftW - MIN_LEFT_W);
+      const rightShrinkable = Math.max(0, effectiveRightW - MIN_RIGHT_W);
+      const totalShrinkable = leftShrinkable + rightShrinkable;
+      if (totalShrinkable > 0) {
+        const leftCut = Math.min(leftShrinkable, Math.round((excess * leftShrinkable) / totalShrinkable));
+        const rightCut = Math.min(rightShrinkable, excess - leftCut);
+        effectiveLeftW -= leftCut;
+        effectiveRightW -= rightCut;
+      }
+    }
+    effectiveLeftMax = Math.max(MIN_LEFT_W, Math.min(MAX_LEFT_W, viewportWidth - effectiveRightW - MIN_PREVIEW_W));
+    effectiveRightMax = Math.max(MIN_RIGHT_W, Math.min(MAX_RIGHT_W, viewportWidth - effectiveLeftW - MIN_PREVIEW_W));
+  }
 
   return (
     <div className={`zrjd-editor-shell zrjd-platform-${runtimeConfig?.platform ?? 'win32'}`}>
@@ -2615,6 +2931,7 @@ export function App() {
           setSelectedItemId(null);
           setSelectedCueId(null);
           setSelectedSubTarget(null);
+          setHistoryStats({ undoDepth: 0, redoDepth: 0 });
           setActiveProject(null);
           void refreshProjects();
         }}
@@ -2627,8 +2944,31 @@ export function App() {
           setSelectedCueId(null);
           handleSelectItemIds([]);
         }}
-        onUndo={() => void runUiTool('undo_last_change', {})}
-        onRedo={() => void runUiTool('redo_last_change', {})}
+        canUndo={historyStats.undoDepth > 0}
+        canRedo={historyStats.redoDepth > 0}
+        onUndo={() => {
+          if (historyStats.undoDepth <= 0) {
+            showToast(tt('没有可撤销的操作', 'Nothing to undo'));
+            return;
+          }
+          void runUiTool('undo_last_change', {});
+        }}
+        onRedo={() => {
+          if (historyStats.redoDepth <= 0) {
+            showToast(tt('没有可重做的操作', 'Nothing to redo'));
+            return;
+          }
+          void runUiTool('redo_last_change', {});
+        }}
+        onRenameProject={async (name) => {
+          try {
+            await window.zrjdApi.renameProject(activeProject.id, name);
+            await openProjectById(activeProject.id, true);
+            showToast(tt('已重命名作品', 'Project renamed'));
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err));
+          }
+        }}
         onRecoverLock={() => void runUiTool('recover_edit_session', { force: true })}
         onOpenExport={() => {
           setIsPlaying(false);
@@ -2643,6 +2983,7 @@ export function App() {
         availableUpdate={availableUpdate}
         onOpenTranscriptWorkspace={() => setShowTranscriptWorkspace(true)}
         onOpenSceneDetect={() => setShowSceneDetect(true)}
+        isMaximized={isWindowMaximized}
         onWindowControl={handleWindowControl}
       />
 
@@ -2669,17 +3010,17 @@ export function App() {
         data-narrow-workspace={isNarrowViewport ? 'true' : 'false'}
         style={{
           gridTemplateColumns: isNarrowViewport
-            ? `${Math.min(340, Math.max(260, leftPanelWidth))}px 1fr`
-            : `${leftPanelWidth}px 1fr ${rightPanelWidth}px`,
+            ? `${effectiveLeftW}px 1fr`
+            : `${effectiveLeftW}px 1fr ${effectiveRightW}px`,
         }}
       >
         <PanelResizer
           direction="horizontal"
-          value={leftPanelWidth}
-          min={260}
-          max={560}
+          value={effectiveLeftW}
+          min={MIN_LEFT_W}
+          max={effectiveLeftMax}
           label={tt('拖动调整左侧素材栏宽度', 'Drag to resize media library width')}
-          style={{ left: `${isNarrowViewport ? Math.min(340, Math.max(260, leftPanelWidth)) : leftPanelWidth}px` }}
+          style={{ left: `${effectiveLeftW}px` }}
           onChange={setLeftPanelWidth}
           onCommit={(v) => {
             try {
@@ -2701,11 +3042,11 @@ export function App() {
           <PanelResizer
             direction="horizontal"
             invert
-            value={rightPanelWidth}
-            min={280}
-            max={520}
+            value={effectiveRightW}
+            min={MIN_RIGHT_W}
+            max={effectiveRightMax}
             label={tt('拖动调整右侧属性栏宽度', 'Drag to resize inspector width')}
-            style={{ right: `${rightPanelWidth}px`, left: 'auto' }}
+            style={{ right: `${effectiveRightW}px`, left: 'auto' }}
             onChange={setRightPanelWidth}
             onCommit={(v) => {
               try {
@@ -2728,7 +3069,10 @@ export function App() {
           mediaPool={activeProject.media}
           timeline={activeTimeline}
           selectedItem={selectedItem}
-          playheadFrame={playheadFrame}
+          playheadFrame={libraryTab === 'captions' ? playheadFrame : 0}
+          playheadFrameRef={playheadFrameRef}
+          activeTab={libraryTab}
+          onTabChange={setLibraryTab}
           disabled={externalLocked}
           importing={isImportingMedia}
           projectId={activeProject.id}
@@ -2752,35 +3096,11 @@ export function App() {
                 if (activeProjectIdRef.current !== projId) return;
                 await openProjectById(projId, true);
                 if (activeProjectIdRef.current !== projId) return;
-                const wantAutoAsr =
-                  autoAsrOnImport ||
-                  (typeof localStorage !== 'undefined' &&
-                    localStorage.getItem('zrjd.autoAsrOnImport') === '1');
                 const importedList = Array.isArray(res.imported) ? res.imported : [];
-                if (wantAutoAsr && importedList.length > 0 && window.zrjdApi.discoverAsrEnvironment && window.zrjdApi.transcribeLocalAsr) {
-                  void (async () => {
-                    try {
-                      const env = await window.zrjdApi.discoverAsrEnvironment();
-                      if (!env?.ready || activeProjectIdRef.current !== projId) return;
-                      for (const entry of importedList) {
-                        if (activeProjectIdRef.current !== projId) return;
-                        const item = entry as { id?: string; kind?: string; src?: string; name?: string };
-                        if (!item?.src || (item.kind !== 'video' && item.kind !== 'audio')) continue;
-                        await window.zrjdApi.transcribeLocalAsr({
-                          projectId: projId,
-                          assetId: item.id,
-                          srcPath: item.src,
-                        });
-                      }
-                      if (activeProjectIdRef.current !== projId) return;
-                      await openProjectById(projId, true);
-                      if (activeProjectIdRef.current !== projId) return;
-                      showToast(tt('已完成新素材自动语音识别', 'Auto speech recognition completed for imported media'));
-                    } catch {
-                      // Background auto-ASR is optional and non-blocking
-                    }
-                  })();
-                }
+                triggerAutoAsrForAssets(
+                  projId,
+                  importedList as Array<{ id?: string; kind?: string; src?: string; name?: string }>,
+                );
               }
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err));
@@ -2802,7 +3122,51 @@ export function App() {
                 if (activeProjectIdRef.current !== projId) return;
                 await openProjectById(projId, true);
                 if (activeProjectIdRef.current !== projId) return;
+                const importedList = Array.isArray(res.imported) ? res.imported : [];
                 showToast(tt('已从文件夹导入素材', 'Imported media from folder'));
+                triggerAutoAsrForAssets(
+                  projId,
+                  importedList as Array<{ id?: string; kind?: string; src?: string; name?: string }>,
+                );
+              }
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            } finally {
+              isImportingMediaRef.current = false;
+              setIsImportingMedia(false);
+              endRendererBusy();
+            }
+          }}
+          onImportDroppedPaths={async (paths: string[]) => {
+            if (isImportingMediaRef.current || paths.length === 0) return;
+            const projId = activeProject.id;
+            isImportingMediaRef.current = true;
+            setIsImportingMedia(true);
+            beginRendererBusy();
+            try {
+              const res = await window.zrjdApi.importAssetPaths?.(projId, paths);
+              if (!res) return;
+              if (activeProjectIdRef.current !== projId) return;
+              await openProjectById(projId, true);
+              if (activeProjectIdRef.current !== projId) return;
+              const importedList = Array.isArray(res.imported)
+                ? (res.imported as Array<{ id?: string; kind?: string; src?: string; name?: string }>)
+                : [];
+              const skippedCount = typeof res.skippedCount === 'number' ? res.skippedCount : 0;
+              if (importedList.length > 0) {
+                showToast(
+                  skippedCount > 0
+                    ? tt('已拖入导入 {n} 个素材（跳过 {s} 个不支持的文件）', 'Imported {n} dropped asset(s) ({s} unsupported skipped)', {
+                        n: importedList.length,
+                        s: skippedCount,
+                      })
+                    : tt('已拖入导入 {n} 个素材', 'Imported {n} dropped asset(s)', {
+                        n: importedList.length,
+                      }),
+                );
+                triggerAutoAsrForAssets(projId, importedList);
+              } else if (skippedCount > 0) {
+                showToast(tt('未检测到可导入的音视频或图片文件', 'No supported video, audio, or image files found'));
               }
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err));
@@ -2847,6 +3211,16 @@ export function App() {
               );
               return;
             }
+            const targetItem = activeTimeline.items[targetId];
+            if (targetItem?.kind === 'audio') {
+              showToast(
+                tt(
+                  '音频片段不支持画面特效，请选中视频或图片片段',
+                  'Audio clips do not support visual effects; select a video or image clip',
+                ),
+              );
+              return;
+            }
             const res = (await runUiToolWithResult('manage_effects', {
               action: 'add',
               targetItemId: targetId,
@@ -2862,15 +3236,55 @@ export function App() {
             }
           }}
           onApplyTransition={async (transitionType: string) => {
-            if (!selectedItem) return;
+            if (!selectedItem) {
+              showToast(
+                tt(
+                  '请先在时间轴选中一个片段，再添加转场',
+                  'Select a clip on the timeline first to add a transition',
+                ),
+              );
+              return;
+            }
+            const isAudioTr = transitionType === 'audio-cross-fade';
+            if (isAudioTr && selectedItem.kind !== 'audio') {
+              showToast(
+                tt(
+                  '「声音淡入淡出」仅适用于音频片段',
+                  'Audio Crossfade only applies to audio clips',
+                ),
+              );
+              return;
+            }
+            if (!isAudioTr && selectedItem.kind === 'audio') {
+              showToast(
+                tt(
+                  '音频片段仅支持「声音淡入淡出」过渡',
+                  'Audio clips only support Audio Crossfade transitions',
+                ),
+              );
+              return;
+            }
             const trackOrder = activeTimeline.itemOrderByTrack[selectedItem.track] ?? [];
             const idx = trackOrder.indexOf(selectedItem.id);
             const nextId = idx >= 0 && idx + 1 < trackOrder.length ? trackOrder[idx + 1] : undefined;
-            if (!nextId) {
+            const nextItem = nextId ? activeTimeline.items[nextId] : undefined;
+            if (!nextItem) {
               showToast(
                 tt(
                   '当前片段右侧没有紧挨着的片段，暂时无法添加转场。',
                   'No adjacent clip to the right on this track to add a transition.',
+                ),
+              );
+              return;
+            }
+            const gap = Math.abs(
+              selectedItem.startFrame + selectedItem.durationInFrames - nextItem.startFrame,
+            );
+            if (gap > 2) {
+              showToast(
+                tt(
+                  '当前片段与右侧片段之间有空隙，请先紧贴后再添加转场。',
+                  'Close the gap between this clip and the next clip before adding a transition.',
                 ),
               );
               return;
@@ -2881,20 +3295,21 @@ export function App() {
                   type: 'transition',
                   transitionType,
                   outgoingItemId: selectedItem.id,
-                  incomingItemId: nextId,
+                  incomingItemId: nextItem.id,
                   durationInFrames: 15,
                 },
               ],
             });
           }}
           onAddAuthoredItem={async (entry) => {
+            setSourcePreviewAssetId(null);
             await runUiTool('edit_item', { adds: [entry] });
           }}
           onUpdateTextProps={async (itemId, propsPatch) => {
             await runUiTool('update_item_props', { itemId, props: propsPatch });
           }}
           onUpdateCaptions={async (args) => {
-            await runUiTool('edit_captions', args);
+            return Boolean(await runUiToolWithResult('edit_captions', args));
           }}
           onOpenTranscriptWorkspace={() => setShowTranscriptWorkspace(true)}
           onSeekFrame={seekToFrame}
@@ -2908,6 +3323,7 @@ export function App() {
           sourcePreviewAsset={
             sourcePreviewAssetId ? activeProject.media[sourcePreviewAssetId] ?? null : null
           }
+          onCloseSourcePreview={() => setSourcePreviewAssetId(null)}
           project={activeProject}
           timeline={activeTimeline}
           playheadFrame={hoverPreviewFrame !== null && !isPlaying ? hoverPreviewFrame : playheadFrame}
@@ -2945,6 +3361,15 @@ export function App() {
           onApplyEffect={async (assetId: string, explicitItemId?: string) => {
             const targetId = explicitItemId ?? selectedItem?.id;
             if (!targetId) return;
+            if (activeTimeline.items[targetId]?.kind === 'audio') {
+              showToast(
+                tt(
+                  '音频片段不支持画面特效，请选中视频或图片片段',
+                  'Audio clips do not support visual effects; select a video or image clip',
+                ),
+              );
+              return;
+            }
             const res = (await runUiToolWithResult('manage_effects', {
               action: 'add',
               targetItemId: targetId,
@@ -2986,7 +3411,7 @@ export function App() {
           }}
           onShuttleForward={() => {
             const cur = shuttleSpeedRef.current;
-            const next = cur <= 0 ? 1 : cur === 1 ? 2 : 4;
+            const next = cur === 0 && isPlaying ? 2 : cur <= 0 ? 1 : cur === 1 ? 2 : 4;
             setIsPlaying(next === 1);
             setShuttleSpeed(next);
           }}
@@ -3066,26 +3491,50 @@ export function App() {
           timeline={activeTimeline}
           selectedItem={selectedItem}
           selectedItems={selectedItems}
-          playheadFrame={playheadFrame}
+          playheadFrame={inspectorPlayheadFrame}
+          getPlayheadFrame={() => playheadFrameRef.current}
           disabled={externalLocked}
           decodeBaseUrl={runtimeConfig?.decodeBaseUrl}
           decodeToken={runtimeConfig?.decodeToken}
           onSeekFrame={seekToFrame}
           onUpdateItem={async (itemId, patch) => {
-            await runUiTool('edit_item', { updates: [{ itemId, ...patch }] });
+            const update = { itemId, ...patch };
+            const coalesceKey = deriveInspectorItemCoalesceKey([update]);
+            await runUiTool('edit_item', {
+              updates: [update],
+              ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
+            });
           }}
           onUpdateItemsBatch={async (updates) => {
-            await runUiTool('edit_item', { updates });
+            const coalesceKey = deriveInspectorItemCoalesceKey(updates);
+            await runUiTool('edit_item', {
+              updates,
+              ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
+            });
           }}
           onUpdateItemProps={async (itemId, propsPatch) => {
-            await runUiTool('update_item_props', { itemId, props: propsPatch });
+            const propKeys = Object.keys(propsPatch).sort();
+            const isAllBool = propKeys.every((k) => typeof propsPatch[k] === 'boolean');
+            const coalesceKey =
+              propKeys.length > 0 && !isAllBool
+                ? `ui:props:${itemId}:${propKeys.join(',')}`
+                : undefined;
+            await runUiTool('update_item_props', {
+              itemId,
+              props: propsPatch,
+              ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
+            });
           }}
           onUpdateEffect={async (itemId, effectId, overrides) => {
+            const fxKeys = Object.keys(overrides).sort();
+            const coalesceKey =
+              fxKeys.length > 0 ? `ui:fx:${itemId}:${effectId}:${fxKeys.join(',')}` : undefined;
             await runUiTool('manage_effects', {
               action: 'update',
               targetItemId: itemId,
               effectId,
               propertyOverrides: overrides,
+              ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
             });
           }}
           onRemoveEffect={async (itemId, effectId) => {
@@ -3113,7 +3562,7 @@ export function App() {
           onSelectCue={handleSelectCue}
           isPlaying={isPlaying}
           onUpdateCaptions={async (args) => {
-            await runUiTool('edit_captions', args);
+            return Boolean(await runUiToolWithResult('edit_captions', args));
           }}
           onOpenTranscriptWorkspace={() => setShowTranscriptWorkspace(true)}
           onSetZoom={async (itemId, zoom) => {
@@ -3135,6 +3584,30 @@ export function App() {
             }
           }}
           onApplyTransition={async (outgoingItemId, incomingItemId, transitionType, durationInFrames) => {
+            const outItem = activeTimeline.items[outgoingItemId];
+            const inItem = activeTimeline.items[incomingItemId];
+            if (!outItem || !inItem) return;
+            const isAudioTr = transitionType === 'audio-cross-fade';
+            if (isAudioTr && (outItem.kind !== 'audio' || inItem.kind !== 'audio')) {
+              showToast(tt('「声音淡入淡出」仅适用于音频片段', 'Audio Crossfade only applies to audio clips'));
+              return;
+            }
+            if (!isAudioTr && (outItem.kind === 'audio' || inItem.kind === 'audio')) {
+              showToast(tt('音频片段仅支持「声音淡入淡出」过渡', 'Audio clips only support Audio Crossfade transitions'));
+              return;
+            }
+            if (
+              outItem.track !== inItem.track ||
+              Math.abs(outItem.startFrame + outItem.durationInFrames - inItem.startFrame) > 2
+            ) {
+              showToast(
+                tt(
+                  '只有同一轨道上紧邻的片段之间才能添加转场',
+                  'Transitions can only be added between adjacent clips on the same track',
+                ),
+              );
+              return;
+            }
             await runUiTool('edit_item', {
               adds: [
                 {
@@ -3167,7 +3640,14 @@ export function App() {
             await runUiTool('set_aspect_ratio', { ratio, fit });
           }}
           onUpdateWatermark={async (patch) => {
-            await runUiTool('update_watermark', patch);
+            const wmKeys = Object.keys(patch).sort();
+            const isAllBool = wmKeys.every((k) => typeof patch[k] === 'boolean');
+            const coalesceKey =
+              wmKeys.length > 0 && !isAllBool ? `ui:wm:${wmKeys.join(',')}` : undefined;
+            await runUiTool('update_watermark', {
+              ...patch,
+              ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
+            });
           }}
           onApplyTrackBackgroundFill={async (trackId, patch) => {
             const targets = Object.values(activeTimeline.items).filter(
@@ -3186,6 +3666,7 @@ export function App() {
             );
           }}
           onToast={showToast}
+          onOpenEffectsLibrary={() => setLibraryTab('fx')}
           drawerMode={isNarrowViewport}
           drawerOpen={!isNarrowViewport || inspectorDrawerOpen}
           onCloseDrawer={() => setInspectorDrawerOpen(false)}
@@ -3261,6 +3742,15 @@ export function App() {
         onApplyEffect={async (assetId: string, explicitItemId?: string) => {
           const targetId = explicitItemId ?? selectedItem?.id;
           if (!targetId) return;
+          if (activeTimeline.items[targetId]?.kind === 'audio') {
+            showToast(
+              tt(
+                '音频片段不支持画面特效，请选中视频或图片片段',
+                'Audio clips do not support visual effects; select a video or image clip',
+              ),
+            );
+            return;
+          }
           const res = (await runUiToolWithResult('manage_effects', {
             action: 'add',
             targetItemId: targetId,
@@ -3364,7 +3854,8 @@ export function App() {
         onAddAssetToTrack={async (assetId, trackId, startFrame, opts) => {
           if (externalLocked) return;
           const asset = activeProject.media[assetId];
-          const kind: 'video' | 'audio' = asset?.kind === 'audio' ? 'audio' : 'video';
+          const kind: 'video' | 'audio' =
+            asset?.kind === 'audio' || assetId.startsWith('library:sound:') ? 'audio' : 'video';
           if (
             trackId &&
             activeTimeline.tracks[trackId] &&
@@ -3440,6 +3931,51 @@ export function App() {
             ...(colPlan.deletes.length > 0 ? { deletes: colPlan.deletes } : {}),
           });
         }}
+        onInsertAudioAtTrack={async (trackId, startFrame) => {
+          if (externalLocked) return;
+          const projId = activeProject.id;
+          const selectedAsset = selectedLibraryAssetId ? activeProject.media[selectedLibraryAssetId] : undefined;
+          if (selectedAsset && selectedAsset.kind === 'audio') {
+            await runUiTool('edit_item', {
+              adds: [{ type: 'audio', assetId: selectedAsset.id, track: trackId, startFrame }],
+            });
+            return;
+          }
+          if (isImportingMediaRef.current) return;
+          isImportingMediaRef.current = true;
+          setIsImportingMedia(true);
+          beginRendererBusy();
+          try {
+            const res = await window.zrjdApi.importFilesDialog(projId, {
+              allowMultiple: false,
+              filters: [
+                {
+                  name: tt('音频文件', 'Audio Files'),
+                  extensions: ['mp3', 'wav', 'aac', 'm4a', 'flac', 'ogg', 'opus'],
+                },
+              ],
+            });
+            if (res.canceled || activeProjectIdRef.current !== projId) return;
+            await openProjectById(projId, true);
+            if (activeProjectIdRef.current !== projId) return;
+            const importedList = Array.isArray(res.imported)
+              ? (res.imported as Array<{ id?: string; kind?: string; src?: string; name?: string }>)
+              : [];
+            const firstAudio = importedList.find((it) => it?.id && it.kind === 'audio') ?? importedList[0];
+            if (firstAudio?.id) {
+              await runUiTool('edit_item', {
+                adds: [{ type: 'audio', assetId: firstAudio.id, track: trackId, startFrame }],
+              });
+              triggerAutoAsrForAssets(projId, importedList);
+            }
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err));
+          } finally {
+            isImportingMediaRef.current = false;
+            setIsImportingMedia(false);
+            endRendererBusy();
+          }
+        }}
         canPaste={clipboardCount > 0}
         canPasteFx={hasFxClipboard}
         onCopy={handleCopyItems}
@@ -3465,114 +4001,131 @@ export function App() {
         }}
       />
 
-      {showShortcuts && (
-        <ShortcutsModal open={showShortcuts} onClose={() => setShowShortcuts(false)} />
-      )}
+      <Suspense fallback={null}>
+        {showShortcuts && (
+          <ShortcutsModal open={showShortcuts} onClose={() => setShowShortcuts(false)} />
+        )}
 
-      {showExport && (
-        <ExportModal
-          project={activeProject}
-          timeline={activeTimeline}
-          hwPolicy={hwPolicy}
-          selectedItemId={selectedItemId}
-          onClose={() => setShowExport(false)}
-        />
-      )}
+        {showExport && (
+          <ExportModal
+            project={activeProject}
+            timeline={activeTimeline}
+            hwPolicy={hwPolicy}
+            selectedItemId={selectedItemId}
+            onClose={() => setShowExport(false)}
+          />
+        )}
 
-      <TranscriptWorkspace
-        open={showTranscriptWorkspace}
-        project={activeProject}
-        timeline={activeTimeline}
-        selectedItem={selectedItem}
-        onRunTool={runUiToolWithResult}
-        onClose={() => setShowTranscriptWorkspace(false)}
-        onToast={showToast}
-        onSeekFrame={seekToFrame}
-        {...(transcriptCutProps as unknown as Partial<ComponentProps<typeof TranscriptWorkspace>>)}
-      />
+        {showTranscriptWorkspace && (
+          <TranscriptWorkspace
+            open={showTranscriptWorkspace}
+            project={activeProject}
+            timeline={activeTimeline}
+            selectedItem={selectedItem}
+            onRunTool={runUiToolWithResult}
+            onClose={() => setShowTranscriptWorkspace(false)}
+            onToast={showToast}
+            onSeekFrame={seekToFrame}
+            {...(transcriptCutProps as unknown as Partial<ComponentProps<typeof TranscriptWorkspace>>)}
+          />
+        )}
 
-      <PasteAttributesModal
-        open={pasteAttrsModalState !== null}
-        availableMask={availablePasteMask}
-        targetCount={pasteAttrsModalState?.targetItemIds.length ?? 0}
-        onConfirm={applySelectivePasteAttributes}
-        onClose={() => setPasteAttrsModalState(null)}
-      />
+        {pasteAttrsModalState !== null && (
+          <PasteAttributesModal
+            open={pasteAttrsModalState !== null}
+            availableMask={availablePasteMask}
+            targetCount={pasteAttrsModalState?.targetItemIds.length ?? 0}
+            onConfirm={applySelectivePasteAttributes}
+            onClose={() => setPasteAttrsModalState(null)}
+          />
+        )}
 
-      <SceneDetectModal
-        open={showSceneDetect}
-        project={activeProject}
-        timeline={activeTimeline}
-        selectedItem={selectedItem}
-        onRunTool={runUiToolWithResult}
-        onClose={() => setShowSceneDetect(false)}
-        onToast={showToast}
-        onSeekFrame={seekToFrame}
-      />
+        {showSceneDetect && (
+          <SceneDetectModal
+            open={showSceneDetect}
+            project={activeProject}
+            timeline={activeTimeline}
+            selectedItem={selectedItem}
+            onRunTool={runUiToolWithResult}
+            onClose={() => setShowSceneDetect(false)}
+            onToast={showToast}
+            onSeekFrame={seekToFrame}
+          />
+        )}
 
-      <VersionHistoryModal
-        open={showVersions}
-        projectId={activeProject.id}
-        currentRevision={activeProject.revision}
-        onRestored={async () => {
-          await openProjectById(activeProject.id, true);
-        }}
-        onClose={() => setShowVersions(false)}
-        onToast={showToast}
-      />
+        {showVersions && (
+          <VersionHistoryModal
+            open={showVersions}
+            projectId={activeProject.id}
+            currentRevision={activeProject.revision}
+            onRestored={async () => {
+              await openProjectById(activeProject.id, true);
+            }}
+            onClose={() => setShowVersions(false)}
+            onToast={showToast}
+          />
+        )}
 
-      <McpGuideModal
-        open={showMcpGuide}
-        onClose={() => setShowMcpGuide(false)}
-        onToast={showToast}
-      />
+        {showMcpGuide && (
+          <McpGuideModal
+            open={showMcpGuide}
+            onClose={() => setShowMcpGuide(false)}
+            onToast={showToast}
+          />
+        )}
 
-      <SettingsModal
-        open={showSettings}
-        initialTab={settingsInitialTab}
-        initialUpdateInfo={availableUpdate}
-        onUpdateInfoChange={setAvailableUpdate}
-        projectId={activeProject.id}
-        onClose={() => {
-          setShowSettings(false);
-          void refreshImportedFonts();
-          void window.zrjdApi
-            .getAppSettings?.()
-            .then((cfg) => {
-              if (!cfg) return;
-              const nextQuality: PreviewQualityPref =
-                cfg.previewQualityMode === 'original' || cfg.previewQualityMode === 'smooth'
-                  ? cfg.previewQualityMode
-                  : previewQualityMode;
-              const nextResolution: ProxyResolutionPref =
-                cfg.proxyResolution === '540p' || cfg.proxyResolution === '720p'
-                  ? cfg.proxyResolution
-                  : proxyResolution;
-              const qualityChanged = nextQuality !== previewQualityMode;
-              const resolutionChanged = nextResolution !== proxyResolution;
-              if (cfg.previewQualityMode === 'original' || cfg.previewQualityMode === 'smooth') {
-                setPreviewQualityMode(nextQuality);
-              }
-              if (cfg.proxyResolution === '540p' || cfg.proxyResolution === '720p') {
-                setProxyResolution(nextResolution);
-              }
-              if (typeof cfg.autoAsrOnImport === 'boolean') setAutoAsrOnImport(cfg.autoAsrOnImport);
-              if ((qualityChanged || resolutionChanged) && nextQuality === 'smooth' && activeProject) {
-                enqueueProjectProxies(activeProject, nextQuality, nextResolution);
-              }
-            })
-            .catch(() => {});
-        }}
-        onOpenShortcuts={() => setShowShortcuts(true)}
-        onOpenMcpGuide={() => setShowMcpGuide(true)}
-        onToast={showToast}
-      />
+        {showSettings && (
+          <SettingsModal
+            open={showSettings}
+            initialTab={settingsInitialTab}
+            initialUpdateInfo={availableUpdate}
+            onUpdateInfoChange={setAvailableUpdate}
+            projectId={activeProject.id}
+            onClose={() => {
+              setShowSettings(false);
+              void refreshImportedFonts();
+              void window.zrjdApi
+                .getAppSettings?.()
+                .then((cfg) => {
+                  if (!cfg) return;
+                  const nextQuality: PreviewQualityPref =
+                    cfg.previewQualityMode === 'original' || cfg.previewQualityMode === 'smooth'
+                      ? cfg.previewQualityMode
+                      : previewQualityMode;
+                  const nextResolution: ProxyResolutionPref =
+                    cfg.proxyResolution === '540p' || cfg.proxyResolution === '720p'
+                      ? cfg.proxyResolution
+                      : proxyResolution;
+                  const qualityChanged = nextQuality !== previewQualityMode;
+                  const resolutionChanged = nextResolution !== proxyResolution;
+                  if (cfg.previewQualityMode === 'original' || cfg.previewQualityMode === 'smooth') {
+                    setPreviewQualityMode(nextQuality);
+                  }
+                  if (cfg.proxyResolution === '540p' || cfg.proxyResolution === '720p') {
+                    setProxyResolution(nextResolution);
+                  }
+                  if (typeof cfg.autoAsrOnImport === 'boolean') setAutoAsrOnImport(cfg.autoAsrOnImport);
+                  if ((qualityChanged || resolutionChanged) && nextQuality === 'smooth' && activeProject) {
+                    enqueueProjectProxies(activeProject, nextQuality, nextResolution);
+                  }
+                })
+                .catch(() => {});
+            }}
+            onOpenShortcuts={() => setShowShortcuts(true)}
+            onOpenMcpGuide={() => setShowMcpGuide(true)}
+            onToast={showToast}
+          />
+        )}
+      </Suspense>
 
       <WindowCloseConfirmDialog onHideToBackground={handleHideToBackground} />
 
-      {updateBannerEl}
-
-      {toast && <div className="zrjd-toast">{toast}</div>}
+      {(updateBannerEl || toast) && (
+        <div className="zrjd-toast-stack">
+          {updateBannerEl}
+          {toast && <div className="zrjd-toast">{toast}</div>}
+        </div>
+      )}
     </div>
   );
 }

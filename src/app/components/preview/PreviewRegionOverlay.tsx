@@ -136,6 +136,7 @@ export interface PreviewRegionOverlayProps {
   timeline: TimelineDoc;
   playheadFrame: number;
   isPlaying: boolean;
+  cropMode?: boolean;
   selectedItemId: string | null;
   selectedSubTarget?: ActiveSubSelection | null;
   onSelectSubTarget?: (target: ActiveSubSelection | null) => void;
@@ -367,6 +368,7 @@ export function PreviewRegionOverlay({
   timeline,
   playheadFrame,
   isPlaying,
+  cropMode = false,
   selectedItemId,
   selectedSubTarget,
   onSelectSubTarget,
@@ -384,7 +386,7 @@ export function PreviewRegionOverlay({
   const [dragHud, setDragHud] = useState<string | null>(null);
 
   const selectedItem = useMemo(() => {
-    if (isPlaying || !selectedItemId) return null;
+    if (isPlaying || cropMode || !selectedItemId) return null;
     const item = timeline.items[selectedItemId];
     if (!item || item.pictureDisabled === true) return null;
     if (timeline.tracks[item.track]?.hidden || timeline.tracks[item.track]?.locked) return null;
@@ -847,7 +849,7 @@ export function PreviewRegionOverlay({
     [onLiveOverrideChange, playheadFrame, timeline, tt],
   );
 
-  if (isPlaying || !selectedItem || !activeTarget || !geometry) return null;
+  if (isPlaying || cropMode || !selectedItem || !activeTarget || !geometry) return null;
 
   const isBorderRadiusOnly = activeTarget.source === 'border-radius';
 
@@ -1012,10 +1014,13 @@ export function PreviewRegionOverlay({
             strokeDasharray={isRegionFocused ? undefined : '6 4'}
             vectorEffect="non-scaling-stroke"
             style={{
-              pointerEvents: disabled ? 'none' : 'all',
-              cursor: disabled ? 'default' : 'move',
+              pointerEvents: !disabled && isRegionFocused ? 'all' : 'none',
+              cursor: !disabled && isRegionFocused ? 'move' : 'default',
             }}
-            onPointerDown={(e) => startHandleDrag(e, 'move')}
+            onPointerDown={(e) => {
+              if (!isRegionFocused) return;
+              startHandleDrag(e, 'move');
+            }}
           />
         )}
 
@@ -1078,6 +1083,7 @@ export function PreviewRegionOverlay({
       </svg>
 
       {!disabled &&
+        isRegionFocused &&
         !isBorderRadiusOnly &&
         HANDLE_LIST.map((h) => {
           const pt = geometry.handles[h];
@@ -1107,7 +1113,7 @@ export function PreviewRegionOverlay({
         })}
 
       {/* Feather Visual Drag Handle */}
-      {!disabled && activeTarget.supportsFeather && geometry.featherHandle && (
+      {!disabled && isRegionFocused && activeTarget.supportsFeather && geometry.featherHandle && (
         <button
           type="button"
           data-region-handle="feather"
@@ -1132,7 +1138,7 @@ export function PreviewRegionOverlay({
       )}
 
       {/* Corner Radius / Border Radius Visual Dot Handle */}
-      {!disabled && activeTarget.supportsCornerRadius && geometry.cornerRadiusHandle && (
+      {!disabled && isRegionFocused && activeTarget.supportsCornerRadius && geometry.cornerRadiusHandle && (
         <button
           type="button"
           data-region-handle="corner-radius"

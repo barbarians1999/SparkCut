@@ -271,6 +271,7 @@ export interface PreviewCanvasProps {
   onToast?: (msg: string) => void;
   /** 临时在预览框里展示的素材库原片（点时间轴后由外层清空） */
   sourcePreviewAsset?: MediaAsset | null;
+  onCloseSourcePreview?: () => void;
 }
 
 export function PreviewCanvas({
@@ -311,11 +312,13 @@ export function PreviewCanvas({
   onTrimToPlayhead,
   onToast,
   sourcePreviewAsset = null,
+  onCloseSourcePreview,
 }: PreviewCanvasProps) {
   const { tt } = useT();
   const paneRef = useRef<HTMLElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fallbackCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const compositorRef = useRef<UnifiedCompositor | null>(null);
   const texturesRef = useRef<BrowserLayerTextureProvider | null>(null);
   const videoPoolRef = useRef<RendererVideoPool | null>(null);
@@ -375,6 +378,8 @@ export function PreviewCanvas({
   const pendingRenderRef = useRef<{ project: ProjectDoc; timelineId: string; frame: number } | null>(null);
   const activeRenderTargetRef = useRef<{ project: ProjectDoc; timelineId: string; frame: number } | null>(null);
   const lastRenderedRef = useRef<{ project: ProjectDoc; timelineId: string; frame: number } | null>(null);
+  const lastTelemetryEmitMsRef = useRef(0);
+  const lastTelemetrySigRef = useRef('');
   const renderDoneWaitersRef = useRef<Array<() => void>>([]);
   const compositorReadyRef = useRef(false);
   compositorReadyRef.current = compositorReady;
@@ -396,6 +401,14 @@ export function PreviewCanvas({
     },
     [onSelectItem],
   );
+
+  const handleClearSubTarget = useCallback(() => {
+    onSelectSubTarget?.(null);
+  }, [onSelectSubTarget]);
+
+  const handlePausePlayback = useCallback(() => {
+    onPlayingChange(false);
+  }, [onPlayingChange]);
 
   const handleLiveOverrideChange = useCallback(
     (itemId: string, override: LiveItemOverride | null) => {
@@ -464,8 +477,8 @@ export function PreviewCanvas({
   }, [isPlaying]);
 
   useEffect(() => {
-    setInlineTarget(null);
-    setOverlapMenu(null);
+    setInlineTarget((prev) => (prev ? null : prev));
+    setOverlapMenu((prev) => (prev ? null : prev));
   }, [timeline.id, playheadFrame]);
 
   // Track Space key for Space+Drag canvas pan (ignoring editable inputs & inline text editing)
@@ -534,7 +547,9 @@ export function PreviewCanvas({
     const baseUrl = runtimeConfig?.decodeBaseUrl ?? '';
     const token = runtimeConfig?.decodeToken ?? '';
 
-    const compositor = createUnifiedCompositor();
+    const compositor = createUnifiedCompositor({
+      fallbackCanvas: fallbackCanvasRef.current ?? undefined,
+    });
     const textures = new BrowserLayerTextureProvider(timeline.fps, baseUrl, token);
     const videoPool = new RendererVideoPool('preview', baseUrl, token, effectiveQualityMode);
     const prefetchController = new PreviewPrefetchController({ videoPool });
@@ -633,6 +648,11 @@ export function PreviewCanvas({
     }
     if (canvas.width !== tl.width) canvas.width = tl.width;
     if (canvas.height !== tl.height) canvas.height = tl.height;
+    const fbCanvas = fallbackCanvasRef.current;
+    if (fbCanvas) {
+      if (fbCanvas.width !== tl.width) fbCanvas.width = tl.width;
+      if (fbCanvas.height !== tl.height) fbCanvas.height = tl.height;
+    }
 
     renderInFlightRef.current = true;
     activeRenderTargetRef.current = { project: doc, timelineId: tlId, frame };
@@ -661,8 +681,14 @@ export function PreviewCanvas({
         const hitVideoPool = wrapHitVideoPool(videoPool, assetSurfaceMapRef.current);
         const tel = await compositor.renderFrame(plan, hitTextures, hitVideoPool);
         lastRenderedRef.current = { project: doc, timelineId: tlId, frame };
-        setTelemetry(tel);
-        onTelemetryChange(tel);
+        const sig = `${tel.backend}|${tel.fallbackReason ?? ''}|${tel.cpuAssistedFrame ? 1 : 0}|${(tel.cpuAssistReasons ?? []).join(',')}|${tl.width}x${tl.height}`;
+        const nowMs = performance.now();
+        if (sig !== lastTelemetrySigRef.current || nowMs - lastTelemetryEmitMsRef.current >= 250) {
+          lastTelemetrySigRef.current = sig;
+          lastTelemetryEmitMsRef.current = nowMs;
+          setTelemetry(tel);
+          onTelemetryChange(tel);
+        }
         if (!smokeMode) {
           if (isPlayingRef.current || shuttleSpeedRef.current !== 0) {
             prefetchControllerRef.current?.onPlaybackFrameRendered(doc, tlId, frame);
@@ -773,11 +799,10 @@ export function PreviewCanvas({
     if (shuttleSpeed === 0) {
       prefetchControllerRef.current?.onSeek();
     }
-    if (isPlaying) {
+    if (isPlaying || shuttleSpeed !== 0 || audioRef.current?.isShuttlePlaying()) {
       audioRef.current?.seek(seekEvent.frame / Math.max(1, timeline.fps));
       return;
     }
-    if (shuttleSpeed !== 0 || audioRef.current?.isShuttlePlaying()) return;
     if (muted || smokeMode) return;
     const f = seekEvent.frame;
     let maxGain = 0;
@@ -817,7 +842,11 @@ export function PreviewCanvas({
 
     const fps = Math.max(1, timeline.fps);
     const maxFrame = Math.max(0, totalFrames - 1);
-    const startFrame = playheadFrameRef.current;
+    let startFrame = playheadFrameRef.current;
+    if (startFrame >= maxFrame && maxFrame > 0) {
+      startFrame = 0;
+      onPlayheadChange(0);
+    }
     const startSec = startFrame / fps;
     let rafId = 0;
     let cancelled = false;
@@ -1223,6 +1252,13 @@ export function PreviewCanvas({
         onPointerMove={handleStagePointerMove}
         onPointerUp={endStagePan}
         onPointerCancel={endStagePan}
+        onPointerDown={(e) => {
+          if (e.button === 0 && e.target === stageRef.current && !spaceHeld) {
+            onSelectItem?.(null);
+            onSelectCue?.(null);
+            onSelectSubTarget?.(null);
+          }
+        }}
       >
         <div
           className="zrjd-canvas-frame"
@@ -1287,13 +1323,23 @@ export function PreviewCanvas({
             }
           }}
         >
-          <canvas ref={canvasRef} className="zrjd-preview-canvas" />
+          <canvas
+            ref={canvasRef}
+            className={telemetry?.backend === 'cpu-fallback' ? undefined : 'zrjd-preview-canvas'}
+            style={telemetry?.backend === 'cpu-fallback' ? { display: 'none' } : undefined}
+          />
+          <canvas
+            ref={fallbackCanvasRef}
+            className={telemetry?.backend === 'cpu-fallback' ? 'zrjd-preview-canvas' : undefined}
+            style={telemetry?.backend === 'cpu-fallback' ? undefined : { display: 'none' }}
+          />
 
           {sourcePreviewAsset && (
             <SourcePreviewOverlay
               asset={sourcePreviewAsset}
               decodeBaseUrl={runtimeConfig?.decodeBaseUrl}
               decodeToken={runtimeConfig?.decodeToken}
+              onClose={onCloseSourcePreview}
             />
           )}
 
@@ -1308,14 +1354,14 @@ export function PreviewCanvas({
                 isPlaying={isPlaying}
                 selectedItemId={effectiveSelectedId}
                 hasActiveSubTarget={hasActiveSubTargetForSelected}
-                onClearSubTarget={() => onSelectSubTarget?.(null)}
+                onClearSubTarget={handleClearSubTarget}
                 selectedCueId={selectedCueId}
                 onSelectCue={onSelectCue}
                 disabled={disabled}
                 cropMode={cropMode}
                 viewportScale={canvasZoom}
                 onSelectItem={handleSelectItem}
-                onPausePlayback={() => onPlayingChange(false)}
+                onPausePlayback={handlePausePlayback}
                 onLiveOverrideChange={handleLiveOverrideChange}
                 onCommitItemPatch={onCommitItemPatch}
                 onLiveCaptionLayoutChange={handleLiveCaptionLayoutChange}
@@ -1330,6 +1376,7 @@ export function PreviewCanvas({
                 timeline={liveTimeline}
                 playheadFrame={playheadFrame}
                 isPlaying={isPlaying}
+                cropMode={cropMode}
                 selectedItemId={effectiveSelectedId}
                 selectedSubTarget={selectedSubTarget}
                 onSelectSubTarget={onSelectSubTarget}
@@ -1471,6 +1518,7 @@ export function PreviewCanvas({
             <PillSelect
               size="sm"
               className="zrjd-canvas-zoom-select"
+              data-canvas-zoom-select="true"
               aria-label={tt('画布缩放比例', 'Canvas Zoom')}
               title={tt('画布缩放（按住空格+鼠标拖拽可平移画布）', 'Canvas zoom (Hold Space + drag to pan)')}
               value={String(canvasZoom)}
@@ -1620,11 +1668,26 @@ export function PreviewCanvas({
             <button
               type="button"
               className="zrjd-play-btn"
-              onClick={() => onPlayingChange(!isPlaying)}
-              title={isPlaying ? tt('暂停 (Space)', 'Pause (Space)') : tt('播放 (Space)', 'Play (Space)')}
-              aria-label={isPlaying ? tt('暂停', 'Pause') : tt('播放', 'Play')}
+              onClick={() => {
+                if (isPlaying || shuttleSpeed !== 0) {
+                  onPlayingChange(false);
+                } else {
+                  if (playheadFrame >= maxFrame && maxFrame > 0) {
+                    jumpTo(0);
+                  }
+                  onPlayingChange(true);
+                }
+              }}
+              title={
+                isPlaying || shuttleSpeed !== 0
+                  ? tt('暂停 (Space)', 'Pause (Space)')
+                  : tt('播放 (Space)', 'Play (Space)')
+              }
+              aria-label={
+                isPlaying || shuttleSpeed !== 0 ? tt('暂停', 'Pause') : tt('播放', 'Play')
+              }
             >
-              {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+              {isPlaying || shuttleSpeed !== 0 ? <Pause size={16} /> : <Play size={16} />}
             </button>
             <button
               type="button"

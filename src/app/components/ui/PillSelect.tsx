@@ -29,6 +29,7 @@ export interface PillSelectProps {
   style?: React.CSSProperties;
   align?: 'left' | 'right';
   'aria-label'?: string;
+  [dataAttr: `data-${string}`]: string | undefined;
 }
 
 function getOptionText(opt: PillSelectOption): string {
@@ -52,16 +53,24 @@ export const PillSelect: React.FC<PillSelectProps> = ({
   style,
   align = 'left',
   'aria-label': ariaLabel,
+  ...restProps
 }) => {
+  const dataProps: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(restProps)) {
+    if (k.startsWith('data-') && v !== undefined) {
+      dataProps[k] = v;
+    }
+  }
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [menuPos, setMenuPos] = useState<{
     top: number;
     left: number;
     minWidth: number;
+    maxWidth: number;
     maxHeight: number;
     openUp: boolean;
-  }>({ top: 0, left: 0, minWidth: 140, maxHeight: 280, openUp: false });
+  }>({ top: 0, left: 0, minWidth: 140, maxWidth: 480, maxHeight: 280, openUp: false });
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -86,30 +95,66 @@ export const PillSelect: React.FC<PillSelectProps> = ({
     [flatOptions, value],
   );
 
-  const updateMenuPosition = useCallback(() => {
+  const updateMenuPosition = useCallback((closeIfOutOfView = false) => {
     const trigger = triggerRef.current;
     if (!trigger) return;
     const rect = trigger.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    if (closeIfOutOfView) {
+      if (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw) {
+        setOpen(false);
+        return;
+      }
+      let anc: HTMLElement | null = trigger.parentElement;
+      while (anc && anc !== document.body) {
+        const cs = getComputedStyle(anc);
+        if (/(auto|scroll|hidden|clip)/.test(cs.overflowY) || /(auto|scroll|hidden|clip)/.test(cs.overflowX)) {
+          const pr = anc.getBoundingClientRect();
+          if (
+            pr.width > 0 &&
+            pr.height > 0 &&
+            (rect.bottom <= pr.top || rect.top >= pr.bottom || rect.right <= pr.left || rect.left >= pr.right)
+          ) {
+            setOpen(false);
+            return;
+          }
+        }
+        anc = anc.parentElement;
+      }
+    }
     const spaceBelow = vh - rect.bottom - 10;
     const spaceAbove = rect.top - 10;
     const openUp = spaceBelow < 180 && spaceAbove > spaceBelow;
     const maxHeight = Math.max(120, Math.min(320, openUp ? spaceAbove : spaceBelow));
-    const minWidth = Math.max(rect.width, 132);
-    let left = align === 'right' ? rect.right - minWidth : rect.left;
-    if (left + minWidth > vw - 8) left = Math.max(8, vw - minWidth - 8);
+    const maxWidth = Math.max(140, vw - 16);
+    const minWidth = Math.min(maxWidth, Math.max(rect.width, 132));
+    const measuredW = menuRef.current?.offsetWidth ?? 0;
+    const effectiveW = Math.min(maxWidth, Math.max(minWidth, measuredW));
+    let left = align === 'right' ? rect.right - effectiveW : rect.left;
+    if (left + effectiveW > vw - 8) left = Math.max(8, vw - effectiveW - 8);
     if (left < 8) left = 8;
     const top = openUp ? rect.top - 6 : rect.bottom + 6;
-    setMenuPos({ top, left, minWidth, maxHeight, openUp });
+    setMenuPos((prev) =>
+      prev.top === top &&
+      prev.left === left &&
+      prev.minWidth === minWidth &&
+      prev.maxWidth === maxWidth &&
+      prev.maxHeight === maxHeight &&
+      prev.openUp === openUp
+        ? prev
+        : { top, left, minWidth, maxWidth, maxHeight, openUp },
+    );
   }, [align]);
 
   useLayoutEffect(() => {
     if (!open) return;
-    updateMenuPosition();
+    updateMenuPosition(false);
+    const raf = requestAnimationFrame(() => updateMenuPosition(false));
     const selectedIdx = flatOptions.findIndex((o) => o.value === value && !o.disabled);
     const firstEnabled = flatOptions.findIndex((o) => !o.disabled);
     setActiveIndex(selectedIdx >= 0 ? selectedIdx : firstEnabled);
+    return () => cancelAnimationFrame(raf);
   }, [open, flatOptions, value, updateMenuPosition]);
 
   useEffect(() => {
@@ -120,19 +165,23 @@ export const PillSelect: React.FC<PillSelectProps> = ({
       if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
       setOpen(false);
     };
-    const handleViewportChange = () => {
-      updateMenuPosition();
+    const handleViewportChange = (e?: Event) => {
+      if (e && e.target instanceof Node && menuRef.current?.contains(e.target)) {
+        return;
+      }
+      updateMenuPosition(e?.type === 'scroll');
     };
     const handleKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
       }
     };
     window.addEventListener('pointerdown', handlePointerDown, true);
-    window.addEventListener('resize', handleViewportChange);
-    window.addEventListener('scroll', handleViewportChange, true);
+    window.addEventListener('resize', handleViewportChange, { passive: true });
+    window.addEventListener('scroll', handleViewportChange, { capture: true, passive: true });
     window.addEventListener('keydown', handleKey, true);
     return () => {
       window.removeEventListener('pointerdown', handlePointerDown, true);
@@ -207,6 +256,8 @@ export const PillSelect: React.FC<PillSelectProps> = ({
         aria-expanded={open}
         aria-controls={open ? listboxId : undefined}
         aria-label={ariaLabel}
+        data-value={value}
+        {...dataProps}
         disabled={disabled}
         title={displayTitle}
         style={style}
@@ -232,6 +283,7 @@ export const PillSelect: React.FC<PillSelectProps> = ({
               top: menuPos.top,
               left: menuPos.left,
               minWidth: menuPos.minWidth,
+              maxWidth: menuPos.maxWidth,
               maxHeight: menuPos.maxHeight,
               transform: menuPos.openUp ? 'translateY(-100%)' : undefined,
             }}
@@ -247,6 +299,7 @@ export const PillSelect: React.FC<PillSelectProps> = ({
                     key={`${opt.value}-${idx}`}
                     type="button"
                     role="option"
+                    data-value={opt.value}
                     aria-selected={isSelected}
                     disabled={opt.disabled}
                     className={`zrjd-pill-select-option${isSelected ? ' is-selected' : ''}${
@@ -280,6 +333,7 @@ export const PillSelect: React.FC<PillSelectProps> = ({
                         key={`${grp.label}-${opt.value}-${idx}`}
                         type="button"
                         role="option"
+                        data-value={opt.value}
                         aria-selected={isSelected}
                         disabled={opt.disabled}
                         className={`zrjd-pill-select-option${isSelected ? ' is-selected' : ''}${

@@ -167,7 +167,7 @@ export const FX_CATALOG: Record<string, BuiltinFxCatalogEntry> = {
       { key: 'focusWidth', label: '焦点带宽', default: 0.2, min: 0, max: 1, step: 0.01 },
       { key: 'tiltAngle', label: '倾角', default: 0, min: -3.14159, max: 3.14159, step: 0.01 },
       { key: 'blurStrength', label: '模糊强度', default: 12, min: 0, max: 40, step: 0.5 },
-      { key: 'blurSide', label: '模糊侧(0双/1上/2下)', default: 0, min: 0, max: 2, step: 1 },
+      { key: 'blurSide', label: '模糊区域', default: 0, min: 0, max: 2, step: 1 },
       { key: 'saturation', label: '饱和度', default: 1.3, min: 0, max: 3, step: 0.05 },
       { key: 'vignette', label: '暗角', default: 0.2, min: 0, max: 1, step: 0.01 },
     ],
@@ -197,7 +197,7 @@ export const FX_CATALOG: Record<string, BuiltinFxCatalogEntry> = {
   'builtin:fx-levels': {
     id: 'builtin:fx-levels',
     name: '色阶',
-    desc: '输入黑/白场重映射 + 中间调 Gamma + 输出黑/白场（逐通道），配合 inspect_color 的黑白点读数使用。',
+    desc: '精细调整画面黑场、白场与中间调明暗对比。',
     props: [
       { key: 'inBlack', label: '输入黑场', default: 0, min: 0, max: 0.5, step: 0.005 },
       { key: 'inWhite', label: '输入白场', default: 1, min: 0.5, max: 1, step: 0.005 },
@@ -351,9 +351,9 @@ export const FX_CATALOG: Record<string, BuiltinFxCatalogEntry> = {
   'builtin:fx-mirror': {
     id: 'builtin:fx-mirror',
     name: '镜像对称',
-    desc: '左右/上下镜像拼贴。mode: 0左→右 1右→左 2上→下 3下→上。',
+    desc: '将画面沿水平或垂直方向对称镜像拼贴。',
     props: [
-      { key: 'mode', label: '模式', default: 0, min: 0, max: 3, step: 1 },
+      { key: 'mode', label: '镜像方向', default: 0, min: 0, max: 3, step: 1 },
       { key: 'axis', label: '轴线', default: 0.5, min: 0.1, max: 0.9, step: 0.01 },
     ],
   },

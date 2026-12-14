@@ -1115,6 +1115,13 @@ export function buildTransitionRecord(
   if (!outgoingItem) {
     throw new Error(`找不到与 "${incomingItemId.id}" 相邻的前序转场片段。`);
   }
+  if (outgoingItem.track !== incomingItemId.track) {
+    throw new Error('转场两端的片段必须位于同一条轨道上。');
+  }
+  const outEnd = outgoingItem.startFrame + outgoingItem.durationInFrames;
+  if (Math.abs(outEnd - incomingItemId.startFrame) > 2) {
+    throw new Error('只有紧邻的片段之间才能添加转场，请先合拢两段间的空隙。');
+  }
 
   const rawTypeOrAsset = String(raw.assetId ?? raw.transitionType ?? raw.type ?? 'builtin:tr-cross-dissolve');
   let transitionType: TransitionType | null = null;
@@ -1147,6 +1154,13 @@ export function buildTransitionRecord(
   if (!transitionType) {
     throw new Error(`不支持的转场类型 "${rawTypeOrAsset}"。`);
   }
+  if (transitionType === 'audio-cross-fade') {
+    if (outgoingItem.kind !== 'audio' || incomingItemId.kind !== 'audio') {
+      throw new Error('「声音淡入淡出」仅适用于音频轨上的音频片段。');
+    }
+  } else if (outgoingItem.kind === 'audio' || incomingItemId.kind === 'audio') {
+    throw new Error('音频片段仅支持「声音淡入淡出」过渡效果。');
+  }
 
   return {
     id: `tr-${randomUUID().slice(0, 8)}`,
@@ -1174,11 +1188,16 @@ export function applyCaptionsAction(
   args: Record<string, unknown>,
 ): { timeline: TimelineDoc; result: Record<string, unknown> } {
   const action = String(args.action ?? '').trim();
-  const payload = typeof args.json === 'string'
-    ? (JSON.parse(args.json) as Record<string, unknown>)
-    : isRecord(args.json)
-      ? args.json
-      : {};
+  let payload: Record<string, unknown> = {};
+  if (typeof args.json === 'string') {
+    const parsed: unknown = JSON.parse(args.json);
+    if (!isRecord(parsed)) {
+      throw new Error('edit_captions 参数 json 必须是 JSON 对象。');
+    }
+    payload = parsed;
+  } else if (isRecord(args.json)) {
+    payload = args.json;
+  }
 
   const capTrackRef = (args.captionTrackId ?? args.captionsItemId) as string | undefined;
   const capTrackId = resolveTrackId(timeline, capTrackRef, 'caption');

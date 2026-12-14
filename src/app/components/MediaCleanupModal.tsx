@@ -141,7 +141,13 @@ export function MediaCleanupModal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="zrjd-modal-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div
+            style={{ display: 'flex', alignItems: 'center', gap: 8 }}
+            title={tt(
+              '以下素材未在当前工程任何时间轴中使用，清理仅从工程媒体库移除，不会删除硬盘原文件。',
+              'These assets are not used on any timeline. Removing them leaves original files on disk untouched.',
+            )}
+          >
             <Trash2 size={16} color="var(--cc-accent, #3b9eff)" />
             <h3>{tt('清理未用素材', 'Clean Unused Media')}</h3>
           </div>
@@ -156,20 +162,17 @@ export function MediaCleanupModal({
         </div>
 
         <div className="zrjd-modal-body">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-              {tt(
-                '以下素材未在当前工程任何时间轴中使用，清理仅从工程媒体库移除，不会删除硬盘原文件。',
-                'These assets are not used on any timeline. Removing them leaves original files on disk untouched.',
-              )}
-            </span>
-            {assets && assets.length > 0 && (
+          {assets && assets.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                {tt('共 {n} 个未使用素材', '{n} unused asset(s)', { n: assets.length })}
+              </span>
               <button type="button" className="zrjd-btn zrjd-btn-sm" onClick={toggleAll}>
                 {allSelected ? <CheckSquare size={13} /> : <Square size={13} />}
                 {allSelected ? tt('取消全选', 'Deselect All') : tt('全选', 'Select All')}
               </button>
-            )}
-          </div>
+            </div>
+          )}
 
           {error && <div className="zrjd-error-box">{error}</div>}
 

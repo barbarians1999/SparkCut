@@ -136,7 +136,8 @@ function normalizeAppSettings(raw: unknown): AppSettings {
   const skinFamily =
     obj.skinFamily === 'constructivism' ||
     obj.skinFamily === 'studio' ||
-    obj.skinFamily === 'minimalism'
+    obj.skinFamily === 'minimalism' ||
+    obj.skinFamily === 'prism'
       ? obj.skinFamily
       : 'liquid-glass';
   const skinModePref =
@@ -626,8 +627,11 @@ async function runDesktopApp(): Promise<void> {
   let audioAssetCache: AudioAssetCache | null = null;
   let directoryWatch: DirectoryWatchController | null = null;
   let cleaningUp = false;
+  let cleanupFinished = false;
+  let cleanupPromise: Promise<void> | null = null;
   let appQuitting = false;
   let forceAllowClose = false;
+  let quitRequestedFromTray = false;
   let rendererHasPendingSave = false;
   let activeClosePromptId: string | null = null;
   let pendingCloseResolve:
@@ -676,6 +680,7 @@ async function runDesktopApp(): Promise<void> {
 
   const requestRealQuitFromTray = (): void => {
     if (rendererHasPendingSave || hasActiveExportJob()) {
+      quitRequestedFromTray = true;
       showMainWindow();
       mainWindow?.close();
       return;
@@ -852,70 +857,75 @@ async function runDesktopApp(): Promise<void> {
   };
 
   const cleanupResources = async () => {
-    if (cleaningUp) return;
+    if (cleanupPromise) return cleanupPromise;
     cleaningUp = true;
     appQuitting = true;
-    if (pendingCloseAckResolve) {
-      const resolveAck = pendingCloseAckResolve;
-      pendingCloseAckResolve = null;
-      activeCloseAckId = null;
-      resolveAck();
-    }
-    if (pendingCloseResolve) {
-      const resolve = pendingCloseResolve;
-      pendingCloseResolve = null;
-      activeClosePromptId = null;
-      resolve({ action: 'quit' });
-    }
-    if (tray) {
-      try {
-        tray.destroy();
-      } catch {
-        // ignore
+    cleanupPromise = (async () => {
+      if (pendingCloseAckResolve) {
+        const resolveAck = pendingCloseAckResolve;
+        pendingCloseAckResolve = null;
+        activeCloseAckId = null;
+        resolveAck();
       }
-      tray = null;
-    }
-    if (proxyManager) {
-      proxyManager.dispose();
-      proxyManager = null;
-    }
-    if (audioAssetCache) {
-      await audioAssetCache.dispose().catch(() => {});
-      audioAssetCache = null;
-    }
-    if (directoryWatch) {
-      directoryWatch.dispose();
-      directoryWatch = null;
-    }
-    for (const id of listActiveAsrJobs()) {
-      cancelAsrJob(id);
-    }
-    for (const ctrl of activeMediaAbortControllers) {
-      try {
-        ctrl.abort();
-      } catch {
-        // ignore
+      if (pendingCloseResolve) {
+        const resolve = pendingCloseResolve;
+        pendingCloseResolve = null;
+        activeClosePromptId = null;
+        resolve({ action: 'quit' });
       }
-    }
-    activeMediaAbortControllers.clear();
-    if (unsubExportProgress) {
-      unsubExportProgress();
-      unsubExportProgress = null;
-    }
-    await aiWorkerSupervisor.disposeAll().catch(() => {});
-    sessionEngine.exportRunner.dispose();
-    if (decodePool) {
-      await decodePool.dispose().catch(() => {});
-      decodePool = null;
-    }
-    if (httpMcp) {
-      await httpMcp.close().catch(() => {});
-      httpMcp = null;
-    }
-    if (assetServer) {
-      await assetServer.close().catch(() => {});
-      assetServer = null;
-    }
+      if (tray) {
+        try {
+          tray.destroy();
+        } catch {
+          // ignore
+        }
+        tray = null;
+      }
+      if (proxyManager) {
+        proxyManager.dispose();
+        proxyManager = null;
+      }
+      if (audioAssetCache) {
+        await audioAssetCache.dispose().catch(() => {});
+        audioAssetCache = null;
+      }
+      if (directoryWatch) {
+        directoryWatch.dispose();
+        directoryWatch = null;
+      }
+      for (const id of listActiveAsrJobs()) {
+        cancelAsrJob(id);
+      }
+      for (const ctrl of activeMediaAbortControllers) {
+        try {
+          ctrl.abort();
+        } catch {
+          // ignore
+        }
+      }
+      activeMediaAbortControllers.clear();
+      if (unsubExportProgress) {
+        unsubExportProgress();
+        unsubExportProgress = null;
+      }
+      await aiWorkerSupervisor.disposeAll().catch(() => {});
+      sessionEngine.exportRunner.dispose();
+      if (decodePool) {
+        await decodePool.dispose().catch(() => {});
+        decodePool = null;
+      }
+      if (httpMcp) {
+        await httpMcp.close().catch(() => {});
+        httpMcp = null;
+      }
+      if (assetServer) {
+        await assetServer.close().catch(() => {});
+        assetServer = null;
+      }
+    })().finally(() => {
+      cleanupFinished = true;
+    });
+    return cleanupPromise;
   };
 
   await app.whenReady();
@@ -1043,7 +1053,7 @@ async function runDesktopApp(): Promise<void> {
     await sessionEngine.executeTool('target_project', { projectId }, 'ui');
     const doc = await readProject(projectId, dataDir);
     enqueueProjectAudioAssets(doc);
-    return { ok: true, doc };
+    return { ok: true, doc, history: sessionEngine.getUiHistoryStats(projectId) };
   });
   ipcMain.handle(
     'zrjd:delete-project',
@@ -1166,9 +1176,76 @@ async function runDesktopApp(): Promise<void> {
     }
   });
 
+  const DROP_SUPPORTED_MEDIA_EXTS = new Set([
+    '.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v',
+    '.png', '.jpg', '.jpeg', '.jfif', '.webp', '.bmp', '.tiff', '.tif', '.avif', '.heic', '.heif', '.gif', '.svg',
+    '.mp3', '.wav', '.aac', '.m4a', '.flac', '.ogg', '.opus',
+  ]);
+
+  ipcMain.handle('zrjd:import-asset-paths', async (_ev, projectId: string, rawPaths: string[] = []) => {
+    const uniquePaths = [...new Set(
+      (Array.isArray(rawPaths) ? rawPaths : [])
+        .map((p) => (typeof p === 'string' ? p.trim() : ''))
+        .filter(Boolean),
+    )];
+    if (uniquePaths.length === 0) {
+      return { ok: true, imported: [], skippedCount: 0 };
+    }
+    const dirs: string[] = [];
+    const mediaFiles: string[] = [];
+    let skippedCount = 0;
+    for (const targetPath of uniquePaths) {
+      try {
+        const st = await stat(targetPath);
+        if (st.isDirectory()) {
+          dirs.push(targetPath);
+        } else if (st.isFile()) {
+          const ext = path.extname(targetPath).toLowerCase();
+          if (DROP_SUPPORTED_MEDIA_EXTS.has(ext)) {
+            mediaFiles.push(targetPath);
+          } else {
+            skippedCount += 1;
+          }
+        } else {
+          skippedCount += 1;
+        }
+      } catch {
+        skippedCount += 1;
+      }
+    }
+
+    const allImported: unknown[] = [];
+    for (const dirPath of dirs) {
+      const result = (await sessionEngine.executeTool(
+        'import_folder',
+        { projectId, path: dirPath, recursive: true, autoCommit: true },
+        'ui',
+      )) as Record<string, unknown> | null | undefined;
+      if (Array.isArray(result?.imported)) {
+        allImported.push(...result.imported);
+      }
+    }
+    if (mediaFiles.length > 0) {
+      const result = (await sessionEngine.executeTool(
+        'import_assets',
+        { projectId, paths: mediaFiles, autoCommit: true },
+        'ui',
+      )) as Record<string, unknown> | null | undefined;
+      if (Array.isArray(result?.imported)) {
+        allImported.push(...result.imported);
+      }
+    }
+    return {
+      ok: true,
+      imported: allImported,
+      skippedCount,
+    };
+  });
+
   ipcMain.handle('zrjd:save-export-dialog', async (_ev, defaultName: string, ext: string) => {
     const cleanExt = ext.replace(/^\./, '') || 'mp4';
-    const res = await dialog.showSaveDialog(mainWindow ?? undefined!, {
+    const ownerWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const res = await dialog.showSaveDialog(ownerWin!, {
       title: '选择导出保存路径',
       defaultPath: path.join(os.homedir(), 'Videos', `${defaultName}.${cleanExt}`),
       filters: [{ name: cleanExt.toUpperCase(), extensions: [cleanExt] }],
@@ -1285,7 +1362,8 @@ async function runDesktopApp(): Promise<void> {
   }));
 
   ipcMain.handle('zrjd:select-asr-model-dir', async () => {
-    const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+    const ownerWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const res = await dialog.showOpenDialog(ownerWin!, {
       title: '选择离线语音模型目录 (ggml-*.bin)',
       properties: ['openDirectory'],
     });
@@ -1368,6 +1446,10 @@ async function runDesktopApp(): Promise<void> {
 
   ipcMain.handle('zrjd:get-active-export-jobs', (_ev, projectId?: string) =>
     sessionEngine.exportRunner.getActiveExportJobs(projectId),
+  );
+
+  ipcMain.handle('zrjd:cancel-export', (_ev, renderId: string) =>
+    sessionEngine.exportRunner.cancelRenderJob(renderId),
   );
 
   ipcMain.handle('zrjd:estimate-export-preflight', (_ev, params: ExportPreflightParams) =>
@@ -1623,7 +1705,8 @@ async function runDesktopApp(): Promise<void> {
   ipcMain.handle('zrjd:list-imported-fonts', () => fontStore.listFonts());
 
   ipcMain.handle('zrjd:import-fonts-dialog', async () => {
-    const res = await dialog.showOpenDialog(mainWindow ?? undefined!, {
+    const ownerWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+    const res = await dialog.showOpenDialog(ownerWin!, {
       title: '导入本地字体（所有工程通用）',
       properties: ['openFile', 'multiSelections'],
       filters: [{ name: '字体文件', extensions: ['ttf', 'otf', 'ttc'] }],
@@ -1742,6 +1825,7 @@ async function runDesktopApp(): Promise<void> {
   // M5: Self-Updater (Pure Node fetch + SHA-512) & CLI PATH Installer
   let lastUpdateInfo: ReleaseUpdateInfo | null = null;
   let lastDownloadedUpdate: { version: string; filePath: string; sha512: string } | null = null;
+  let downloadUpdateInFlight: Promise<DownloadUpdateResult> | null = null;
 
   ipcMain.handle(
     'zrjd:check-update',
@@ -1793,34 +1877,48 @@ async function runDesktopApp(): Promise<void> {
   ipcMain.handle(
     'zrjd:download-update',
     async (_ev, opts?: { repoOverride?: string; baseUrl?: string }): Promise<DownloadUpdateResult> => {
-      const repoOverride = opts?.repoOverride ?? appSettings.updateRepoOverride;
-      const info =
-        lastUpdateInfo && lastUpdateInfo.ok && lastUpdateInfo.hasUpdate && !opts?.baseUrl && !opts?.repoOverride
-          ? lastUpdateInfo
-          : await checkForReleaseUpdate({
-              currentVersion: dirs.appVersion,
-              repoOverride,
-              baseUrl: opts?.baseUrl,
-            });
-      lastUpdateInfo = info;
-      if (!info.hasUpdate || !info.downloadUrl || !info.sha512) {
-        throw new Error('当前已是最新版本，或发布清单缺少可下载安装包');
+      if (downloadUpdateInFlight) {
+        return downloadUpdateInFlight;
       }
-      const res = await downloadVerifiedUpdate({
-        updateInfo: info,
-        destDir: getUpdatesCacheDir(cacheDir),
-        onProgress: (ev) => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('zrjd:update-progress', ev);
-          }
-        },
-      });
-      lastDownloadedUpdate = {
-        version: res.version,
-        filePath: res.filePath,
-        sha512: info.sha512,
-      };
-      return res;
+      const run = (async (): Promise<DownloadUpdateResult> => {
+        const repoOverride = opts?.repoOverride ?? appSettings.updateRepoOverride;
+        const effectiveBaseUrl = opts?.baseUrl ?? (process.env.ZRJD_UPDATE_BASE_URL?.trim() || undefined);
+        const info =
+          lastUpdateInfo && lastUpdateInfo.ok && lastUpdateInfo.hasUpdate && !opts?.baseUrl && !opts?.repoOverride
+            ? lastUpdateInfo
+            : await checkForReleaseUpdate({
+                currentVersion: dirs.appVersion,
+                repoOverride,
+                baseUrl: effectiveBaseUrl,
+              });
+        lastUpdateInfo = info;
+        if (!info.hasUpdate || !info.downloadUrl || !info.sha512) {
+          throw new Error('当前已是最新版本，或发布清单缺少可下载安装包');
+        }
+        const res = await downloadVerifiedUpdate({
+          updateInfo: info,
+          destDir: getUpdatesCacheDir(cacheDir),
+          onProgress: (ev) => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('zrjd:update-progress', ev);
+            }
+          },
+        });
+        lastDownloadedUpdate = {
+          version: res.version,
+          filePath: res.filePath,
+          sha512: info.sha512,
+        };
+        return res;
+      })();
+      downloadUpdateInFlight = run;
+      try {
+        return await run;
+      } finally {
+        if (downloadUpdateInFlight === run) {
+          downloadUpdateInFlight = null;
+        }
+      }
     },
   );
 
@@ -1900,6 +1998,25 @@ async function runDesktopApp(): Promise<void> {
     return { ok: true };
   });
 
+  if (process.platform === 'darwin') {
+    Menu.setApplicationMenu(
+      Menu.buildFromTemplate([
+        { role: 'appMenu' },
+        {
+          label: 'Edit',
+          submenu: [
+            { role: 'cut' },
+            { role: 'copy' },
+            { role: 'paste' },
+            { role: 'selectAll' },
+          ],
+        },
+      ]),
+    );
+  } else {
+    Menu.setApplicationMenu(null);
+  }
+
   const chrome = adapter.getWindowChrome();
   const iconPath = resolveAppIconPath();
   mainWindow = new BrowserWindow({
@@ -1919,6 +2036,17 @@ async function runDesktopApp(): Promise<void> {
       sandbox: false,
       backgroundThrottling: false,
     },
+  });
+
+  mainWindow.on('maximize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('zrjd:window-maximized-changed', true);
+    }
+  });
+  mainWindow.on('unmaximize', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('zrjd:window-maximized-changed', false);
+    }
   });
 
   if (isSmokeMode) {
@@ -1954,12 +2082,17 @@ async function runDesktopApp(): Promise<void> {
       }
     } else {
       const closePref = appSettings.closeBehavior ?? 'ask';
-      if (closePref === 'hide') {
+      if (closePref === 'hide' && !quitRequestedFromTray) {
         event.preventDefault();
         hideMainWindowToTray();
         return;
       }
       if (closePref === 'quit' && busyReason === 'idle') {
+        if (process.platform === 'darwin') {
+          appQuitting = true;
+          forceAllowClose = true;
+          app.quit();
+        }
         return;
       }
     }
@@ -2026,18 +2159,26 @@ async function runDesktopApp(): Promise<void> {
           });
       }
       if (resp.action === 'hide') {
+        quitRequestedFromTray = false;
         forceAllowClose = false;
         hideMainWindowToTray();
         return;
       }
       if (resp.action === 'cancel') {
+        quitRequestedFromTray = false;
         forceAllowClose = false;
         return;
       }
       if (resp.action === 'quit' && !cleaningUp && mainWindow && !mainWindow.isDestroyed()) {
+        await settingsWriteQueue.catch(() => {});
+        quitRequestedFromTray = false;
         forceAllowClose = true;
         appQuitting = true;
-        mainWindow.close();
+        if (process.platform === 'darwin') {
+          app.quit();
+        } else {
+          mainWindow.close();
+        }
       }
     });
   });
@@ -2104,7 +2245,7 @@ async function runDesktopApp(): Promise<void> {
 
   app.on('will-quit', (event) => {
     appQuitting = true;
-    if (!cleaningUp) {
+    if (!cleanupFinished) {
       event.preventDefault();
       void cleanupResources().finally(() => {
         app.exit(0);
@@ -2114,10 +2255,11 @@ async function runDesktopApp(): Promise<void> {
 
   app.on('window-all-closed', () => {
     appendMainDiagnosticLog(dataDir, 'window-all-closed');
+    if (process.platform === 'darwin' && !isSmokeMode) {
+      return;
+    }
     void cleanupResources().finally(() => {
-      if (process.platform !== 'darwin' || isSmokeMode) {
-        app.quit();
-      }
+      app.quit();
     });
   });
 

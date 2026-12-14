@@ -108,7 +108,7 @@ export interface TranscriptScriptCutProps {
   onApplyScriptRoughCut?: (plan: ScriptRoughCutPlan) => Promise<void> | void;
 }
 
-export type SkinFamilyPref = 'liquid-glass' | 'constructivism' | 'studio' | 'minimalism';
+export type SkinFamilyPref = 'liquid-glass' | 'constructivism' | 'studio' | 'minimalism' | 'prism';
 export type SkinModePref = 'system' | 'dark' | 'light';
 export type LocalePref = 'zh' | 'en';
 export type ShortcutPresetPref = 'jianying' | 'premiere' | 'custom';
@@ -214,6 +214,7 @@ export interface ZrjdApi {
   platform: PlatformKind;
   getRuntimeConfig: () => Promise<RuntimeConfig>;
   windowControl: (action: 'minimize' | 'maximize' | 'close' | 'isMaximized') => Promise<boolean>;
+  onWindowMaximizedChanged?: (callback: (maximized: boolean) => void) => () => void;
   getStatus: () => Promise<Record<string, unknown>>;
   getHwPolicy: () => Promise<HwPolicy>;
   getFontDirs: () => Promise<string[]>;
@@ -227,6 +228,7 @@ export interface ZrjdApi {
   openProject: (projectId: string) => Promise<{
     ok: boolean;
     doc: ProjectDoc;
+    history?: { undoDepth: number; redoDepth: number };
   }>;
   deleteProject: (projectId: string, opts?: { permanent?: boolean }) => Promise<{ ok: boolean }>;
   restoreProject: (projectId: string) => Promise<{ ok: boolean; id: string }>;
@@ -239,6 +241,8 @@ export interface ZrjdApi {
     opts?: { allowMultiple?: boolean; filters?: Array<{ name: string; extensions: string[] }> },
   ) => Promise<Record<string, unknown>>;
   importFolderDialog: (projectId: string) => Promise<Record<string, unknown>>;
+  importAssetPaths?: (projectId: string, paths: string[]) => Promise<Record<string, unknown>>;
+  getPathForFile?: (file: File) => string;
   saveExportDialog: (
     defaultName: string,
     ext: string,
@@ -252,6 +256,7 @@ export interface ZrjdApi {
   ) => Promise<PcmWindowResponse>;
   submitExport: (params: Record<string, unknown>) => Promise<HeadlessExportResult>;
   submitRenderJob: (params: Record<string, unknown>) => Promise<{ ok: boolean; renderId: string; job: ExportJobRecord }>;
+  cancelExport?: (renderId: string) => Promise<{ ok: boolean; status?: string; message?: string }>;
   trackExport: (opts: Record<string, unknown>) => Promise<{ jobs: ExportJobRecord[]; waitExpired?: boolean }>;
   verifyExport: (opts: Record<string, unknown>) => Promise<VerifyExportResult>;
   readExportHistory: (opts?: { limit?: number; projectId?: string }) => Promise<{ ok: boolean; exports: ExportJobRecord[] }>;

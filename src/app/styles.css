@@ -564,10 +564,14 @@ input[type='range']::-moz-range-thumb {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
+  min-width: 168px;
   flex: 1 1 auto;
   overflow: hidden;
   -webkit-app-region: no-drag;
+}
+.zrjd-topbar-left .zrjd-btn-group,
+.zrjd-topbar-left > .zrjd-icon-btn {
+  flex-shrink: 0;
 }
 .zrjd-topbar-center {
   display: flex;
@@ -581,7 +585,8 @@ input[type='range']::-moz-range-thumb {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   white-space: nowrap;
   -webkit-app-region: no-drag;
 }
@@ -597,6 +602,7 @@ input[type='range']::-moz-range-thumb {
   align-items: center;
   gap: 6px;
   min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
 }
 .zrjd-topbar-title {
@@ -615,8 +621,44 @@ input[type='range']::-moz-range-thumb {
   flex-shrink: 0;
 }
 @media (max-width: 1360px) {
-  .zrjd-topbar .zrjd-status-ms {
+  .zrjd-topbar {
+    gap: 6px;
+    padding: 0 8px;
+  }
+  .zrjd-topbar-right {
+    gap: 5px;
+  }
+  .zrjd-topbar .zrjd-status-ms,
+  .zrjd-topbar .zrjd-pill-hw {
     display: none;
+  }
+}
+@media (max-width: 1260px) {
+  .zrjd-topbar .zrjd-topbar-meta {
+    display: none;
+  }
+  .zrjd-topbar .zrjd-status-pill {
+    padding: 0 7px;
+  }
+  .zrjd-topbar .zrjd-status-pill > span {
+    display: none;
+  }
+  .zrjd-topbar .zrjd-skin-picker-trigger {
+    padding: 0 9px;
+  }
+  .zrjd-topbar .zrjd-skin-picker-trigger > span {
+    display: none;
+  }
+  .zrjd-topbar-title {
+    max-width: 150px;
+  }
+}
+@media (max-width: 1160px) {
+  .zrjd-topbar .zrjd-rev-label {
+    display: none;
+  }
+  .zrjd-topbar .zrjd-topbar-export {
+    padding: 0 10px;
   }
 }
 .zrjd-rev-label {
@@ -789,11 +831,29 @@ input[type='range']::-moz-range-thumb {
   font-weight: 600;
 }
 .zrjd-library-content {
+  position: relative;
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+.zrjd-library-drop-overlay {
+  position: absolute;
+  inset: 6px;
+  z-index: 25;
+  border-radius: 10px;
+  border: 2px dashed var(--accent);
+  background: color-mix(in srgb, var(--bg-panel) 84%, var(--accent) 16%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  pointer-events: none;
 }
 .zrjd-library-header {
   display: flex;
@@ -1250,12 +1310,16 @@ input[type='range']::-moz-range-thumb {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.zrjd-insp-tabs-wrap {
+  position: relative;
+  margin: 8px 8px 4px;
+  flex-shrink: 0;
+}
 .zrjd-insp-tabs {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 2px;
-  margin: 8px 8px 4px;
   padding: 3px;
   border-radius: 999px;
   background: var(--cc-inset, #141519);
@@ -1266,6 +1330,45 @@ input[type='range']::-moz-range-thumb {
 }
 .zrjd-insp-tabs::-webkit-scrollbar {
   display: none;
+}
+.zrjd-insp-tabs-scroll-btn {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 4;
+  width: 22px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
+  box-shadow: 0 2px 8px rgba(var(--cc-shadow-rgb, 0, 0, 0), 0.35);
+}
+.zrjd-insp-tabs-scroll-btn:hover {
+  color: var(--accent);
+}
+.zrjd-insp-tabs-scroll-btn.left {
+  left: 3px;
+}
+.zrjd-insp-tabs-scroll-btn.right {
+  right: 3px;
+}
+.zrjd-insp-tabs-wrap.can-scroll-left .zrjd-insp-tabs {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 100%);
+}
+.zrjd-insp-tabs-wrap.can-scroll-right .zrjd-insp-tabs {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 22px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 22px), transparent 100%);
+}
+.zrjd-insp-tabs-wrap.can-scroll-left.can-scroll-right .zrjd-insp-tabs {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 calc(100% - 22px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 22px, #000 calc(100% - 22px), transparent 100%);
 }
 .zrjd-insp-tab {
   position: relative;
@@ -2039,6 +2142,23 @@ input[type='range']::-moz-range-thumb {
   color: var(--text-primary);
   font-size: 12.5px;
   line-height: 1.55;
+}
+.zrjd-toast-stack {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 210;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+  pointer-events: none;
+  max-width: calc(100vw - 36px);
+}
+.zrjd-toast-stack > .zrjd-toast,
+.zrjd-toast-stack > .zrjd-update-toast {
+  position: static;
+  pointer-events: auto;
 }
 .zrjd-toast {
   position: fixed;
@@ -2844,6 +2964,8 @@ input[type='range']::-moz-range-thumb {
   background: var(--bg-elevated);
   cursor: pointer;
   transition: border-color 0.12s, background 0.12s;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 66px;
 }
 .zrjd-sublist-row:hover {
   border-color: var(--border-strong);
@@ -3129,13 +3251,6 @@ input[type='range']::-moz-range-thumb {
   position: relative;
   z-index: 1;
 }
-html[data-skin='liquid-glass'] .zrjd-seg-indicator {
-  display: none !important;
-}
-html[data-skin='liquid-glass'] .zrjd-slide-tab-panel.dir-forward,
-html[data-skin='liquid-glass'] .zrjd-slide-tab-panel.dir-backward {
-  animation: none !important;
-}
 @keyframes zrjd-slide-from-right {
   from {
     opacity: 0;
@@ -3155,9 +3270,6 @@ html[data-skin='liquid-glass'] .zrjd-slide-tab-panel.dir-backward {
     opacity: 1;
     transform: translateX(0);
   }
-}
-.zrjd-slide-tab-panel {
-  will-change: transform, opacity;
 }
 .zrjd-slide-tab-panel.dir-forward {
   animation: zrjd-slide-from-right 0.2s cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -3192,6 +3304,8 @@ html[data-skin='liquid-glass'] .zrjd-slide-tab-panel.dir-backward {
   cursor: pointer;
   transition: border-color 0.14s, background 0.14s;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 104px;
 }
 .zrjd-media-card:hover {
   border-color: var(--border-strong);

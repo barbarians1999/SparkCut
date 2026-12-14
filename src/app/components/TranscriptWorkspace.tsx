@@ -553,18 +553,38 @@ export function TranscriptWorkspace({
       });
   }, [timeline]);
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
     setTab(initialTab);
   }, [open, initialTab]);
 
   useEffect(() => {
     if (!open) return;
-    if (selectedItem && (selectedItem.kind === 'video' || selectedItem.kind === 'audio') && selectedItem.src) {
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
+    if (
+      justOpened &&
+      selectedItem &&
+      (selectedItem.kind === 'video' || selectedItem.kind === 'audio') &&
+      selectedItem.src
+    ) {
       setPickedItemId(selectedItem.id);
       return;
     }
-    if (pickedItemId && timeline.items[pickedItemId]) return;
+    if (!justOpened && pickedItemId && timeline.items[pickedItemId]) return;
+    if (
+      selectedItem &&
+      (selectedItem.kind === 'video' || selectedItem.kind === 'audio') &&
+      selectedItem.src
+    ) {
+      setPickedItemId(selectedItem.id);
+      return;
+    }
     const mainTrackId = timeline.interaction?.mainTrackId ?? 'V1';
     const preferred =
       mediaItems.find((it) => it.track === mainTrackId) ??
@@ -580,13 +600,19 @@ export function TranscriptWorkspace({
 
   const transcriptWords = useMemo<TranscriptWord[]>(() => {
     if (!targetItem) return [];
+    let rawWords: TranscriptWord[] = [];
     if (Array.isArray(targetItem.transcript) && targetItem.transcript.length > 0) {
-      return targetItem.transcript;
+      rawWords = targetItem.transcript;
+    } else {
+      const asset = targetItem.sourceAssetId ? project.media[targetItem.sourceAssetId] : undefined;
+      if (asset && Array.isArray(asset.transcript)) rawWords = asset.transcript;
     }
-    const asset = targetItem.sourceAssetId ? project.media[targetItem.sourceAssetId] : undefined;
-    if (asset && Array.isArray(asset.transcript)) return asset.transcript;
-    return [];
-  }, [targetItem, project.media]);
+    if (rawWords.length === 0) return [];
+    const range = timelineFrameToSourceRangeSec(targetItem, fps);
+    const startMs = range.startSec * 1000;
+    const endMs = range.endSec * 1000;
+    return rawWords.filter((w) => w.end > startMs + 20 && w.start < endMs - 20);
+  }, [targetItem, project.media, fps]);
 
   const phrases = useMemo(() => groupWordsIntoPhrases(transcriptWords), [transcriptWords]);
 
@@ -795,20 +821,23 @@ export function TranscriptWorkspace({
     setEditBusy(true);
     try {
       const srt = formatSrt(cues);
-      await onRunTool('edit_captions', {
+      const r1 = await onRunTool('edit_captions', {
         action: 'import_srt',
         captionTrackId: 'C1',
         json: { srt, mode: 'replace' },
       });
-      await onRunTool('edit_captions', {
+      if (!r1) return;
+      const r2 = await onRunTool('edit_captions', {
         action: 'style',
         captionTrackId: 'C1',
         json: { wholeLine: true, displayMode: 'inline' },
       });
-      await onRunTool('edit_captions', {
+      if (!r2) return;
+      const r3 = await onRunTool('edit_captions', {
         action: 'enable',
         captionTrackId: 'C1',
       });
+      if (!r3) return;
       onToast?.(
         tt('已一键生成 {n} 条 C1 单行字幕（每行 ≤ 22 字）', 'Generated {n} single-line C1 captions (≤22 chars)', {
           n: cues.length,
@@ -959,6 +988,10 @@ export function TranscriptWorkspace({
 
   const handleDeleteSelectedTranscriptRanges = async () => {
     if (!targetItem || selectedWordIndices.size === 0 || editBusy) return;
+    if (timeline.tracks[targetItem.track]?.locked) {
+      onToast?.(tt('目标片段所在轨道已锁定，无法删除口播词段。', 'Target track is locked.'));
+      return;
+    }
     const cuts: Array<{ fromFrame: number; toFrame: number }> = [];
     for (const idx of selectedWordIndices) {
       const w = transcriptWords[idx];
@@ -977,6 +1010,15 @@ export function TranscriptWorkspace({
     setEditBusy(true);
     try {
       const { removedCount, savedFrames } = await executeRightToLeftCutAndRipple(targetItem, cuts);
+      if (removedCount === 0) {
+        onToast?.(
+          tt(
+            '所选词句不在当前片段有效范围内，未删除任何内容',
+            'Selected words are outside the clip range; nothing removed',
+          ),
+        );
+        return;
+      }
       setSelectedWordIndices(new Set());
       onToast?.(
         tt('已从时间轴删掉 {n} 段口播，共缩短 {sec} 秒（可撤销）', 'Removed {n} speech segment(s), saved {sec}s', {
@@ -1574,6 +1616,8 @@ export function TranscriptWorkspace({
                         display: 'flex',
                         gap: 8,
                         alignItems: 'flex-start',
+                        contentVisibility: 'auto',
+                        containIntrinsicSize: 'auto 46px',
                       }}
                     >
                       <button
@@ -1664,7 +1708,10 @@ export function TranscriptWorkspace({
                 border: '1px solid var(--border-subtle)',
               }}
             >
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+              <label
+                style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}
+                title={tt('越往右越积极，越往左越保守不误伤轻声', 'Right = more aggressive, Left = safer')}
+              >
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span>{tt('灵敏度（相对人声）', 'Sensitivity')}</span>
                   <strong>{thresholdDb} dB</strong>
@@ -1677,12 +1724,12 @@ export function TranscriptWorkspace({
                   value={thresholdDb}
                   onChange={(e) => setThresholdDb(Number(e.target.value))}
                 />
-                <small style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>
-                  {tt('越往右越积极，越往左越保守不误伤轻声', 'Right = more aggressive, Left = safer')}
-                </small>
               </label>
 
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+              <label
+                style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}
+                title={tt('超过此时长的停顿才会列入清理', 'Only pauses longer than this are listed')}
+              >
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span>{tt('最短静音时长', 'Min Silence')}</span>
                   <strong>{(minSilenceMs / 1000).toFixed(2)}s</strong>
@@ -1695,12 +1742,12 @@ export function TranscriptWorkspace({
                   value={minSilenceMs}
                   onChange={(e) => setMinSilenceMs(Number(e.target.value))}
                 />
-                <small style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>
-                  {tt('超过此时长的停顿才会列入清理', 'Only pauses longer than this are listed')}
-                </small>
               </label>
 
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+              <label
+                style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}
+                title={tt('保护字尾呼吸不生硬切断', 'Keeps natural breath around words')}
+              >
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                   <span>{tt('两侧保留气口', 'Breathing Pad')}</span>
                   <strong>{padMs} ms</strong>
@@ -1713,9 +1760,6 @@ export function TranscriptWorkspace({
                   value={padMs}
                   onChange={(e) => setPadMs(Number(e.target.value))}
                 />
-                <small style={{ color: 'var(--text-muted)', fontSize: 10.5 }}>
-                  {tt('保护字尾呼吸不生硬切断', 'Keeps natural breath around words')}
-                </small>
               </label>
             </div>
 
@@ -1744,9 +1788,7 @@ export function TranscriptWorkspace({
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 240, overflowY: 'auto' }}>
               {silenceList.length === 0 ? (
-                <div className="zrjd-empty-hint">
-                  {tt('点击「扫描气口与静音」查看可清理的停顿区间。', 'Click "Scan Silence Gaps" to inspect pauses.')}
-                </div>
+                <div className="zrjd-empty-hint">{tt('暂无静音片段', 'No silence gaps scanned')}</div>
               ) : (
                 silenceList.map((seg, idx) => (
                   <label

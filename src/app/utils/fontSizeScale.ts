@@ -21,7 +21,7 @@ export const TEXT_SCALE_STEP = 0.5;
 export const CAPTION_RATIO_MIN = 0.02;
 export const CAPTION_RATIO_MAX = 0.14;
 export const CAPTION_SCALE_MIN = 4;
-export const CAPTION_SCALE_MAX = 30;
+export const CAPTION_SCALE_MAX = 27.5;
 export const CAPTION_SCALE_DEFAULT = 8;
 export const CAPTION_SCALE_STEP = 0.5;
 

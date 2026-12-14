@@ -566,17 +566,32 @@ export class ProjectHistoryStack {
   private readonly maxEntries: number;
   private undoStack: ProjectDoc[] = [];
   private redoStack: ProjectDoc[] = [];
+  private lastCoalesceKey: string | null = null;
+  private lastPushAt = 0;
 
   constructor(maxEntries = 100) {
     this.maxEntries = Math.max(1, maxEntries);
   }
 
-  pushSnapshot(previousDoc: ProjectDoc): void {
+  pushSnapshot(previousDoc: ProjectDoc, coalesceKey?: string, coalesceWindowMs = 1000): void {
+    const now = Date.now();
+    if (
+      coalesceKey &&
+      this.undoStack.length > 0 &&
+      this.lastCoalesceKey === coalesceKey &&
+      now - this.lastPushAt <= coalesceWindowMs
+    ) {
+      this.lastPushAt = now;
+      this.redoStack = [];
+      return;
+    }
     this.undoStack.push(structuredClone(previousDoc));
     if (this.undoStack.length > this.maxEntries) {
       this.undoStack.shift();
     }
     this.redoStack = [];
+    this.lastCoalesceKey = coalesceKey ?? null;
+    this.lastPushAt = coalesceKey ? now : 0;
   }
 
   canUndo(): boolean {
@@ -588,6 +603,8 @@ export class ProjectHistoryStack {
   }
 
   undo(currentDoc: ProjectDoc): ProjectDoc | null {
+    this.lastCoalesceKey = null;
+    this.lastPushAt = 0;
     const prev = this.undoStack.pop();
     if (!prev) return null;
     this.redoStack.push(structuredClone(currentDoc));
@@ -599,6 +616,8 @@ export class ProjectHistoryStack {
   }
 
   redo(currentDoc: ProjectDoc): ProjectDoc | null {
+    this.lastCoalesceKey = null;
+    this.lastPushAt = 0;
     const next = this.redoStack.pop();
     if (!next) return null;
     this.undoStack.push(structuredClone(currentDoc));
@@ -616,6 +635,8 @@ export class ProjectHistoryStack {
   clear(): void {
     this.undoStack = [];
     this.redoStack = [];
+    this.lastCoalesceKey = null;
+    this.lastPushAt = 0;
   }
 }
 
@@ -674,7 +695,7 @@ export async function acquireProjectLock(
     acquiredAt: new Date().toISOString(),
   };
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
     const tmpPath = `${lockPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
     try {
       const handle = await open(tmpPath, 'wx');
@@ -708,7 +729,41 @@ export async function acquireProjectLock(
         }
       }
       if (stale && opts.recoverStale !== false) {
-        await unlink(lockPath).catch(() => {});
+        // Coordinate stale lock removal with a short-lived GC guard so two racers
+        // cannot delete each other's freshly acquired live lock.
+        const gcPath = `${lockPath}.gc`;
+        let gcAcquired = false;
+        try {
+          const gcHandle = await open(gcPath, 'wx');
+          gcAcquired = true;
+          await gcHandle.close();
+        } catch {
+          try {
+            const gcStat = await stat(gcPath);
+            if (Date.now() - gcStat.mtimeMs > 5000) {
+              await unlink(gcPath).catch(() => {});
+            }
+          } catch {
+            // ignore
+          }
+        }
+        if (gcAcquired) {
+          try {
+            const recheck = await readProjectLock(projectId, opts.dataDir);
+            const stillStale = recheck
+              ? existing
+                ? recheck.sessionId === existing.sessionId && !isPidAlive(recheck.pid)
+                : !isPidAlive(recheck.pid)
+              : !existing;
+            if (stillStale) {
+              await unlink(lockPath).catch(() => {});
+            }
+          } finally {
+            await unlink(gcPath).catch(() => {});
+          }
+        } else {
+          await new Promise((r) => setTimeout(r, 15));
+        }
         continue;
       }
       const holderDesc = existing

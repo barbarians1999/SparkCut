@@ -213,6 +213,8 @@ const FontPreviewCard = memo(function FontPreviewCard({
         background: selected ? 'var(--accent-soft)' : 'var(--bg-elevated)',
         border: selected ? '2px solid var(--accent)' : '1px solid var(--border-subtle)',
         transition: 'border-color 0.12s, background 0.12s',
+        contentVisibility: 'auto',
+        containIntrinsicSize: 'auto 76px',
       }}
     >
       <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -322,8 +324,10 @@ export function FontPickerModal({
   const [importing, setImporting] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [confirmDeleteFont, setConfirmDeleteFont] = useState<FontSearchEntry | null>(null);
   const [favorites, setFavorites] = useState<string[]>(() => sharedFontRegistry.getFavoriteFonts());
   const [recent, setRecent] = useState<string[]>(() => sharedFontRegistry.getRecentFonts());
+  const wasOpenRef = useRef(false);
 
   const effectiveBaseUrl = decodeBaseUrl ?? resolvedEndpoint.baseUrl;
   const effectiveToken = decodeToken ?? resolvedEndpoint.token;
@@ -331,6 +335,7 @@ export function FontPickerModal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
@@ -398,12 +403,41 @@ export function FontPickerModal({
   }, [tt]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const justOpened = !wasOpenRef.current;
+    wasOpenRef.current = true;
     sharedFontRegistry.registerBundledFonts();
     setFavorites(sharedFontRegistry.getFavoriteFonts());
     setRecent(sharedFontRegistry.getRecentFonts());
     setStatusMessage(null);
     setErrorMessage(null);
+    if (justOpened) {
+      setQuery('');
+      if (fontAssetId) {
+        setActiveTab('imported');
+      } else if (value) {
+        const builtinHit = sharedFontRegistry
+          .searchFonts('', 'builtin')
+          .some((e) => e.family === value || e.id === value);
+        if (builtinHit) {
+          setActiveTab('builtin');
+        } else {
+          const importedHit = sharedFontRegistry
+            .searchFonts('', 'imported')
+            .some((e) => e.family === value || e.id === value);
+          if (importedHit) {
+            setActiveTab('imported');
+          } else {
+            setActiveTab('system');
+          }
+        }
+      } else {
+        setActiveTab('builtin');
+      }
+    }
 
     let active = true;
     const bootstrap = async () => {
@@ -431,10 +465,15 @@ export function FontPickerModal({
 
   useEffect(() => {
     if (!open || systemLoaded || systemLoading) return;
-    if (activeTab === 'system' || activeTab === 'favorites' || activeTab === 'recent') {
+    if (
+      activeTab === 'system' ||
+      activeTab === 'favorites' ||
+      activeTab === 'recent' ||
+      query.trim().length > 0
+    ) {
       void loadSystemFonts(false);
     }
-  }, [open, activeTab, systemLoaded, systemLoading, loadSystemFonts]);
+  }, [open, activeTab, query, systemLoaded, systemLoading, loadSystemFonts]);
 
   const handleImportFiles = useCallback(async () => {
     const bridge = getFontBridge();
@@ -540,13 +579,28 @@ export function FontPickerModal({
     [onSelect, onClose],
   );
 
+  const isSearching = query.trim().length > 0;
+
   const entries = useMemo(() => {
     void importedRevision;
     void systemRevision;
     void favorites;
     void recent;
-    return sharedFontRegistry.searchFonts(query, activeTab);
-  }, [query, activeTab, importedRevision, systemRevision, favorites, recent]);
+    if (!isSearching) {
+      return sharedFontRegistry.searchFonts('', activeTab);
+    }
+    const merged: FontSearchEntry[] = [];
+    const seen = new Set<string>();
+    for (const cat of ['imported', 'builtin', 'system'] as const) {
+      for (const item of sharedFontRegistry.searchFonts(query, cat)) {
+        const key = `${item.category}:${item.id}:${item.family}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(item);
+      }
+    }
+    return merged;
+  }, [query, isSearching, activeTab, importedRevision, systemRevision, favorites, recent]);
 
   const tabCounts = useMemo(() => {
     void importedRevision;
@@ -586,9 +640,6 @@ export function FontPickerModal({
             <h3>{tt('选择字体', 'Choose Font')}</h3>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-              {tt('已导入字体全工程通用', 'Imported fonts work across all projects')}
-            </span>
             <button
               type="button"
               className="zrjd-icon-btn zrjd-btn-sm"
@@ -677,7 +728,7 @@ export function FontPickerModal({
           >
             <div className="zrjd-chip-group" role="tablist" aria-label={tt('字体分类', 'Font Categories')}>
               {TABS.map((tab) => {
-                const selected = activeTab === tab.id;
+                const selected = !isSearching && activeTab === tab.id;
                 const count = tabCounts[tab.id];
                 return (
                   <button
@@ -687,7 +738,10 @@ export function FontPickerModal({
                     aria-selected={selected}
                     className={`zrjd-chip${selected ? ' active' : ''}`}
                     style={{ borderRadius: 999, fontWeight: selected ? 600 : 500 }}
-                    onClick={() => setActiveTab(tab.id)}
+                    onClick={() => {
+                      if (isSearching) setQuery('');
+                      setActiveTab(tab.id);
+                    }}
                   >
                     {tt(tab.zh, tab.en)}
                     {count > 0 ? ` (${count})` : ''}
@@ -751,35 +805,71 @@ export function FontPickerModal({
                 busy={importing}
                 onSelectEntry={handleSelectEntry}
                 onToggleFavorite={handleToggleFavorite}
-                onDeleteImported={
-                  entry.category === 'imported' ? (item) => void handleDeleteImported(item) : undefined
-                }
+                onDeleteImported={entry.category === 'imported' ? (item) => setConfirmDeleteFont(item) : undefined}
               />
             ))}
 
             {!systemLoading && entries.length === 0 && (
               <div className="zrjd-empty-hint" style={{ textAlign: 'center', padding: 32 }}>
                 {query.trim()
-                  ? tt('没有找到匹配的字体，请尝试更换关键词（如“思源”“黑体”“楷体”）', 'No matching fonts found. Try another keyword.')
+                  ? tt('未找到匹配字体', 'No matching fonts')
                   : activeTab === 'imported'
-                    ? tt(
-                        '还没有导入字体。点击右上角「+ 批量导入字体」，支持一次多选 TTF、OTF、TTC 合集文件。',
-                        'No imported fonts yet. Click "+ Import Fonts" above to add TTF, OTF, or TTC files.',
-                      )
+                    ? tt('暂无已导入字体', 'No imported fonts')
                     : activeTab === 'favorites'
-                      ? tt('点击字体卡片右侧的星标即可收藏常用字体', 'Star any font card to save it here')
+                      ? tt('暂无收藏字体', 'No favorite fonts')
                       : activeTab === 'recent'
-                        ? tt('最近使用过的字体会自动显示在这里', 'Recently used fonts will appear here')
+                        ? tt('暂无最近使用字体', 'No recent fonts')
                         : tt('暂未发现可用的系统字体', 'No system fonts available')}
               </div>
             )}
           </div>
+
+          {confirmDeleteFont && (
+            <div
+              role="alertdialog"
+              aria-label={tt('移除字体确认', 'Confirm Font Removal')}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 10,
+                padding: '9px 12px',
+                borderRadius: 8,
+                background: 'var(--bg-elevated)',
+                border: '1px solid var(--danger)',
+                fontSize: 12.5,
+              }}
+            >
+              <span style={{ color: 'var(--text-primary)' }}>
+                {tt('确定从全局字体库移除「{name}」吗？', 'Remove "{name}" from imported fonts?', {
+                  name: confirmDeleteFont.displayName,
+                })}
+              </span>
+              <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm"
+                  onClick={() => setConfirmDeleteFont(null)}
+                >
+                  {tt('取消', 'Cancel')}
+                </button>
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm zrjd-btn-danger"
+                  onClick={() => {
+                    const target = confirmDeleteFont;
+                    setConfirmDeleteFont(null);
+                    void handleDeleteImported(target);
+                  }}
+                >
+                  {tt('确认移除', 'Remove')}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
-        <div className="zrjd-modal-footer" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
-          <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-            {tt('点击任意字体卡片即可应用，不会改动现有文字内容和字号', 'Click a card to apply without changing text or size')}
-          </span>
+        <div className="zrjd-modal-footer" style={{ justifyContent: 'flex-end', alignItems: 'center' }}>
           <button type="button" className="zrjd-btn zrjd-btn-sm" onClick={onClose}>
             {tt('关闭', 'Close')}
           </button>
