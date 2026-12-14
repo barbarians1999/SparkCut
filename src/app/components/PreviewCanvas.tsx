@@ -59,7 +59,7 @@ import { BrowserLayerTextureProvider } from '../renderer/BrowserLayerTextureProv
 import { isPlaybackBusy, setPlaybackActivity } from '../renderer/playbackActivity';
 import { PreviewPrefetchController } from '../renderer/PreviewPrefetchController';
 import { RendererVideoPool, type PreviewQualityTier } from '../renderer/RendererVideoPool';
-import { isEditableTarget } from '../shortcuts';
+import { isEditableTarget, isMacPlatform } from '../shortcuts';
 import type { ActiveSubSelection, RuntimeConfig } from '../types';
 import { formatTimecode } from '../utils/format';
 import { AudioLevelMeter } from './preview/AudioLevelMeter';
@@ -1510,7 +1510,10 @@ export function PreviewCanvas({
               data-canvas-zoom-out="true"
               onClick={() => setCanvasZoom((z) => clampZoom(z / 1.25))}
               disabled={canvasZoom <= MIN_CANVAS_ZOOM}
-              title={tt('缩小画布 (Ctrl+滚轮)', 'Zoom Out (Ctrl+Wheel)')}
+              title={tt(
+                `缩小画布 (${isMacPlatform() ? '⌘' : 'Ctrl'}+滚轮)`,
+                `Zoom Out (${isMacPlatform() ? '⌘' : 'Ctrl'}+Wheel)`,
+              )}
               aria-label={tt('缩小画布', 'Zoom Out Canvas')}
             >
               <ZoomOut size={13} />
@@ -1539,7 +1542,10 @@ export function PreviewCanvas({
               data-canvas-zoom-in="true"
               onClick={() => setCanvasZoom((z) => clampZoom(z * 1.25))}
               disabled={canvasZoom >= MAX_CANVAS_ZOOM}
-              title={tt('放大画布 (Ctrl+滚轮)', 'Zoom In (Ctrl+Wheel)')}
+              title={tt(
+                `放大画布 (${isMacPlatform() ? '⌘' : 'Ctrl'}+滚轮)`,
+                `Zoom In (${isMacPlatform() ? '⌘' : 'Ctrl'}+Wheel)`,
+              )}
               aria-label={tt('放大画布', 'Zoom In Canvas')}
             >
               <ZoomIn size={13} />

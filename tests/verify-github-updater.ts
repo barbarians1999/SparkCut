@@ -12,6 +12,7 @@ import {
   checkForReleaseUpdate,
   downloadVerifiedUpdate,
   parseLatestYml,
+  selectAssetFromLatestYml,
   stageAndApplyUpdate,
   verifySha512Stream,
 } from '../src/platform/githubUpdater';
@@ -341,9 +342,34 @@ async function main(): Promise<void> {
     }).default;
     assert(ebConfigMod.win?.target?.includes('nsis'), 'electron-builder win.target missing nsis');
     assert(ebConfigMod.mac?.target?.includes('dmg'), 'electron-builder mac.target missing dmg');
+    assert(ebConfigMod.mac?.target?.includes('zip'), 'electron-builder mac.target missing zip');
     assert(
       ebConfigMod.linux?.target?.includes('AppImage') && ebConfigMod.linux?.target?.includes('deb'),
       `electron-builder linux.target invalid: ${JSON.stringify(ebConfigMod.linux)}`,
+    );
+
+    const multiArchMacYml = [
+      'version: 0.2.1',
+      'files:',
+      '  - url: SparkCut-0.2.1-x64.zip',
+      `    sha512: ${sha512Base64(Buffer.from('mac-x64-zip'))}`,
+      '    size: 1234',
+      '  - url: SparkCut-0.2.1-arm64.zip',
+      `    sha512: ${sha512Base64(Buffer.from('mac-arm64-zip'))}`,
+      '    size: 2345',
+      'path: SparkCut-0.2.1-x64.zip',
+      `sha512: ${sha512Base64(Buffer.from('mac-x64-zip'))}`,
+      "releaseDate: '2026-12-14T12:00:00.000Z'",
+      '',
+    ].join('\n');
+    const parsedMultiMac = parseLatestYml(multiArchMacYml);
+    assert(
+      selectAssetFromLatestYml(parsedMultiMac, 'darwin', 'arm64').fileName === 'SparkCut-0.2.1-arm64.zip',
+      'darwin arm64 should select arm64 zip from multi-arch latest-mac.yml',
+    );
+    assert(
+      selectAssetFromLatestYml(parsedMultiMac, 'darwin', 'x64').fileName === 'SparkCut-0.2.1-x64.zip',
+      'darwin x64 should select x64 zip from multi-arch latest-mac.yml',
     );
 
     const pkg = JSON.parse(await readFile(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {

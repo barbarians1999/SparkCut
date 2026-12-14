@@ -24,6 +24,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { PillSelect } from '../ui/PillSelect';
+import { formatShortcutForDisplay } from '../../shortcuts';
 import { formatSrt, parseSrt } from '../../../core/srt';
 import type { TimelineDoc, TrackId } from '../../../core/types';
 import { useT } from '../../i18n/locale';
@@ -131,6 +132,8 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
   const initialEndRef = useRef('');
   const textCommittedRef = useRef(false);
   const timeCommittedRef = useRef(false);
+  const textComposingRef = useRef(false);
+  const timeComposingRef = useRef(false);
   const timeWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -216,8 +219,15 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
               value={draftStart}
               autoFocus
               onChange={(e) => setDraftStart(e.target.value)}
+              onCompositionStart={() => {
+                timeComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                timeComposingRef.current = false;
+              }}
               onKeyDown={(e) => {
                 e.stopPropagation();
+                if (e.nativeEvent.isComposing || timeComposingRef.current || e.keyCode === 229) return;
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   commitTimeOnce();
@@ -235,8 +245,15 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
               aria-label={tt('结束时间', 'End time')}
               value={draftEnd}
               onChange={(e) => setDraftEnd(e.target.value)}
+              onCompositionStart={() => {
+                timeComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                timeComposingRef.current = false;
+              }}
               onKeyDown={(e) => {
                 e.stopPropagation();
+                if (e.nativeEvent.isComposing || timeComposingRef.current || e.keyCode === 229) return;
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   commitTimeOnce();
@@ -336,9 +353,16 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
           value={draftText}
           onClick={(e) => e.stopPropagation()}
           onChange={(e) => setDraftText(e.target.value)}
+          onCompositionStart={() => {
+            textComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            textComposingRef.current = false;
+          }}
           onBlur={commitTextOnce}
           onKeyDown={(e) => {
             e.stopPropagation();
+            if (e.nativeEvent.isComposing || textComposingRef.current || e.keyCode === 229) return;
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               commitTextOnce();
@@ -721,11 +745,12 @@ export function SubtitleListPanel({
       json: { cues: replacePreview.updates },
     });
     if (ok === false) return;
+    const undoKey = formatShortcutForDisplay('Mod+Z');
     onToast?.(
       tt(
-        '已替换 {count} 处（涉及 {cues} 句），可按 Ctrl+Z 撤回',
-        'Replaced {count} match(es) across {cues} cue(s). Press Ctrl+Z to undo',
-        { count: replacePreview.replacementCount, cues: replacePreview.matchedCues },
+        '已替换 {count} 处（涉及 {cues} 句），可按 {key} 撤回',
+        'Replaced {count} match(es) across {cues} cue(s). Press {key} to undo',
+        { count: replacePreview.replacementCount, cues: replacePreview.matchedCues, key: undoKey },
       ),
     );
   };
@@ -753,11 +778,12 @@ export function SubtitleListPanel({
     });
     if (ok === false) return;
     const signLabel = secVal > 0 ? `+${secVal}` : `${secVal}`;
+    const undoKey = formatShortcutForDisplay('Mod+Z');
     onToast?.(
       tt(
-        '已将 {n} 条字幕整体平移 {sec} 秒，可按 Ctrl+Z 撤回',
-        'Shifted {n} cue(s) by {sec}s. Press Ctrl+Z to undo',
-        { n: shiftedCount, sec: signLabel },
+        '已将 {n} 条字幕整体平移 {sec} 秒，可按 {key} 撤回',
+        'Shifted {n} cue(s) by {sec}s. Press {key} to undo',
+        { n: shiftedCount, sec: signLabel, key: undoKey },
       ),
     );
   };

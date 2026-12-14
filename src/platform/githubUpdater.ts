@@ -347,13 +347,40 @@ function preferredExtensionsForPlatform(platform: NodeJS.Platform): readonly str
   throw new Error(`当前系统 (${platform}) 暂不支持应用内自动更新`);
 }
 
+function matchesArchHint(fileName: string, arch?: string): boolean {
+  if (!arch) return false;
+  if (arch === 'arm64') return /(?:^|[-_.])(arm64|aarch64)(?:[-_.]|$)/i.test(fileName);
+  if (arch === 'x64') return /(?:^|[-_.])(x64|x86_64|amd64)(?:[-_.]|$)/i.test(fileName);
+  return false;
+}
+
+function hasAnyArchHint(fileName: string): boolean {
+  return /(?:^|[-_.])(arm64|aarch64|x64|x86_64|amd64|universal)(?:[-_.]|$)/i.test(fileName);
+}
+
+function pickArchMatchedAsset(
+  candidates: readonly ReleaseUpdateFile[],
+  arch?: string,
+): ReleaseUpdateFile | undefined {
+  if (candidates.length === 0) return undefined;
+  if (!arch || candidates.length === 1) return candidates[0];
+  return (
+    candidates.find((f) => matchesArchHint(f.url, arch)) ??
+    candidates.find((f) => /(?:^|[-_.])universal(?:[-_.]|$)/i.test(f.url)) ??
+    candidates.find((f) => !hasAnyArchHint(f.url)) ??
+    candidates[0]
+  );
+}
+
 export function selectAssetFromLatestYml(
   parsed: ParsedLatestYml,
   platform: NodeJS.Platform,
+  arch?: string,
 ): SelectedReleaseAsset {
   const preferredExts = preferredExtensionsForPlatform(platform);
   for (const ext of preferredExts) {
-    const matched = parsed.files.find((f) => f.url.toLowerCase().endsWith(ext));
+    const matchingExt = parsed.files.filter((f) => f.url.toLowerCase().endsWith(ext));
+    const matched = pickArchMatchedAsset(matchingExt, arch);
     if (matched) {
       decodeExpectedSha512(matched.sha512);
       return {
@@ -498,7 +525,7 @@ export async function checkForReleaseUpdate(
     }
 
     const parsed = parseLatestYml(yamlText);
-    const asset = selectAssetFromLatestYml(parsed, platform);
+    const asset = selectAssetFromLatestYml(parsed, platform, arch);
     const hasUpdate = compareSemver(asset.version, currentVersion) > 0;
     return {
       ok: true,
@@ -565,7 +592,9 @@ export async function checkForReleaseUpdate(
   const ymlCandidates =
     platform === 'linux' && metadataFile === 'latest-linux-arm64.yml'
       ? [metadataFile, 'latest-linux.yml']
-      : [metadataFile];
+      : platform === 'darwin' && arch === 'arm64'
+        ? [metadataFile, 'latest-arm64-mac.yml']
+        : [metadataFile];
 
   let ymlUrl = '';
   for (const cand of ymlCandidates) {
@@ -612,7 +641,7 @@ export async function checkForReleaseUpdate(
   }
 
   const parsed = parseLatestYml(await ymlRes.text());
-  const asset = selectAssetFromLatestYml(parsed, platform);
+  const asset = selectAssetFromLatestYml(parsed, platform, arch);
   const matchedAsset = assets.find((a) => a.name === asset.fileName && a.browser_download_url);
   const downloadUrl =
     matchedAsset?.browser_download_url ??

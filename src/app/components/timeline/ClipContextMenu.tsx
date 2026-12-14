@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import type { TimelineDoc, TimelineItem } from '../../../core/types';
 import { useT } from '../../i18n/locale';
+import { formatShortcutForDisplay } from '../../shortcuts';
 import { findOverlappingMainClip, getGroupForItem, getMainTrackId } from './timelineUtils';
 
 const SPEED_PRESETS = [0.25, 0.5, 1, 1.5, 2, 4] as const;
@@ -169,17 +170,17 @@ export function ClipContextMenu({
       <button type="button" role="menuitem" className="zrjd-tl-menu-item" disabled={locked} onClick={run(onCut)}>
         <Scissors size={13} />
         <span className="zrjd-tl-menu-label">{tt('剪切', 'Cut')}</span>
-        <span className="zrjd-tl-menu-shortcut">Ctrl+X</span>
+        <span className="zrjd-tl-menu-shortcut">{formatShortcutForDisplay('Mod+X')}</span>
       </button>
       <button type="button" role="menuitem" className="zrjd-tl-menu-item" onClick={run(onCopy)}>
         <Copy size={13} />
         <span className="zrjd-tl-menu-label">{tt('复制', 'Copy')}</span>
-        <span className="zrjd-tl-menu-shortcut">Ctrl+C</span>
+        <span className="zrjd-tl-menu-shortcut">{formatShortcutForDisplay('Mod+C')}</span>
       </button>
       <button type="button" role="menuitem" className="zrjd-tl-menu-item" disabled={!canPaste} onClick={run(onPaste)}>
         <Clipboard size={13} />
         <span className="zrjd-tl-menu-label">{tt('粘贴到播放头', 'Paste at playhead')}</span>
-        <span className="zrjd-tl-menu-shortcut">Ctrl+V</span>
+        <span className="zrjd-tl-menu-shortcut">{formatShortcutForDisplay('Mod+V')}</span>
       </button>
       <button type="button" role="menuitem" className="zrjd-tl-menu-item" disabled={!isVisual} onClick={run(onCopyFx)}>
         <Sparkles size={13} />
@@ -201,7 +202,7 @@ export function ClipContextMenu({
       <button type="button" role="menuitem" className="zrjd-tl-menu-item" disabled={!canSplit} onClick={run(onSplit)}>
         <Scissors size={13} />
         <span className="zrjd-tl-menu-label">{tt('在播放头切分', 'Split at playhead')}</span>
-        <span className="zrjd-tl-menu-shortcut">Ctrl+B</span>
+        <span className="zrjd-tl-menu-shortcut">{formatShortcutForDisplay('Mod+B')}</span>
       </button>
       <button type="button" role="menuitem" className="zrjd-tl-menu-item" disabled={!canSplit} onClick={run(onTrimLeft)}>
         <ArrowLeftToLine size={13} />
@@ -305,7 +306,7 @@ export function ClipContextMenu({
       >
         <Users size={13} />
         <span className="zrjd-tl-menu-label">{tt('成组', 'Group')}</span>
-        <span className="zrjd-tl-menu-shortcut">Ctrl+G</span>
+        <span className="zrjd-tl-menu-shortcut">{formatShortcutForDisplay('Mod+G')}</span>
       </button>
       <button
         type="button"
@@ -316,13 +317,13 @@ export function ClipContextMenu({
       >
         <Ungroup size={13} />
         <span className="zrjd-tl-menu-label">{tt('解组', 'Ungroup')}</span>
-        <span className="zrjd-tl-menu-shortcut">Ctrl+Shift+G</span>
+        <span className="zrjd-tl-menu-shortcut">{formatShortcutForDisplay('Mod+Shift+G')}</span>
       </button>
 
       <button type="button" role="menuitem" className="zrjd-tl-menu-item" disabled={locked} onClick={run(onPackCompound)}>
         <FolderArchive size={13} />
         <span className="zrjd-tl-menu-label">{tt('合并为复合片段', 'Merge to compound')}</span>
-        <span className="zrjd-tl-menu-shortcut">Alt+G</span>
+        <span className="zrjd-tl-menu-shortcut">{formatShortcutForDisplay('Alt+G')}</span>
       </button>
 
       {item.kind === 'sequence' && item.timelineId && (

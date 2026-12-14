@@ -1368,7 +1368,7 @@ html[data-skin='studio'][data-theme='light'] :is(.zrjd-topbar, .zrjd-dash-header
     inset 0 1px 0 #ffffff;
 }
 
-.zrjd-platform-darwin html[data-skin='studio'] :is(.zrjd-topbar, .zrjd-dash-header) {
+html[data-skin='studio'] .zrjd-platform-darwin :is(.zrjd-topbar, .zrjd-dash-header) {
   margin: 0;
   border-radius: 0;
   border-left: 0;
@@ -1894,7 +1894,7 @@ html[data-skin='prism'][data-theme='light'] :is(.zrjd-topbar, .zrjd-dash-header)
     inset 0 1px 0 #ffffff;
 }
 
-.zrjd-platform-darwin html[data-skin='prism'] :is(.zrjd-topbar, .zrjd-dash-header) {
+html[data-skin='prism'] .zrjd-platform-darwin :is(.zrjd-topbar, .zrjd-dash-header) {
   margin: 0;
   border-radius: 0;
   corner-shape: round;

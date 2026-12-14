@@ -62,6 +62,7 @@ import type {
 } from '../../core/types';
 import type { ProxyStatus } from '../../media/ProxyManager';
 import { useT } from '../i18n/locale';
+import { formatShortcutForDisplay } from '../shortcuts';
 import { setPlaybackActivity, usePlaybackBusy } from '../renderer/playbackActivity';
 import { formatAspectLabel } from '../utils/format';
 import { frameToCueStartMs } from '../utils/subtitleListUtils';
@@ -3307,7 +3308,11 @@ export function TimelinePanel({
                   void onSplitAtPlayhead();
                 }
               }}
-              title={tt('在当前指针处切分选中片段 (Ctrl+B)', 'Split selected clip at playhead')}
+              title={tt(
+                '在当前指针处切分选中片段 ({key})',
+                'Split selected clip at playhead ({key})',
+                { key: formatShortcutForDisplay('Mod+B') },
+              )}
             >
               <Scissors size={13} />
               {tt('切分', 'Split')}
@@ -3364,7 +3369,9 @@ export function TimelinePanel({
                   className="zrjd-btn zrjd-btn-sm"
                   disabled={disabled || effectiveSelectedIds.length < 2}
                   onClick={() => void handleGroupSelection(false)}
-                  title={tt('成组 (Ctrl+G)', 'Group (Ctrl+G)')}
+                  title={tt('成组 ({key})', 'Group ({key})', {
+                    key: formatShortcutForDisplay('Mod+G'),
+                  })}
                 >
                   <Users size={13} />
                 </button>
@@ -3374,7 +3381,9 @@ export function TimelinePanel({
                   className="zrjd-btn zrjd-btn-sm"
                   disabled={disabled || effectiveSelectedIds.length === 0}
                   onClick={() => void handleGroupSelection(true)}
-                  title={tt('解组 (Ctrl+Shift+G)', 'Ungroup (Ctrl+Shift+G)')}
+                  title={tt('解组 ({key})', 'Ungroup ({key})', {
+                    key: formatShortcutForDisplay('Mod+Shift+G'),
+                  })}
                 >
                   <Ungroup size={13} />
                 </button>
@@ -3384,7 +3393,9 @@ export function TimelinePanel({
                   className="zrjd-btn zrjd-btn-sm"
                   disabled={disabled || effectiveSelectedIds.length === 0}
                   onClick={() => void handlePackCompound()}
-                  title={tt('合并为复合片段 / 子草稿 (Alt+G)', 'Merge to subdraft (Alt+G)')}
+                  title={tt('合并为复合片段 / 子草稿 ({key})', 'Merge to subdraft ({key})', {
+                    key: formatShortcutForDisplay('Alt+G'),
+                  })}
                 >
                   <FolderArchive size={13} />
                 </button>
@@ -3676,7 +3687,9 @@ export function TimelinePanel({
                   className="zrjd-btn zrjd-btn-sm"
                   disabled={disabled}
                   onClick={() => void handleAddMarker(true)}
-                  title={tt('添加标记批注 (Ctrl+M)', 'Add marker (Ctrl+M)')}
+                  title={tt('添加标记批注 ({key})', 'Add marker ({key})', {
+                    key: formatShortcutForDisplay('Mod+M'),
+                  })}
                 >
                   <Bookmark size={13} />
                 </button>

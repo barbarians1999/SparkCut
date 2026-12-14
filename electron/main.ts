@@ -712,7 +712,15 @@ async function runDesktopApp(): Promise<void> {
       tray.setContextMenu(buildTrayMenu());
       return;
     }
-    const iconFile = resolveAppIconPath();
+    const trayCandidates =
+      process.platform === 'darwin'
+        ? [
+            path.join(dirs.publicDir, 'sparkcut-icon.png'),
+            path.join(dirs.assetsDir, 'branding', 'sparkcut-icon.png'),
+            resolveAppIconPath(),
+          ]
+        : [resolveAppIconPath()];
+    const iconFile = trayCandidates.find((p) => p && existsSync(p)) ?? '';
     let img = iconFile ? nativeImage.createFromPath(iconFile) : nativeImage.createEmpty();
     if (!img.isEmpty() && process.platform !== 'win32') {
       img = img.resize({ width: 18, height: 18 });

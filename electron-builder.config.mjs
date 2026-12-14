@@ -11,6 +11,13 @@ export default {
   directories: {
     output: process.env.ZRJD_EB_OUTPUT?.trim() || 'release',
   },
+  publish: [
+    {
+      provider: 'github',
+      owner: 'barbarians1999',
+      repo: 'SparkCut',
+    },
+  ],
   compression: 'maximum',
   asar: true,
   npmRebuild: false,
@@ -42,7 +49,7 @@ export default {
     installerHeaderIcon: 'assets/branding/sparkcut-icon.ico',
   },
   mac: {
-    target: ['dmg', 'dir'],
+    target: ['dmg', 'zip'],
     category: 'public.app-category.video',
     icon: 'assets/branding/sparkcut-icon.icns',
     hardenedRuntime: hasMacSigningCertificate,
