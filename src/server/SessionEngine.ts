@@ -157,7 +157,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.2.3';
+  return '0.2.4';
 }
 
 export interface ProjectCommittedEvent {
@@ -6205,8 +6205,8 @@ export class SessionEngine {
     // Pool Media or Bundled Sound (video/image/gif/svg/audio)
     const assetRef = String(raw.assetId ?? '');
     let asset: MediaAsset | undefined;
-    if (assetRef.startsWith('library:sound:')) {
-      const sndName = assetRef.replace('library:sound:', '');
+    if (/^library:(?:sound|bgm|sfx):/.test(assetRef)) {
+      const sndName = assetRef.replace(/^library:(?:sound|bgm|sfx):/, '');
       const bundled = listBundledAudioFiles().find((b) => b.name === sndName || b.id === assetRef);
       if (!bundled) throw new Error(`找不到内置音效 "${assetRef}"。`);
       asset = Object.values(doc.media).find(

@@ -66,7 +66,7 @@ import { RendererVideoPool, type PreviewQualityTier } from '../renderer/Renderer
 import { isEditableTarget, isMacPlatform } from '../shortcuts';
 import type { ActiveSubSelection, RuntimeConfig } from '../types';
 import { formatTimecode } from '../utils/format';
-import { AudioLevelMeter } from './preview/AudioLevelMeter';
+import { AudioLevelMeter, type AudioMeterDock } from './preview/AudioLevelMeter';
 import { MotionPathOverlay } from './preview/MotionPathOverlay';
 import {
   PreviewInlineTextEditor,
@@ -277,6 +277,11 @@ export interface PreviewCanvasProps {
   /** 临时在预览框里展示的素材库原片（点时间轴后由外层清空） */
   sourcePreviewAsset?: MediaAsset | null;
   onCloseSourcePreview?: () => void;
+  muted?: boolean;
+  onMutedChange?: (muted: boolean) => void;
+  audioMeterDock?: AudioMeterDock;
+  onAudioMeterDockChange?: (dock: AudioMeterDock) => void;
+  onAudioEngineChange?: (engine: AudioPlaybackEngine | null) => void;
 }
 
 export function PreviewCanvas({
@@ -319,6 +324,11 @@ export function PreviewCanvas({
   onToast,
   sourcePreviewAsset = null,
   onCloseSourcePreview,
+  muted: mutedProp,
+  onMutedChange,
+  audioMeterDock,
+  onAudioMeterDockChange,
+  onAudioEngineChange,
 }: PreviewCanvasProps) {
   const { tt } = useT();
   const paneRef = useRef<HTMLElement | null>(null);
@@ -331,8 +341,33 @@ export function PreviewCanvas({
   const prefetchControllerRef = useRef<PreviewPrefetchController | null>(null);
   const audioRef = useRef<AudioPlaybackEngine | null>(null);
   const [audioEngine, setAudioEngine] = useState<AudioPlaybackEngine | null>(null);
+  const onAudioEngineChangeRef = useRef(onAudioEngineChange);
+  onAudioEngineChangeRef.current = onAudioEngineChange;
 
-  const [muted, setMuted] = useState(false);
+  const [internalMuted, setInternalMuted] = useState(false);
+  const effectiveMuted = mutedProp ?? internalMuted;
+  const setEffectiveMuted = useCallback(
+    (next: boolean) => {
+      if (onMutedChange) {
+        onMutedChange(next);
+      } else {
+        setInternalMuted(next);
+      }
+    },
+    [onMutedChange],
+  );
+  const [internalMeterDock, setInternalMeterDock] = useState<AudioMeterDock>('timeline');
+  const effectiveMeterDock = audioMeterDock ?? internalMeterDock;
+  const setEffectiveMeterDock = useCallback(
+    (next: AudioMeterDock) => {
+      if (onAudioMeterDockChange) {
+        onAudioMeterDockChange(next);
+      } else {
+        setInternalMeterDock(next);
+      }
+    },
+    [onAudioMeterDockChange],
+  );
   const [compositorReady, setCompositorReady] = useState(false);
   const [telemetry, setTelemetry] = useState<RenderTelemetry | null>(null);
   const [showSafeZones, setShowSafeZones] = useState(false);
@@ -393,8 +428,8 @@ export function PreviewCanvas({
   isPlayingRef.current = isPlaying;
   const shuttleSpeedRef = useRef(shuttleSpeed);
   shuttleSpeedRef.current = shuttleSpeed;
-  const mutedRef = useRef(muted);
-  mutedRef.current = muted;
+  const mutedRef = useRef(effectiveMuted);
+  mutedRef.current = effectiveMuted;
   const smokeModeRef = useRef(smokeMode);
   smokeModeRef.current = smokeMode;
   const lastHandledSeekSeqRef = useRef<number>(seekEvent?.seq ?? 0);
@@ -420,10 +455,6 @@ export function PreviewCanvas({
   const handleClearSubTarget = useCallback(() => {
     onSelectSubTarget?.(null);
   }, [onSelectSubTarget]);
-
-  const handlePausePlayback = useCallback(() => {
-    onPlayingChange(false);
-  }, [onPlayingChange]);
 
   const handleLiveOverrideChange = useCallback(
     (itemId: string, override: LiveItemOverride | null) => {
@@ -581,6 +612,7 @@ export function PreviewCanvas({
     prefetchControllerRef.current = prefetchController;
     audioRef.current = audio;
     setAudioEngine(audio);
+    onAudioEngineChangeRef.current?.(audio);
 
     void compositor.init(canvas).then((tel) => {
       if (disposed) {
@@ -596,6 +628,7 @@ export function PreviewCanvas({
       disposed = true;
       setCompositorReady(false);
       setAudioEngine(null);
+      onAudioEngineChangeRef.current?.(null);
       prefetchController.dispose();
       audio.dispose();
       compositor.dispose();
@@ -624,8 +657,8 @@ export function PreviewCanvas({
   }, [liveProject, liveTimeline.id, liveTimeline.fps, totalFrames]);
 
   useEffect(() => {
-    audioRef.current?.setMuted(muted);
-  }, [muted]);
+    audioRef.current?.setMuted(effectiveMuted);
+  }, [effectiveMuted]);
 
   // Keep paused AudioPlaybackEngine playhead synced for debounced pre-buffering
   useEffect(() => {
@@ -1075,16 +1108,16 @@ export function PreviewCanvas({
   const jumpTo = useCallback(
     (frame: number) => {
       const clamped = Math.max(0, Math.min(maxFrame, Math.round(frame)));
-      if (isPlaying) {
-        audioRef.current?.seek(clamped / Math.max(1, timeline.fps));
-      }
       if (onSeekFrame) {
         onSeekFrame(clamped);
       } else {
+        if (isPlayingRef.current || shuttleSpeedRef.current !== 0) {
+          audioRef.current?.seek(clamped / Math.max(1, timeline.fps));
+        }
         onPlayheadChange(clamped);
       }
     },
-    [isPlaying, maxFrame, onPlayheadChange, onSeekFrame, timeline.fps],
+    [maxFrame, onPlayheadChange, onSeekFrame, timeline.fps],
   );
 
   useEffect(() => {
@@ -1352,6 +1385,7 @@ export function PreviewCanvas({
 
   return (
     <section ref={paneRef} className="zrjd-preview-pane">
+      <div className="zrjd-preview-stage-row">
       <div
         ref={stageRef}
         className={`zrjd-preview-stage${spaceHeld ? ' is-pan-ready' : ''}${isPanning ? ' is-panning' : ''}`}
@@ -1472,7 +1506,6 @@ export function PreviewCanvas({
                 cropMode={cropMode}
                 viewportScale={canvasZoom}
                 onSelectItem={handleSelectItem}
-                onPausePlayback={handlePausePlayback}
                 onLiveOverrideChange={handleLiveOverrideChange}
                 onCommitItemPatch={onCommitItemPatch}
                 onLiveCaptionLayoutChange={handleLiveCaptionLayoutChange}
@@ -1594,6 +1627,22 @@ export function PreviewCanvas({
           </div>
         )}
       </div>
+      {effectiveMeterDock === 'preview' && (
+        <div className="zrjd-audio-meter-dock is-preview" data-audio-meter-dock="preview">
+          <AudioLevelMeter
+            audioEngine={audioEngine}
+            active={isPlaying}
+            orientation="vertical"
+            docked
+            muted={effectiveMuted}
+            onToggleMute={() => setEffectiveMuted(!effectiveMuted)}
+            dockPosition="preview"
+            onSwitchDock={() => setEffectiveMeterDock('timeline')}
+            seekSeq={seekEvent?.seq ?? 0}
+          />
+        </div>
+      )}
+      </div>
         {/* Canvas Viewport Zoom (25%-400%), Pan Hint & Crop Toggle HUD */}
         {!smokeMode && (
           <div
@@ -1689,21 +1738,38 @@ export function PreviewCanvas({
             onPointerDown={(e) => {
               if (e.button !== 0 || !scrubTrackRef.current) return;
               e.preventDefault();
-              onPlayingChange(false);
               const el = scrubTrackRef.current;
               el.setPointerCapture(e.pointerId);
+              setPlaybackActivity({ scrubbing: true });
+              let rafId: number | null = null;
+              let lastFrame = -1;
               const seekFromClient = (cx: number) => {
                 const rect = el.getBoundingClientRect();
                 const ratio = rect.width > 0 ? Math.max(0, Math.min(1, (cx - rect.left) / rect.width)) : 0;
-                jumpTo(Math.round(ratio * maxFrame));
+                const nextFrame = Math.round(ratio * maxFrame);
+                if (nextFrame === lastFrame) return;
+                lastFrame = nextFrame;
+                jumpTo(nextFrame);
               };
               seekFromClient(e.clientX);
-              const onMove = (ev: PointerEvent) => seekFromClient(ev.clientX);
+              const onMove = (ev: PointerEvent) => {
+                const cx = ev.clientX;
+                if (rafId !== null) cancelAnimationFrame(rafId);
+                rafId = requestAnimationFrame(() => {
+                  rafId = null;
+                  seekFromClient(cx);
+                });
+              };
               const onUp = (ev: PointerEvent) => {
+                if (rafId !== null) {
+                  cancelAnimationFrame(rafId);
+                  rafId = null;
+                }
                 if (el.hasPointerCapture(ev.pointerId)) el.releasePointerCapture(ev.pointerId);
                 window.removeEventListener('pointermove', onMove);
                 window.removeEventListener('pointerup', onUp);
                 window.removeEventListener('pointercancel', onUp);
+                setPlaybackActivity({ scrubbing: false });
               };
               window.addEventListener('pointermove', onMove);
               window.addEventListener('pointerup', onUp);
@@ -1877,20 +1943,34 @@ export function PreviewCanvas({
               </button>
             </SegmentedTabsContainer>
 
+            <button
+              type="button"
+              className="zrjd-icon-btn"
+              aria-pressed={effectiveMuted}
+              onClick={() => setEffectiveMuted(!effectiveMuted)}
+              title={effectiveMuted ? tt('取消静音', 'Unmute') : tt('静音预览', 'Mute')}
+              aria-label={effectiveMuted ? tt('取消静音', 'Unmute') : tt('静音预览', 'Mute')}
+              style={effectiveMuted ? { color: 'var(--danger)' } : undefined}
+            >
+              {effectiveMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
+            </button>
+
             <div ref={meterWrapRef} style={{ position: 'relative', display: 'inline-flex' }}>
               <button
                 type="button"
                 className="zrjd-icon-btn"
-                aria-pressed={meterPopoverOpen}
+                data-audio-meter-menu-btn="true"
+                aria-pressed={effectiveMeterDock !== 'hidden'}
                 onClick={() => setMeterPopoverOpen((v) => !v)}
-                title={tt('音量表与预览静音', 'Audio Level Meter & Mute')}
+                title={tt('声音电平位置', 'Audio Level Meter Position')}
                 aria-label={tt('音量表', 'Audio Meter')}
                 style={
-                  muted
-                    ? { color: 'var(--danger)' }
-                    : meterPopoverOpen
-                      ? { color: 'var(--accent)', background: 'var(--accent-soft)' }
-                      : undefined
+                  meterPopoverOpen || effectiveMeterDock !== 'hidden'
+                    ? {
+                        color: 'var(--accent)',
+                        background: meterPopoverOpen ? 'var(--accent-soft)' : undefined,
+                      }
+                    : undefined
                 }
               >
                 <AudioLines size={14} />
@@ -1902,29 +1982,37 @@ export function PreviewCanvas({
                     position: 'absolute',
                     right: 0,
                     bottom: 'calc(100% + 6px)',
-                    padding: '8px 10px',
+                    minWidth: 168,
+                    padding: 6,
                     display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
+                    flexDirection: 'column',
+                    gap: 2,
                     zIndex: 60,
                   }}
                 >
-                  <AudioLevelMeter
-                    audioEngine={audioEngine}
-                    active={isPlaying}
-                    orientation="horizontal"
-                    compact
-                    muted={muted}
-                    seekSeq={seekEvent?.seq ?? 0}
-                  />
-                  <button
-                    type="button"
-                    className="zrjd-icon-btn"
-                    onClick={() => setMuted((m) => !m)}
-                    title={muted ? tt('取消静音', 'Unmute') : tt('静音预览', 'Mute')}
-                  >
-                    {muted ? <VolumeX size={14} /> : <Volume2 size={14} />}
-                  </button>
+                  {(
+                    [
+                      { value: 'timeline', label: tt('固定在时间轴右侧', 'Dock to Timeline Right') },
+                      { value: 'preview', label: tt('固定在画面右侧', 'Dock to Preview Right') },
+                      { value: 'hidden', label: tt('隐藏音量电平', 'Hide Audio Meter') },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      className="zrjd-tl-menu-item"
+                      data-audio-meter-option={opt.value}
+                      onClick={() => {
+                        setEffectiveMeterDock(opt.value);
+                        setMeterPopoverOpen(false);
+                      }}
+                    >
+                      <span>{opt.label}</span>
+                      {effectiveMeterDock === opt.value && (
+                        <Check size={13} style={{ marginLeft: 'auto', color: 'var(--accent)' }} />
+                      )}
+                    </button>
+                  ))}
                 </div>
               )}
             </div>

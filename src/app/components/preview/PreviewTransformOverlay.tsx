@@ -117,7 +117,6 @@ export interface PreviewTransformOverlayProps {
   cropMode?: boolean;
   viewportScale?: number;
   onSelectItem: (itemId: string | null) => void;
-  onPausePlayback: () => void;
   onLiveOverrideChange: (itemId: string, override: LiveItemOverride | null) => void;
   onCommitItemPatch?: (itemId: string, patch: Record<string, unknown>) => Promise<void>;
   onLiveCaptionLayoutChange?: (trackId: string, layout: CaptionLayout | null) => void;
@@ -204,7 +203,6 @@ export function PreviewTransformOverlay({
   cropMode = false,
   viewportScale = 1,
   onSelectItem,
-  onPausePlayback,
   onLiveOverrideChange,
   onCommitItemPatch,
   onLiveCaptionLayoutChange,
@@ -943,7 +941,6 @@ export function PreviewTransformOverlay({
     if (disabled || !onCommitCaptionLayout) return;
     event.preventDefault();
     event.stopPropagation();
-    if (isPlaying) onPausePlayback();
     event.currentTarget.setPointerCapture(event.pointerId);
 
     const existing = hit.captions.layout ?? {};
@@ -1148,7 +1145,6 @@ export function PreviewTransformOverlay({
 
     event.preventDefault();
     event.stopPropagation();
-    if (isPlaying) onPausePlayback();
     event.currentTarget.setPointerCapture(event.pointerId);
 
     const otherLayerBoxes: PreviewRect[] = [];
@@ -1206,7 +1202,6 @@ export function PreviewTransformOverlay({
     const compPt = clientToCompositionPoint(event.clientX, event.clientY, rect, timeline);
     const hits = hitTestCompositionItems(project, timeline, playheadFrame, compPt);
     if (hits.length === 0) return;
-    if (isPlaying) onPausePlayback();
     event.preventDefault();
     event.stopPropagation();
     onRequestOverlapMenu(event.clientX, event.clientY, compPt, hits);
@@ -1273,29 +1268,6 @@ export function PreviewTransformOverlay({
     }
   };
 
-  if (isPlaying) {
-    return (
-      <div
-        ref={rootRef}
-        data-preview-transform-overlay="true"
-        data-crop-mode-active="false"
-        style={{
-          position: 'absolute',
-          inset: 0,
-          zIndex: 3,
-          outline: 'none',
-          touchAction: 'none',
-        }}
-        onPointerDown={(event) => {
-          if (event.button !== 0) return;
-          onPausePlayback();
-          onPointerDown(event);
-        }}
-        onContextMenu={handleContextMenu}
-      />
-    );
-  }
-
   const pct = (pt: PreviewPoint) => ({
     left: `${(pt.x / Math.max(1, timeline.width)) * 100}%`,
     top: `${(pt.y / Math.max(1, timeline.height)) * 100}%`,
@@ -1308,7 +1280,7 @@ export function PreviewTransformOverlay({
     <div
       ref={rootRef}
       data-preview-transform-overlay="true"
-      data-crop-mode-active={cropMode ? 'true' : 'false'}
+      data-crop-mode-active={!isPlaying && cropMode ? 'true' : 'false'}
       style={{
         position: 'absolute',
         inset: 0,

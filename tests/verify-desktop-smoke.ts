@@ -319,7 +319,7 @@ async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: strin
   const framesDir = await cleanDir(path.join(root, 'preview_frames'));
   const exportMp4 = path.join(root, 'smoke_export.mp4');
 
-  // Session 1: Create project, edit clip, verify GlassOverlayHost in liquid-glass, capture frames, export MP4, change skin & proxy
+  // Session 1: Create project, edit clip, verify default prism (Card) skin, capture frames, export MP4, change skin & proxy
   const s1 = await launchInteractiveElectron(electronBin, mainEntry, dataDir, cacheDir, userDataDir);
   let createdProjectId = '';
   try {
@@ -328,7 +328,7 @@ async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: strin
       'Session 1 Dashboard loaded',
     );
     const initialSkin = await s1.cdp.evalJs<string>(`document.documentElement.getAttribute('data-skin')`);
-    assert(initialSkin === 'liquid-glass', `Expected fresh default skin 'liquid-glass', got ${initialSkin}`);
+    assert(initialSkin === 'prism', `Expected fresh default skin 'prism', got ${initialSkin}`);
 
     // Create project via UI modal
     await s1.cdp.evalJs(`(() => {

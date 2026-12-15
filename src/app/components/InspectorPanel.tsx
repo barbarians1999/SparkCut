@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type MutableRefObject, type ReactNode } from 'react';
-import { ChevronDown, ChevronLeft, ChevronRight, Plus, RotateCcw, Sparkles, Trash2, Volume2, X } from 'lucide-react';
+import { ArrowRightLeft, ChevronDown, ChevronLeft, ChevronRight, Plus, RotateCcw, Search, Sparkles, Trash2, Volume2, X } from 'lucide-react';
 import {
   ASPECT_PRESETS,
   CAPTION_STYLES,
@@ -73,6 +73,13 @@ import { KeyframeRowControls, findAdjacentKeyframes } from './inspector/Keyframe
 import { PictureAnimationControl } from './inspector/PictureAnimationControl';
 import { ScalarControl } from './inspector/ScalarControl';
 import { SubtitleListPanel, type UpdateCaptionsResult } from './library/SubtitleListPanel';
+import { formatShortcutForDisplay } from '../shortcuts';
+import {
+  buildReplaceUpdates,
+  buildSingleCueReplaceUpdate,
+  filterCuesByQuery,
+  resolveCueSeekFrame,
+} from '../utils/subtitleListUtils';
 import { extractEditableCuesForTrack, trackKindOfTimeline } from './timeline/timelineUtils';
 
 type InspectorTab = 'basic' | 'audio' | 'speed' | 'animation' | 'mask' | 'effects' | 'adjust';
@@ -266,6 +273,7 @@ export interface InspectorPanelProps {
   selectedSubTarget?: ActiveSubSelection | null;
   onSelectSubTarget?: (target: ActiveSubSelection | null) => void;
   selectedCueId?: string | null;
+  selectedCueSeq?: number;
   onSelectCue?: (cueId: string | null, opts?: { fromPlaybackFollow?: boolean }) => void;
   isPlaying?: boolean;
   onUpdateCaptions?: (args: Record<string, unknown>) => Promise<UpdateCaptionsResult>;
@@ -304,6 +312,7 @@ export const InspectorPanel = memo(function InspectorPanel({
   selectedSubTarget,
   onSelectSubTarget,
   selectedCueId = null,
+  selectedCueSeq = 0,
   onSelectCue,
   isPlaying = false,
   onUpdateCaptions,
@@ -337,6 +346,8 @@ export const InspectorPanel = memo(function InspectorPanel({
   const autoTabRestoreRef = useRef<{ prevTab: InspectorTab; appliedTab: InspectorTab } | null>(null);
   const [captionInspectorTab, setCaptionInspectorTab] = useState<'list' | 'style'>('list');
   const [captionSearch, setCaptionSearch] = useState('');
+  const [captionReplaceOpen, setCaptionReplaceOpen] = useState(false);
+  const [captionReplace, setCaptionReplace] = useState('');
   const [captionTrackOverride, setCaptionTrackOverride] = useState<TrackId | null>(null);
   const [draftStartFrame, setDraftStartFrame] = useState('');
   const [draftDuration, setDraftDuration] = useState('');
@@ -387,6 +398,30 @@ export const InspectorPanel = memo(function InspectorPanel({
   const controlsDisabled = disabled || isTrackLocked;
 
   const safeFps = Math.max(1, timeline.fps || 30);
+
+  const captionSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const captionReplaceInputRef = useRef<HTMLInputElement | null>(null);
+  const captionScrollRef = useRef<HTMLDivElement | null>(null);
+  const captionTrackCues = useMemo(
+    () =>
+      !primaryItem && selectedCueId && onUpdateCaptions
+        ? extractEditableCuesForTrack(timeline, activeCaptionTrackId)
+        : [],
+    [primaryItem, selectedCueId, onUpdateCaptions, timeline, activeCaptionTrackId],
+  );
+  const matchedCaptionCues = useMemo(
+    () => filterCuesByQuery(captionTrackCues, captionSearch),
+    [captionTrackCues, captionSearch],
+  );
+  const captionReplacePreview = useMemo(
+    () => buildReplaceUpdates(captionTrackCues, captionSearch, captionReplace),
+    [captionTrackCues, captionSearch, captionReplace],
+  );
+  useEffect(() => {
+    if (captionInspectorTab === 'list' && captionSearch.trim() && captionScrollRef.current) {
+      captionScrollRef.current.scrollTop = 0;
+    }
+  }, [captionSearch, captionInspectorTab]);
 
   useEffect(() => {
     setOpenCurveProp(null);
@@ -679,6 +714,72 @@ export const InspectorPanel = memo(function InspectorPanel({
       (activeCaptionTrackId === 'C1' || activeCaptionTrackId === captionTracks[0]
         ? timeline.captions
         : undefined);
+    const captionTrackReadOnly =
+      capTrackLocked ||
+      (captionTrackCues.length > 0 &&
+        captionTrackCues.every((c) => c.source === 'entry') &&
+        !(activeCaps?.words && activeCaps.words.length > 0));
+    const captionReplaceDisabled =
+      disabled || captionTrackReadOnly || captionTrackCues.length === 0;
+    const selectedCaptionCue = captionTrackCues.find((c) => c.id === selectedCueId) ?? null;
+    const selectedReplaceMatch = selectedCaptionCue
+      ? buildSingleCueReplaceUpdate(selectedCaptionCue, captionSearch, captionReplace)
+      : null;
+    const firstReplaceMatch = (() => {
+      for (const cue of captionTrackCues) {
+        const res = buildSingleCueReplaceUpdate(cue, captionSearch, captionReplace);
+        if (res) return { cue, ...res };
+      }
+      return null;
+    })();
+    const currentReplaceTarget =
+      selectedCaptionCue && selectedReplaceMatch
+        ? { cue: selectedCaptionCue, ...selectedReplaceMatch }
+        : firstReplaceMatch;
+
+    const handleReplaceCurrentCaption = async () => {
+      if (captionReplaceDisabled || !currentReplaceTarget) return;
+      const replaceTargets = captionTrackCues.filter((cue) =>
+        Boolean(buildSingleCueReplaceUpdate(cue, captionSearch, captionReplace)),
+      );
+      const curTargetIdx = replaceTargets.findIndex((c) => c.id === currentReplaceTarget.cue.id);
+      const nextMatch =
+        replaceTargets.length > 1 && curTargetIdx >= 0
+          ? replaceTargets[(curTargetIdx + 1) % replaceTargets.length]!
+          : null;
+      const ok = await onUpdateCaptions({
+        action: 'cue_update',
+        captionTrackId: activeCaptionTrackId,
+        json: { cues: [currentReplaceTarget.update] },
+      });
+      if (ok === false) return;
+      if (nextMatch) {
+        onSelectCue?.(nextMatch.id);
+        onSeekFrame?.(resolveCueSeekFrame(nextMatch.startMs, nextMatch.endMs, timeline.fps));
+      }
+    };
+
+    const handleReplaceAllCaptions = async () => {
+      if (captionReplaceDisabled || captionReplacePreview.updates.length === 0) return;
+      const ok = await onUpdateCaptions({
+        action: 'cue_update',
+        captionTrackId: activeCaptionTrackId,
+        json: { cues: captionReplacePreview.updates },
+      });
+      if (ok === false) return;
+      const undoKey = formatShortcutForDisplay('Mod+Z');
+      onToast?.(
+        tt(
+          '已替换 {count} 处（涉及 {cues} 句），可按 {key} 撤回',
+          'Replaced {count} match(es) across {cues} cue(s). Press {key} to undo',
+          {
+            count: captionReplacePreview.replacementCount,
+            cues: captionReplacePreview.matchedCues,
+            key: undoKey,
+          },
+        ),
+      );
+    };
     const baseCapStyle = captionStyleFor(activeCaps?.template);
     const capOverride = activeCaps?.styleOverride ?? {};
     const capLayout = activeCaps?.layout ?? {};
@@ -818,35 +919,171 @@ export const InspectorPanel = memo(function InspectorPanel({
             </button>
           </SegmentedTabsContainer>
 
-          <div className="zrjd-inspector-scroll">
-            {captionInspectorTab === 'list' ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <input
-                  type="text"
-                  className="zrjd-input zrjd-input-sm"
-                  value={captionSearch}
-                  onChange={(e) => setCaptionSearch(e.target.value)}
-                  placeholder={tt('搜索字幕内容…', 'Search subtitles…')}
-                  aria-label={tt('搜索字幕内容', 'Search subtitles')}
-                />
-                <SubtitleListPanel
-                  timeline={timeline}
-                  activeTrackId={activeCaptionTrackId}
-                  captionTracks={captionTracks}
-                  onChangeTrackId={setCaptionTrackOverride}
-                  searchQuery={captionSearch}
-                  playheadFrame={playheadFrame ?? 0}
-                  playheadFrameRef={playheadFrameRef}
-                  isPlaying={isPlaying}
-                  disabled={disabled}
-                  selectedCueId={selectedCueId}
-                  onSelectCue={onSelectCue}
-                  onSeekFrame={onSeekFrame}
-                  onUpdateCaptions={onUpdateCaptions}
-                  onOpenTranscriptWorkspace={onOpenTranscriptWorkspace}
-                  onToast={onToast}
-                />
+          {captionInspectorTab === 'list' && (
+            <div className="zrjd-sublist-search-bar">
+              <div className="zrjd-sublist-search-row">
+                <div className="zrjd-input zrjd-input-sm zrjd-sublist-search-field">
+                  <Search size={13} className="zrjd-sublist-search-icon" aria-hidden="true" />
+                  <input
+                    ref={captionSearchInputRef}
+                    type="text"
+                    className="zrjd-sublist-search-input"
+                    value={captionSearch}
+                    onChange={(e) => setCaptionSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing) return;
+                      if (e.key === 'Escape' && captionSearch) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setCaptionSearch('');
+                        return;
+                      }
+                      if (e.key === 'Enter' && captionSearch.trim() && matchedCaptionCues.length > 0) {
+                        e.preventDefault();
+                        const curIdx = matchedCaptionCues.findIndex((c) => c.id === selectedCueId);
+                        const nextIdx = e.shiftKey
+                          ? curIdx > 0
+                            ? curIdx - 1
+                            : matchedCaptionCues.length - 1
+                          : curIdx >= 0
+                            ? (curIdx + 1) % matchedCaptionCues.length
+                            : 0;
+                        const target = matchedCaptionCues[nextIdx]!;
+                        onSelectCue?.(target.id);
+                        onSeekFrame?.(resolveCueSeekFrame(target.startMs, target.endMs, timeline.fps));
+                      }
+                    }}
+                    placeholder={tt('搜索字幕、#序号或时间…', 'Search text, #index or time…')}
+                    aria-label={tt('搜索字幕内容', 'Search subtitles')}
+                  />
+                  {captionSearch.trim() && (
+                    <div className="zrjd-sublist-search-suffix">
+                      <span
+                        className={`zrjd-sublist-search-count${matchedCaptionCues.length === 0 ? ' is-empty' : ''}`}
+                      >
+                        {matchedCaptionCues.length}/{captionTrackCues.length}
+                      </span>
+                      <button
+                        type="button"
+                        className="zrjd-sublist-search-clear"
+                        onClick={() => {
+                          setCaptionSearch('');
+                          captionSearchInputRef.current?.focus();
+                        }}
+                        aria-label={tt('清空搜索', 'Clear search')}
+                        title={tt('清空搜索', 'Clear search')}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className={`zrjd-icon-btn zrjd-btn-sm zrjd-sublist-replace-toggle${captionReplaceOpen ? ' is-active' : ''}`}
+                  onClick={() => {
+                    const next = !captionReplaceOpen;
+                    setCaptionReplaceOpen(next);
+                    if (next) {
+                      requestAnimationFrame(() => captionReplaceInputRef.current?.focus());
+                    }
+                  }}
+                  aria-expanded={captionReplaceOpen}
+                  aria-label={tt('查找并替换', 'Find and Replace')}
+                  title={tt('查找并替换', 'Find and Replace')}
+                >
+                  <ArrowRightLeft size={13} />
+                </button>
               </div>
+              {captionReplaceOpen && (
+                <div className="zrjd-sublist-replace-row">
+                  <div className="zrjd-input zrjd-input-sm zrjd-sublist-search-field">
+                    <input
+                      ref={captionReplaceInputRef}
+                      type="text"
+                      className="zrjd-sublist-search-input"
+                      value={captionReplace}
+                      disabled={captionReplaceDisabled}
+                      onChange={(e) => setCaptionReplace(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing) return;
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setCaptionReplaceOpen(false);
+                          captionSearchInputRef.current?.focus();
+                          return;
+                        }
+                        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                          e.preventDefault();
+                          void handleReplaceAllCaptions();
+                        } else if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleReplaceCurrentCaption();
+                        }
+                      }}
+                      placeholder={tt('替换为…', 'Replace with…')}
+                      aria-label={tt('替换为', 'Replace with')}
+                    />
+                    {captionReplace && (
+                      <button
+                        type="button"
+                        className="zrjd-sublist-search-clear"
+                        onClick={() => {
+                          setCaptionReplace('');
+                          captionReplaceInputRef.current?.focus();
+                        }}
+                        aria-label={tt('清空替换内容', 'Clear replace text')}
+                        title={tt('清空替换内容', 'Clear replace text')}
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="zrjd-btn zrjd-btn-sm zrjd-sublist-replace-btn"
+                    disabled={captionReplaceDisabled || !currentReplaceTarget}
+                    title={tt('替换当前匹配字幕并跳到下一处', 'Replace current match and jump to next')}
+                    onClick={() => void handleReplaceCurrentCaption()}
+                  >
+                    {tt('替换', 'Replace')}
+                  </button>
+                  <button
+                    type="button"
+                    className="zrjd-btn zrjd-btn-sm zrjd-btn-primary zrjd-sublist-replace-btn"
+                    disabled={captionReplaceDisabled || captionReplacePreview.updates.length === 0}
+                    title={tt('替换全部匹配字幕', 'Replace all matches')}
+                    onClick={() => void handleReplaceAllCaptions()}
+                  >
+                    {tt('全部', 'All')}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="zrjd-inspector-scroll" ref={captionScrollRef}>
+            {captionInspectorTab === 'list' ? (
+              <SubtitleListPanel
+                timeline={timeline}
+                activeTrackId={activeCaptionTrackId}
+                captionTracks={captionTracks}
+                onChangeTrackId={setCaptionTrackOverride}
+                searchQuery={captionSearch}
+                hideReplaceAction={true}
+                playheadFrame={playheadFrame ?? 0}
+                playheadFrameRef={playheadFrameRef}
+                isPlaying={isPlaying}
+                disabled={disabled}
+                selectedCueId={selectedCueId}
+                selectedCueSeq={selectedCueSeq}
+                onSelectCue={onSelectCue}
+                onSeekFrame={onSeekFrame}
+                onUpdateCaptions={onUpdateCaptions}
+                onOpenTranscriptWorkspace={onOpenTranscriptWorkspace}
+                onToast={onToast}
+              />
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <InspectorSection title={tt('样式与字体', 'Style & Font')}>

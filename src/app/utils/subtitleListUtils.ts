@@ -141,13 +141,106 @@ export function findActiveCueIndex<T extends { startMs: number; endMs: number }>
   return -1;
 }
 
-export function filterCuesByQuery<T extends { text: string }>(
+export function filterCuesByQuery<T extends { text: string; startMs?: number; endMs?: number }>(
   cues: readonly T[],
   query: string,
 ): T[] {
   const q = query.trim().toLowerCase();
   if (!q) return cues.slice();
-  return cues.filter((cue) => cue.text.toLowerCase().includes(q));
+  const indexMatch = /^#(\d+)$/.exec(q);
+  const targetRowNum = indexMatch ? Number(indexMatch[1]) : null;
+  const hasColon = q.includes(':');
+  const stripLeadingZero = (s: string) => s.replace(/^0(\d:)/, '$1');
+  return cues.filter((cue, idx) => {
+    if (cue.text.toLowerCase().includes(q)) return true;
+    if (targetRowNum !== null && idx + 1 === targetRowNum) return true;
+    if (hasColon && typeof cue.startMs === 'number') {
+      const startText = formatCueMs(cue.startMs).toLowerCase();
+      const endText = typeof cue.endMs === 'number' ? formatCueMs(cue.endMs).toLowerCase() : '';
+      if (
+        startText.includes(q) ||
+        stripLeadingZero(startText).includes(q) ||
+        endText.includes(q) ||
+        stripLeadingZero(endText).includes(q)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+export function splitTextByHighlightQuery(
+  text: string,
+  query: string,
+): Array<{ text: string; match: boolean }> {
+  const q = query.trim();
+  if (!q || !text) return [{ text, match: false }];
+  const lowerText = text.toLowerCase();
+  const lowerQuery = q.toLowerCase();
+  const qLen = lowerQuery.length;
+  const out: Array<{ text: string; match: boolean }> = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const idx = lowerText.indexOf(lowerQuery, cursor);
+    if (idx === -1) {
+      out.push({ text: text.slice(cursor), match: false });
+      break;
+    }
+    if (idx > cursor) {
+      out.push({ text: text.slice(cursor, idx), match: false });
+    }
+    out.push({ text: text.slice(idx, idx + qLen), match: true });
+    cursor = idx + qLen;
+  }
+  return out.length > 0 ? out : [{ text, match: false }];
+}
+
+function replaceLiteralCaseInsensitive(
+  text: string,
+  findText: string,
+  replaceText: string,
+): { nextText: string; count: number } {
+  if (!findText) {
+    return { nextText: text, count: 0 };
+  }
+  const lowerText = text.toLowerCase();
+  const lowerFind = findText.toLowerCase();
+  const findLen = findText.length;
+  let cursor = 0;
+  let count = 0;
+  let out = '';
+  while (cursor < text.length) {
+    const idx = lowerText.indexOf(lowerFind, cursor);
+    if (idx === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    out += text.slice(cursor, idx) + replaceText;
+    count += 1;
+    cursor = idx + findLen;
+  }
+  if (count === 0 || out === text) {
+    return { nextText: text, count: 0 };
+  }
+  return { nextText: out, count };
+}
+
+export function buildSingleCueReplaceUpdate<T extends SubtitleListCueLike>(
+  cue: T,
+  findText: string,
+  replaceText: string,
+): { update: SubtitleCueUpdatePatch; replacementCount: number } | null {
+  const { nextText, count } = replaceLiteralCaseInsensitive(cue.text, findText, replaceText);
+  if (count === 0) return null;
+  return {
+    update: {
+      cueId: realCueId(cue.id),
+      index: cue.index,
+      text: nextText,
+    },
+    replacementCount: count,
+  };
 }
 
 export function buildReplaceUpdates<T extends SubtitleListCueLike>(
@@ -159,22 +252,18 @@ export function buildReplaceUpdates<T extends SubtitleListCueLike>(
   matchedCues: number;
   replacementCount: number;
 } {
-  if (!findText || findText === replaceText) {
+  if (!findText) {
     return { updates: [], matchedCues: 0, replacementCount: 0 };
   }
   const updates: SubtitleCueUpdatePatch[] = [];
   let matchedCues = 0;
   let replacementCount = 0;
   for (const cue of cues) {
-    const parts = cue.text.split(findText);
-    if (parts.length <= 1) continue;
+    const res = buildSingleCueReplaceUpdate(cue, findText, replaceText);
+    if (!res) continue;
     matchedCues += 1;
-    replacementCount += parts.length - 1;
-    updates.push({
-      cueId: realCueId(cue.id),
-      index: cue.index,
-      text: parts.join(replaceText),
-    });
+    replacementCount += res.replacementCount;
+    updates.push(res.update);
   }
   return { updates, matchedCues, replacementCount };
 }
@@ -307,4 +396,34 @@ export function planCueSplitByTime(
   }
 
   return { kind: 'split', leftText, rightText, splitMs, usedPlayhead };
+}
+
+export function computeCenteredScrollTop(
+  currentScrollTop: number,
+  containerTop: number,
+  containerHeight: number,
+  rowTop: number,
+  rowHeight: number,
+  maxScrollTop: number,
+): number {
+  const safeMax = Math.max(0, Number.isFinite(maxScrollTop) ? maxScrollTop : 0);
+  if (!(containerHeight > 0)) {
+    return Math.max(0, Math.min(safeMax, Math.round(currentScrollTop)));
+  }
+  const rowCenterInContent = currentScrollTop + (rowTop - containerTop) + rowHeight / 2;
+  const desired = rowCenterInContent - containerHeight / 2;
+  return Math.max(0, Math.min(safeMax, Math.round(desired)));
+}
+
+export function resolveSubtitleScrollBehavior(
+  currentScrollTop: number,
+  targetScrollTop: number,
+  containerHeight: number,
+  preferred: 'auto' | 'smooth',
+): 'auto' | 'smooth' {
+  if (preferred === 'auto') return 'auto';
+  if (Math.abs(targetScrollTop - currentScrollTop) > Math.max(1, containerHeight) * 1.5) {
+    return 'auto';
+  }
+  return 'smooth';
 }

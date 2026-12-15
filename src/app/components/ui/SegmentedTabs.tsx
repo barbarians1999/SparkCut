@@ -97,7 +97,7 @@ export const SegmentedTabsContainer: React.FC<SegmentedTabsContainerProps> = ({
   return (
     <div
       ref={containerRef}
-      className={`zrjd-seg-tabs-container ${rect ? 'has-indicator' : ''} ${className}`.trim()}
+      className={`zrjd-seg-tabs-container ${rect ? 'has-indicator' : ''} ${isMoving ? 'is-moving' : ''} ${className}`.trim()}
       {...rest}
     >
       {rect && (

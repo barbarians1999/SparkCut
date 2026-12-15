@@ -114,7 +114,7 @@ function appendMainDiagnosticLog(dataDir: string, event: string, detail?: string
 }
 
 const DEFAULT_APP_SETTINGS: AppSettings = {
-  skinFamily: 'liquid-glass',
+  skinFamily: 'prism',
   skinModePref: 'dark',
   locale: 'zh',
   shortcutPreset: 'jianying',
@@ -135,12 +135,13 @@ const VALID_AI_CAPABILITIES = new Set<LocalAiCapability>(ALL_LOCAL_AI_CAPABILITI
 function normalizeAppSettings(raw: unknown): AppSettings {
   const obj = raw && typeof raw === 'object' ? (raw as Partial<AppSettings>) : {};
   const skinFamily =
+    obj.skinFamily === 'liquid-glass' ||
     obj.skinFamily === 'constructivism' ||
     obj.skinFamily === 'studio' ||
     obj.skinFamily === 'minimalism' ||
     obj.skinFamily === 'prism'
       ? obj.skinFamily
-      : 'liquid-glass';
+      : 'prism';
   const skinModePref =
     obj.skinModePref === 'system' || obj.skinModePref === 'light' ? obj.skinModePref : 'dark';
   const locale = obj.locale === 'en' ? 'en' : 'zh';
@@ -233,7 +234,7 @@ function resolvePaths() {
       ? path.join(resourcesPath, 'public')
       : path.join(appRoot, 'public');
 
-  let appVersion = '0.2.3';
+  let appVersion = '0.2.4';
   const pkgPath = path.join(appRoot, 'package.json');
   if (existsSync(pkgPath)) {
     try {

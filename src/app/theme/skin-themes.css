@@ -780,6 +780,11 @@ html[data-theme='light'] .zrjd-preview-pane {
   background: var(--cc-inset);
 }
 
+html[data-theme='light'] {
+  --zrjd-meter-track-bg: rgba(18, 22, 30, 0.72);
+  --zrjd-meter-clip-idle: rgba(18, 22, 30, 0.16);
+}
+
 /* ── 2. Liquid Glass (Borderless 14px Content Panels, Capsule Controls, Genuine Frosted Floating Layers Only) ── */
 html[data-skin='liquid-glass'] {
   --cc-lg-blur: 24px;
@@ -2136,6 +2141,7 @@ html[data-skin='prism'] :is(
   .zrjd-transport-bar,
   .zrjd-timeline-toolbar,
   .zrjd-track-headers,
+  .zrjd-audio-meter-dock,
   .zrjd-ruler-corner,
   .zrjd-ruler,
   .zrjd-track-lane,
@@ -2171,7 +2177,8 @@ html[data-skin='prism'][data-theme='light'] .zrjd-preview-pane {
 html[data-skin='prism'] .zrjd-transport-bar {
   background: var(--cc-panel);
 }
-html[data-skin='prism'] .zrjd-track-headers {
+html[data-skin='prism'] .zrjd-track-headers,
+html[data-skin='prism'] .zrjd-audio-meter-dock {
   background: var(--cc-panel);
 }
 html[data-skin='prism'] .zrjd-lanes-scroll {
@@ -3113,6 +3120,23 @@ html[data-skin='prism'] input[type='range']::-moz-range-thumb {
   ) {
     border: 1px solid ButtonText !important;
   }
+}
+
+/* Ensure segmented-track buttons never occlude the sliding indicator across any skin */
+html[data-skin] .zrjd-seg-tabs-container.has-indicator > :is(button, [role='tab']) {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+html[data-skin] .zrjd-seg-tabs-container.has-indicator:not(.is-moving) > :is(button, [role='tab']):not(.active):not(.is-active):not([aria-selected='true']):not([aria-pressed='true']):not([aria-checked='true']):hover:not(:disabled) {
+  background: rgba(var(--cc-ink-rgb, 242, 242, 247), 0.06) !important;
+}
+html[data-skin][data-theme='light'] .zrjd-seg-tabs-container.has-indicator:not(.is-moving) > :is(button, [role='tab']):not(.active):not(.is-active):not([aria-selected='true']):not([aria-pressed='true']):not([aria-checked='true']):hover:not(:disabled) {
+  background: rgba(15, 23, 36, 0.05) !important;
+}
+html[data-skin] .zrjd-seg-tabs-container.has-indicator.is-moving > :is(button, [role='tab']) {
+  background: transparent !important;
+  transition-property: transform, scale, color !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

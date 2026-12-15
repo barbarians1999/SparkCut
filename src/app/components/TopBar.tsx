@@ -7,11 +7,9 @@ import {
   Download,
   History,
   Keyboard,
-  Mic,
   Pencil,
   Redo2,
   RefreshCw,
-  ScanLine,
   Settings,
   ShieldAlert,
   Undo2,
@@ -102,8 +100,6 @@ export function TopBar({
   canUndo = true,
   canRedo = true,
   onRenameProject,
-  onOpenTranscriptWorkspace,
-  onOpenSceneDetect,
   isMaximized = false,
   onWindowControl,
 }: TopBarProps) {
@@ -418,7 +414,7 @@ export function TopBar({
           }
         >
           {isGpu ? <Zap size={12} /> : <Cpu size={12} />}
-          <span>{isGpu ? tt('显卡加速就绪', 'GPU Ready') : tt('处理器兼容模式', 'Compatibility Mode')}</span>
+          <span>{isGpu ? tt('显卡就绪', 'GPU') : tt('兼容模式', 'CPU')}</span>
           <span className="zrjd-status-ms">{formatFrameTimeLabel(telemetry?.frameMs)}</span>
         </div>
 
@@ -486,62 +482,52 @@ export function TopBar({
 
         <SkinPicker size="md" />
 
-        {(onOpenTranscriptWorkspace || onOpenSceneDetect) && (
+        {(onOpenVersionHistory || onOpenMcpGuide || onOpenSettings) && (
           <div
             className="zrjd-topbar-pill-group"
             role="group"
-            aria-label={tt('智能剪辑工具', 'Smart Edit Tools')}
+            aria-label={tt('工程与系统工具', 'Project & App Tools')}
           >
-            {onOpenTranscriptWorkspace && (
+            {onOpenVersionHistory && (
               <button
                 type="button"
-                className="zrjd-icon-btn zrjd-topbar-btn"
-                onClick={onOpenTranscriptWorkspace}
-                title={tt('本地语音转文字 / 删词剪辑 / 静音清理', 'Voice to Text / Text Cut / Silence Trim')}
-                aria-label={tt('文稿工作台', 'Transcript Workspace')}
+                className="zrjd-icon-btn"
+                onClick={onOpenVersionHistory}
+                title={tt('版本历史快照 ({key})', 'Version History ({key})', { key: versionKeyLabel })}
+                aria-label={tt('版本历史', 'Version History')}
               >
-                <Mic size={15} />
+                <History size={15} />
               </button>
             )}
-            {onOpenTranscriptWorkspace && onOpenSceneDetect && (
+            {onOpenVersionHistory && (onOpenMcpGuide || onOpenSettings) && (
               <span className="zrjd-btn-group-divider" aria-hidden="true" />
             )}
-            {onOpenSceneDetect && (
+            {onOpenMcpGuide && (
               <button
                 type="button"
-                className="zrjd-icon-btn zrjd-topbar-btn"
-                onClick={onOpenSceneDetect}
-                title={tt('镜头切分检测', 'Scene Cut Detection')}
-                aria-label={tt('镜头切分检测', 'Scene Cut Detection')}
+                className="zrjd-icon-btn"
+                onClick={onOpenMcpGuide}
+                title={tt('智能助手连接 (MCP / CLI)', 'Smart Assistant Connection')}
+                aria-label={tt('智能助手连接', 'Assistant Connection')}
               >
-                <ScanLine size={15} />
+                <Bot size={15} />
+              </button>
+            )}
+            {onOpenMcpGuide && onOpenSettings && (
+              <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            )}
+            {onOpenSettings && (
+              <button
+                type="button"
+                className="zrjd-icon-btn"
+                onClick={onOpenSettings}
+                title={tt('偏好设置', 'Settings')}
+                aria-label={tt('设置', 'Settings')}
+              >
+                <Settings size={15} />
               </button>
             )}
           </div>
-        )}
-
-        {onOpenVersionHistory && (
-          <button
-            type="button"
-            className="zrjd-icon-btn"
-            onClick={onOpenVersionHistory}
-            title={tt('版本历史快照 ({key})', 'Version History ({key})', { key: versionKeyLabel })}
-            aria-label={tt('版本历史', 'Version History')}
-          >
-            <History size={15} />
-          </button>
-        )}
-
-        {onOpenMcpGuide && (
-          <button
-            type="button"
-            className="zrjd-icon-btn"
-            onClick={onOpenMcpGuide}
-            title={tt('智能助手连接 (MCP / CLI)', 'Smart Assistant Connection')}
-            aria-label={tt('智能助手连接', 'Assistant Connection')}
-          >
-            <Bot size={15} />
-          </button>
         )}
 
         {availableUpdate?.ok && availableUpdate.hasUpdate && onOpenUpdates && (
@@ -558,18 +544,6 @@ export function TopBar({
           </button>
         )}
 
-        {onOpenSettings && (
-          <button
-            type="button"
-            className="zrjd-icon-btn"
-            onClick={onOpenSettings}
-            title={tt('偏好设置', 'Settings')}
-            aria-label={tt('设置', 'Settings')}
-          >
-            <Settings size={15} />
-          </button>
-        )}
-
         <button
           type="button"
           className="zrjd-btn zrjd-btn-primary zrjd-btn-md zrjd-topbar-export"
@@ -578,39 +552,39 @@ export function TopBar({
           <Download size={14} />
           {tt('导出视频', 'Export')}
         </button>
-
-        {platform === 'win32' && (
-          <div className="zrjd-win-controls">
-            <button
-              type="button"
-              className="zrjd-win-btn"
-              onClick={() => onWindowControl('minimize')}
-              title={tt('最小化', 'Minimize')}
-              aria-label={tt('最小化', 'Minimize')}
-            >
-              ─
-            </button>
-            <button
-              type="button"
-              className="zrjd-win-btn"
-              onClick={() => onWindowControl('maximize')}
-              title={isMaximized ? tt('还原', 'Restore') : tt('最大化', 'Maximize')}
-              aria-label={isMaximized ? tt('还原', 'Restore') : tt('最大化', 'Maximize')}
-            >
-              {isMaximized ? '❐' : '□'}
-            </button>
-            <button
-              type="button"
-              className="zrjd-win-btn zrjd-win-close"
-              onClick={() => onWindowControl('close')}
-              title={tt('关闭', 'Close')}
-              aria-label={tt('关闭', 'Close')}
-            >
-              ✕
-            </button>
-          </div>
-        )}
       </div>
+
+      {platform === 'win32' && (
+        <div className="zrjd-win-controls">
+          <button
+            type="button"
+            className="zrjd-win-btn"
+            onClick={() => onWindowControl('minimize')}
+            title={tt('最小化', 'Minimize')}
+            aria-label={tt('最小化', 'Minimize')}
+          >
+            ─
+          </button>
+          <button
+            type="button"
+            className="zrjd-win-btn"
+            onClick={() => onWindowControl('maximize')}
+            title={isMaximized ? tt('还原', 'Restore') : tt('最大化', 'Maximize')}
+            aria-label={isMaximized ? tt('还原', 'Restore') : tt('最大化', 'Maximize')}
+          >
+            {isMaximized ? '❐' : '□'}
+          </button>
+          <button
+            type="button"
+            className="zrjd-win-btn zrjd-win-close"
+            onClick={() => onWindowControl('close')}
+            title={tt('关闭', 'Close')}
+            aria-label={tt('关闭', 'Close')}
+          >
+            ✕
+          </button>
+        </div>
+      )}
     </header>
   );
 }

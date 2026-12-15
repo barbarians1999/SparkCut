@@ -29,8 +29,10 @@ import {
   ITEM_COLOR_BY_KIND,
   MARKER_HEX,
   computeTimelineBlockWidthPx,
+  computeTimelineRulerStepSec,
   computeVisibleFrameWindow,
   formatFramesTimecode,
+  formatTimelineRulerTime,
   formatVolumeDbText,
   getActiveDraggedAssetKind,
   getTrackHeightPx,
@@ -117,7 +119,7 @@ export function computeOverscanVisibleWindow(
   viewportWidthPx: number,
   pxPerFrame: number,
 ): TimelineFrameWindow {
-  const safePxPerFrame = Math.max(0.01, pxPerFrame);
+  const safePxPerFrame = Math.max(1e-4, pxPerFrame);
   const safeWidth = Math.max(320, viewportWidthPx);
   const rawStart = Math.floor(Math.max(0, scrollLeftPx) / safePxPerFrame);
   const rawEnd = Math.ceil((Math.max(0, scrollLeftPx) + safeWidth) / safePxPerFrame);
@@ -439,7 +441,6 @@ interface VirtualizedTrackLaneProps {
   onTransitionMouseDown: (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem, incomingItemId: string) => void;
   onTransitionContextMenu: (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem) => void;
   onSelectCue: (cueId: string | null) => void;
-  onPausePlayback?: () => void;
   onApplyEffect?: (assetId: string, targetItemId?: string) => Promise<void>;
   onSnapGuideChange: (frame: number | null) => void;
   onRunTool?: (toolName: string, args: Record<string, unknown>) => Promise<void>;
@@ -491,7 +492,6 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
   onTransitionMouseDown,
   onTransitionContextMenu,
   onSelectCue,
-  onPausePlayback,
   onApplyEffect,
   onSnapGuideChange,
   onRunTool,
@@ -692,7 +692,6 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
           selectedCueId={selectedCueId}
           disabled={disabled}
           onSelectCue={onSelectCue}
-          onPausePlayback={onPausePlayback}
           onSnapGuideChange={onSnapGuideChange}
           onRunTool={onRunTool}
           onToast={onNotify}
@@ -906,7 +905,6 @@ export interface ViewportTrackCanvasProps {
   onTransitionMouseDown: (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem, incomingItemId: string) => void;
   onTransitionContextMenu: (e: ReactMouseEvent<HTMLDivElement>, tr: TransitionItem) => void;
   onSelectCue: (cueId: string | null) => void;
-  onPausePlayback?: () => void;
   onApplyEffect?: (assetId: string, targetItemId?: string) => Promise<void>;
   onSnapGuideChange: (frame: number | null) => void;
   onRunTool?: (toolName: string, args: Record<string, unknown>) => Promise<void>;
@@ -1327,7 +1325,6 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
   onTransitionMouseDown,
   onTransitionContextMenu,
   onSelectCue,
-  onPausePlayback,
   onApplyEffect,
   onSnapGuideChange,
   onRunTool,
@@ -1394,12 +1391,17 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
     return s;
   }, [dragPreview, timeline.items]);
 
+  const effectiveCanvasWidthPx = Math.max(laneWidthPx, viewportMetrics.width);
+
   const ticks = useMemo(() => {
-    const stepSec =
-      zoomPxPerSec >= 90 ? 1 : zoomPxPerSec >= 35 ? 5 : zoomPxPerSec >= 12 ? 15 : 30;
+    const stepSec = computeTimelineRulerStepSec(zoomPxPerSec);
     const visStartSec = Math.max(0, Math.floor(visibleWindow.startFrame / fps / stepSec) * stepSec);
-    const visEndSec = Math.min(
+    const maxCanvasSec = Math.max(
       Math.ceil(minTimelineFrames / fps),
+      Math.ceil(effectiveCanvasWidthPx / Math.max(1e-4, zoomPxPerSec)),
+    );
+    const visEndSec = Math.min(
+      maxCanvasSec,
       Math.ceil(visibleWindow.endFrame / fps / stepSec) * stepSec,
     );
     const out: number[] = [];
@@ -1407,7 +1409,14 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
       out.push(s);
     }
     return out;
-  }, [fps, minTimelineFrames, visibleWindow.endFrame, visibleWindow.startFrame, zoomPxPerSec]);
+  }, [
+    effectiveCanvasWidthPx,
+    fps,
+    minTimelineFrames,
+    visibleWindow.endFrame,
+    visibleWindow.startFrame,
+    zoomPxPerSec,
+  ]);
 
   const visibleMarkers = useMemo(
     () =>
@@ -1426,7 +1435,7 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
     >
       <div
         className="zrjd-lanes-canvas"
-        style={{ width: `${laneWidthPx}px`, contain: 'layout style' }}
+        style={{ width: `${effectiveCanvasWidthPx}px`, contain: 'layout style' }}
         onMouseDown={onCanvasMouseDown}
         onMouseMove={onCanvasMouseMove}
       >
@@ -1438,7 +1447,7 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
               className="zrjd-ruler-tick"
               style={{ left: `${sec * zoomPxPerSec}px` }}
             >
-              <span>{formatShortTime(sec)}</span>
+              <span>{formatTimelineRulerTime(sec)}</span>
             </div>
           ))}
           {visibleMarkers.map((m) => {
@@ -1531,7 +1540,6 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
               onTransitionMouseDown={onTransitionMouseDown}
               onTransitionContextMenu={onTransitionContextMenu}
               onSelectCue={onSelectCue}
-              onPausePlayback={onPausePlayback}
               onApplyEffect={onApplyEffect}
               onSnapGuideChange={onSnapGuideChange}
               onRunTool={onRunTool}
@@ -1556,7 +1564,7 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
 
         {/* Main-Track Linkage Connector Lines during Drag */}
         {linkageLines.length > 0 && (
-          <svg className="zrjd-linkage-svg" width={laneWidthPx} height={totalTrackBottomPx}>
+          <svg className="zrjd-linkage-svg" width={effectiveCanvasWidthPx} height={totalTrackBottomPx}>
             {linkageLines.map((line) => (
               <line
                 key={line.id}

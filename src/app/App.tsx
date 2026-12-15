@@ -25,6 +25,7 @@ import { LibraryPanel, type LibraryTab } from './components/LibraryPanel';
 import { MultiWindowConflictBanner } from './components/MultiWindowConflictBanner';
 import { PanelResizer } from './components/PanelResizer';
 import { PreviewCanvas } from './components/PreviewCanvas';
+import type { AudioMeterDock } from './components/preview/AudioLevelMeter';
 import { ProjectDashboard } from './components/ProjectDashboard';
 import type { SettingsTab } from './components/SettingsModal';
 import { TimelinePanel } from './components/TimelinePanel';
@@ -57,6 +58,7 @@ const VersionHistoryModal = lazy(() =>
   import('./components/VersionHistoryModal').then((m) => ({ default: m.VersionHistoryModal })),
 );
 import {
+  clampTimelineZoom,
   extractEditableCuesForTrack,
   getMainTrackId,
   planTrackCollisionResolution,
@@ -247,6 +249,7 @@ export function App() {
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [selectedCueId, setSelectedCueId] = useState<string | null>(null);
+  const [selectedCueSeq, setSelectedCueSeq] = useState(0);
   const [selectedSubTarget, setSelectedSubTarget] = useState<ActiveSubSelection | null>(null);
   const [activeTool, setActiveTool] = useState<'select' | 'blade' | 'ripple' | 'slip'>('select');
   const [timelineNavStack, setTimelineNavStack] = useState<string[]>([]);
@@ -344,6 +347,24 @@ export function App() {
       return 270;
     }
   });
+  const [audioMeterDock, setAudioMeterDock] = useState<AudioMeterDock>(() => {
+    try {
+      const raw = localStorage.getItem('zrjd.layout.audioMeterDock');
+      return raw === 'timeline' || raw === 'preview' || raw === 'hidden' ? raw : 'timeline';
+    } catch {
+      return 'timeline';
+    }
+  });
+  const handleAudioMeterDockChange = useCallback((next: AudioMeterDock) => {
+    setAudioMeterDock(next);
+    try {
+      localStorage.setItem('zrjd.layout.audioMeterDock', next);
+    } catch {
+      // ignore
+    }
+  }, []);
+  const [previewMuted, setPreviewMuted] = useState(false);
+  const [previewAudioEngine, setPreviewAudioEngine] = useState<AudioPlaybackEngine | null>(null);
   const [isWindowMaximized, setIsWindowMaximized] = useState(false);
 
   useEffect(() => {
@@ -494,6 +515,9 @@ export function App() {
     (cueId: string | null, opts?: { fromPlaybackFollow?: boolean }) => {
       setSelectedCueId(cueId);
       if (cueId !== null) {
+        if (!opts?.fromPlaybackFollow) {
+          setSelectedCueSeq((s) => s + 1);
+        }
         setSelectedIds([]);
         setSelectedItemId(null);
         setSelectedSubTarget(null);
@@ -2343,14 +2367,14 @@ export function App() {
         if (timelineZoomActionsRef.current) {
           timelineZoomActionsRef.current.zoomIn();
         } else {
-          setZoomPxPerSec((z) => Math.min(180, z * 1.25));
+          setZoomPxPerSec((z) => clampTimelineZoom(z * 1.25));
         }
         return;
       case 'zoomOut':
         if (timelineZoomActionsRef.current) {
           timelineZoomActionsRef.current.zoomOut();
         } else {
-          setZoomPxPerSec((z) => Math.max(8, z / 1.25));
+          setZoomPxPerSec((z) => clampTimelineZoom(z / 1.25));
         }
         return;
       case 'zoomFit': {
@@ -2360,7 +2384,7 @@ export function App() {
           const lanesEl = document.querySelector('.zrjd-lanes-scroll') as HTMLElement | null;
           const vw = lanesEl?.clientWidth || 920;
           const durSec = Math.max(5, totalFrames / Math.max(1, activeTimeline.fps));
-          setZoomPxPerSec(Math.max(8, Math.min(180, (vw * 0.88) / durSec)));
+          setZoomPxPerSec(clampTimelineZoom((vw * 0.88) / durSec));
           if (lanesEl) lanesEl.scrollLeft = 0;
         }
         return;
@@ -3305,7 +3329,20 @@ export function App() {
               endRendererBusy();
             }
           }}
-          onAddAssetToTimeline={async (asset: MediaAsset) => {
+          onAddAssetToTimeline={async (asset: MediaAsset, explicitTrackId?: TrackId) => {
+            const targetTrack =
+              explicitTrackId && activeTimeline.tracks[explicitTrackId]
+                ? explicitTrackId
+                : undefined;
+            if (targetTrack && activeTimeline.tracks[targetTrack]?.locked) {
+              showToast(
+                tt(
+                  '目标轨道已锁定，请先解锁或切换到其他轨道',
+                  'Target track is locked; unlock or pick another track',
+                ),
+              );
+              return;
+            }
             const itemType = asset.kind === 'audio' ? 'audio' : asset.kind;
             await runUiTool('edit_item', {
               adds: [
@@ -3313,9 +3350,32 @@ export function App() {
                   type: itemType,
                   assetId: asset.id,
                   startFrame: playheadFrame,
+                  ...(targetTrack ? { track: targetTrack } : {}),
                 },
               ],
             });
+          }}
+          onSetDefaultImportTrack={async (trackId: TrackId, kind: 'video' | 'audio') => {
+            await runUiTool('edit_track', {
+              action: 'set_default_import',
+              trackId,
+              defaultFor: kind,
+            });
+          }}
+          onCreateAndSelectTrack={async (kind: 'video' | 'audio') => {
+            const res = (await runUiToolWithResult('edit_track', {
+              action: 'create',
+              kind,
+            })) as { created?: string[] } | null;
+            const newId = Array.isArray(res?.created) ? res.created[0] : undefined;
+            if (newId) {
+              await runUiTool('edit_track', {
+                action: 'set_default_import',
+                trackId: newId,
+                defaultFor: kind,
+              });
+            }
+            return newId ?? null;
           }}
           onForceProxy={async (asset: MediaAsset) => {
             await window.zrjdApi.requestProxyForAsset?.(asset.id, asset.src, { force: true });
@@ -3431,6 +3491,18 @@ export function App() {
             });
           }}
           onAddAuthoredItem={async (entry) => {
+            if (
+              typeof entry.track === 'string' &&
+              activeTimeline.tracks[entry.track]?.locked
+            ) {
+              showToast(
+                tt(
+                  '目标轨道已锁定，请先解锁或切换到其他轨道',
+                  'Target track is locked; unlock or pick another track',
+                ),
+              );
+              return;
+            }
             setSourcePreviewAssetId(null);
             await runUiTool('edit_item', { adds: [entry] });
           }}
@@ -3441,12 +3513,18 @@ export function App() {
           onOpenTranscriptWorkspace={handleOpenTranscriptWorkspace}
           onSeekFrame={seekToFrame}
           selectedCueId={selectedCueId}
+          selectedCueSeq={selectedCueSeq}
           onSelectCue={handleSelectCue}
           isPlaying={effectivePlaying}
           {...(libraryWatchProps as unknown as Partial<ComponentProps<typeof LibraryPanel>>)}
         />
 
         <PreviewCanvas
+          muted={previewMuted}
+          onMutedChange={setPreviewMuted}
+          audioMeterDock={audioMeterDock}
+          onAudioMeterDockChange={handleAudioMeterDockChange}
+          onAudioEngineChange={setPreviewAudioEngine}
           sourcePreviewAsset={
             sourcePreviewAssetId ? activeProject.media[sourcePreviewAssetId] ?? null : null
           }
@@ -3688,6 +3766,7 @@ export function App() {
           selectedSubTarget={selectedSubTarget}
           onSelectSubTarget={setSelectedSubTarget}
           selectedCueId={selectedCueId}
+          selectedCueSeq={selectedCueSeq}
           onSelectCue={handleSelectCue}
           isPlaying={effectivePlaying}
           onUpdateCaptions={handleUpdateCaptions}
@@ -3857,15 +3936,17 @@ export function App() {
 
       <TimelinePanel
         heightPx={timelineHeight}
+        audioEngine={previewAudioEngine}
+        audioMeterVisible={audioMeterDock === 'timeline'}
+        audioMuted={previewMuted}
+        onToggleAudioMute={() => setPreviewMuted((m) => !m)}
+        audioSeekSeq={seekEvent?.seq ?? 0}
+        onSwitchAudioMeterDock={() => handleAudioMeterDockChange('preview')}
         timeline={activeTimeline}
         playheadFrame={playheadFrame}
         isPlaying={effectivePlaying}
         totalFrames={totalFrames}
         selectedItemId={selectedItemId}
-        onPausePlayback={() => {
-          setShuttleSpeed(0);
-          setIsPlaying(false);
-        }}
         onApplyEffect={async (assetId: string, explicitItemId?: string) => {
           const targetId = explicitItemId ?? selectedItem?.id;
           if (!targetId) return;
@@ -3983,7 +4064,7 @@ export function App() {
           if (externalLocked) return;
           const asset = activeProject.media[assetId];
           const kind: 'video' | 'audio' =
-            asset?.kind === 'audio' || assetId.startsWith('library:sound:') ? 'audio' : 'video';
+            asset?.kind === 'audio' || /^library:(?:sound|bgm|sfx):/.test(assetId) ? 'audio' : 'video';
           if (
             trackId &&
             activeTimeline.tracks[trackId] &&

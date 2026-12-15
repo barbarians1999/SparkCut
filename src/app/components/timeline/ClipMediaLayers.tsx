@@ -242,13 +242,16 @@ function planVisibleSegments(opts: {
   const aspect = cellWidth / cellHeight;
   const tileW = Math.max(8, heightPx * aspect);
   const rate = Math.max(0.05, playbackRate || 1);
-  const tileSourceMs = ((tileW / Math.max(0.001, pxPerFrame)) * rate / fps) * 1000;
+  const tileSourceMs = ((tileW / Math.max(1e-4, pxPerFrame)) * rate / fps) * 1000;
 
   if (overviewStepMs <= 4_000 || overviewStepMs <= tileSourceMs * 1.35) {
     return [];
   }
 
   const chunkMs = tileSourceMs < 3_000 ? 16_000 : 64_000;
+  if (visEndMs - visStartMs > chunkMs * 4) {
+    return [];
+  }
   const framesPerChunk = 8;
   const firstIdx = Math.max(0, Math.floor(visStartMs / chunkMs));
   const lastIdx = Math.max(firstIdx, Math.floor(Math.max(visStartMs, visEndMs - 1) / chunkMs));
@@ -610,7 +613,7 @@ export const ClipMediaLayers = memo(function ClipMediaLayers({
   }, [busy]);
 
   const safeFps = Math.max(1, fps || 30);
-  const pxPerFrame = Math.max(0.01, pxPerSec / safeFps);
+  const pxPerFrame = Math.max(1e-4, pxPerSec / safeFps);
   const rate = Math.max(0.05, item.playbackRate ?? 1);
   const clipStart = item.startFrame;
   const clipEnd = clipStart + Math.max(1, item.durationInFrames);
@@ -839,7 +842,7 @@ export const ClipMediaLayers = memo(function ClipMediaLayers({
       let chosen = strips.find(
         (s) => targetMs >= s.metadata.startMs && targetMs <= s.metadata.endMs,
       );
-      if (!chosen) chosen = strips[0]!;
+      if (!chosen) chosen = overviewEntry?.ready ? overviewEntry : strips[0]!;
 
       const spanMs = Math.max(1, chosen.metadata.endMs - chosen.metadata.startMs);
       const localFrac = Math.max(0, Math.min(0.9999, (targetMs - chosen.metadata.startMs) / spanMs));

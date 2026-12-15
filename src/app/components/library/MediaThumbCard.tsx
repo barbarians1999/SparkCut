@@ -144,6 +144,7 @@ export interface MediaThumbCardProps {
   isUsed?: boolean;
   canReplaceSelected: boolean;
   disabled: boolean;
+  targetTrackName?: string;
   decodeBaseUrl?: string;
   decodeToken?: string;
   onClick: (asset: MediaAsset) => void;
@@ -159,6 +160,7 @@ export const MediaThumbCard: React.FC<MediaThumbCardProps> = memo(function Media
   isUsed = false,
   canReplaceSelected,
   disabled,
+  targetTrackName,
   decodeBaseUrl,
   decodeToken,
   onClick,
@@ -370,7 +372,11 @@ export const MediaThumbCard: React.FC<MediaThumbCardProps> = memo(function Media
               e.stopPropagation();
               onAddToTimeline(asset);
             }}
-            title={tt('添加到时间线', 'Add to Timeline')}
+            title={
+              targetTrackName
+                ? tt('添加到轨道 {track}', 'Add to {track}', { track: targetTrackName })
+                : tt('添加到时间线', 'Add to Timeline')
+            }
           >
             <Plus size={12} />
             {tt('添加', 'Add')}

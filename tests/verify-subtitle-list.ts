@@ -14,7 +14,9 @@ import {
 import {
   DEFAULT_SUBTITLE_WARN_CHARS,
   buildReplaceUpdates,
+  buildSingleCueReplaceUpdate,
   buildTimeShiftUpdates,
+  computeCenteredScrollTop,
   countCueVisibleChars,
   filterCuesByQuery,
   findActiveCueIndex,
@@ -25,6 +27,8 @@ import {
   planCueSplitAtCaret,
   planCueSplitByTime,
   resolveCueSeekFrame,
+  resolveSubtitleScrollBehavior,
+  splitTextByHighlightQuery,
   type SubtitleListCueLike,
 } from '../src/app/utils/subtitleListUtils';
 import { assert } from './test-helpers';
@@ -83,6 +87,61 @@ function runPureUtilTests(): void {
   assert(filterCuesByQuery(sampleCues, '').length === 4, 'filter empty');
   assert(filterCuesByQuery(sampleCues, 'INNER').length === 1, 'filter case insensitive');
   assert(filterCuesByQuery(sampleCues, '左人剪刀').length === 2, 'filter Chinese');
+  const byIndex = filterCuesByQuery(sampleCues, '#2');
+  assert(byIndex.length === 1 && byIndex[0]!.id === 'c2', 'filter by #index');
+  const byTimeRange = filterCuesByQuery(sampleCues, '00:03');
+  assert(
+    byTimeRange.length === 2 && byTimeRange[0]!.id === 'c1' && byTimeRange[1]!.id === 'c2',
+    'filter by mm:ss time matches start/end timestamps',
+  );
+  const byTimePadded = filterCuesByQuery(sampleCues, '00:03.5');
+  assert(byTimePadded.length === 1 && byTimePadded[0]!.id === 'c2', 'filter by mm:ss.t time');
+  const byTimeShort = filterCuesByQuery(sampleCues, '0:03.5');
+  assert(byTimeShort.length === 1 && byTimeShort[0]!.id === 'c2', 'filter by m:ss.t time');
+
+  const hlSegments = splitTextByHighlightQuery('竞技MOBA和moba游戏', 'moba');
+  assert(
+    hlSegments.length === 5 &&
+      hlSegments[1]!.match &&
+      hlSegments[1]!.text === 'MOBA' &&
+      hlSegments[3]!.match &&
+      hlSegments[3]!.text === 'moba',
+    'splitTextByHighlightQuery preserves original casing on case-insensitive matches',
+  );
+  const hlEmpty = splitTextByHighlightQuery('测试字幕', '');
+  assert(hlEmpty.length === 1 && !hlEmpty[0]!.match && hlEmpty[0]!.text === '测试字幕', 'highlight empty query');
+  const hlNoHit = splitTextByHighlightQuery('测试字幕', '不存在');
+  assert(hlNoHit.length === 1 && !hlNoHit[0]!.match && hlNoHit[0]!.text === '测试字幕', 'highlight no match');
+
+  // Vertical centering & jump behavior helpers
+  assert(
+    computeCenteredScrollTop(2000, 100, 400, -1400, 80, 5000) === 340,
+    'centers target row far above viewport',
+  );
+  assert(
+    computeCenteredScrollTop(100, 100, 400, 2100, 80, 5000) === 1940,
+    'centers target row far below viewport',
+  );
+  assert(
+    computeCenteredScrollTop(300, 100, 400, -180, 80, 5000) === 0,
+    'first row clamps scrollTop to 0',
+  );
+  assert(
+    computeCenteredScrollTop(4800, 100, 400, 620, 80, 5000) === 5000,
+    'last row clamps scrollTop to maxScrollTop',
+  );
+  assert(
+    resolveSubtitleScrollBehavior(100, 1200, 400, 'smooth') === 'auto',
+    'far jump (>1.5x viewport) uses instant auto scroll to prevent drift',
+  );
+  assert(
+    resolveSubtitleScrollBehavior(100, 350, 400, 'smooth') === 'smooth',
+    'nearby scroll uses smooth glide',
+  );
+  assert(
+    resolveSubtitleScrollBehavior(100, 200, 400, 'auto') === 'auto',
+    'explicit auto preference stays auto',
+  );
 
   assert(countCueVisibleChars('你好\n世界 ') === 4, 'countCueVisibleChars strips newlines & trims');
   assert(DEFAULT_SUBTITLE_WARN_CHARS === 22, 'DEFAULT_SUBTITLE_WARN_CHARS === 22');
@@ -92,6 +151,47 @@ function runPureUtilTests(): void {
   assert(rep.updates[0]!.text === '第一句星火剪' && rep.updates[1]!.text === '第二句测试字幕，星火剪很好用', 'replace text');
   assert(buildReplaceUpdates(sampleCues, '', 'x').updates.length === 0, 'replace empty find noop');
   assert(buildReplaceUpdates(sampleCues, '左人剪刀', '左人剪刀').updates.length === 0, 'replace identical noop');
+
+  const repCi = buildReplaceUpdates(sampleCues, 'inner', '内部');
+  assert(
+    repCi.matchedCues === 1 &&
+      repCi.replacementCount === 1 &&
+      repCi.updates[0]!.text === 'Overlapping 内部',
+    'replace is case-insensitive',
+  );
+  const repCasing = buildReplaceUpdates(sampleCues, 'overlapping', 'OVERLAPPING');
+  assert(
+    repCasing.matchedCues === 2 &&
+      repCasing.updates[0]!.text === 'OVERLAPPING outer' &&
+      repCasing.updates[1]!.text === 'OVERLAPPING inner',
+    'replace can fix casing when output differs',
+  );
+  assert(
+    buildReplaceUpdates(sampleCues, 'overlapping', 'Overlapping').updates.length === 0,
+    'replace skips cues where result equals original text',
+  );
+  const multiCue: SubtitleListCueLike = {
+    id: 'm1',
+    index: 0,
+    text: 'MOBA和moba很好玩',
+    startMs: 0,
+    endMs: 1000,
+  };
+  const singleRes = buildSingleCueReplaceUpdate(multiCue, 'moba', '竞技');
+  assert(
+    singleRes !== null &&
+      singleRes.replacementCount === 2 &&
+      singleRes.update.text === '竞技和竞技很好玩',
+    'buildSingleCueReplaceUpdate replaces multiple occurrences in one cue',
+  );
+  assert(
+    buildSingleCueReplaceUpdate(multiCue, '不存在', 'x') === null,
+    'buildSingleCueReplaceUpdate returns null when unmatched',
+  );
+  assert(
+    buildSingleCueReplaceUpdate(sampleCues[2]!, 'overlapping', 'Overlapping') === null,
+    'buildSingleCueReplaceUpdate returns null when output equals original text',
+  );
 
   const shiftNeg = buildTimeShiftUpdates(sampleCues, -1500, 120);
   assert(shiftNeg.shiftedCount === 4, 'shiftNeg count');

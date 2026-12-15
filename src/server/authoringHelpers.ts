@@ -723,20 +723,30 @@ export function buildInspectDigest(
 
 export function listBundledAudioFiles(): Array<{ id: string; name: string; path: string; category: string }> {
   const root = resolveAppAssetRoot();
-  const audioDir = path.join(root, 'assets', 'audio');
-  if (!existsSync(audioDir)) return [];
-  const entries = readdirSync(audioDir, { withFileTypes: true })
-    .filter((e) => e.isFile() && /\.(mp3|wav|m4a|ogg|flac)$/i.test(e.name))
-    .sort((a, b) => a.name.localeCompare(b.name));
-  return entries.map((e) => {
-    const base = path.basename(e.name, path.extname(e.name));
-    return {
-      id: `library:sound:${base}`,
-      name: base,
-      path: path.join(audioDir, e.name),
-      category: 'sound-effects',
-    };
-  });
+  const dirs: Array<{ dir: string; category: string }> = [
+    { dir: path.join(root, 'assets', 'audio'), category: 'bgm' },
+    { dir: path.join(root, 'assets', 'sound-effects'), category: 'sound-effects' },
+  ];
+  const seen = new Set<string>();
+  const out: Array<{ id: string; name: string; path: string; category: string }> = [];
+  for (const { dir, category } of dirs) {
+    if (!existsSync(dir)) continue;
+    const entries = readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isFile() && /\.(mp3|wav|m4a|ogg|flac)$/i.test(e.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      const base = path.basename(e.name, path.extname(e.name));
+      if (seen.has(base)) continue;
+      seen.add(base);
+      out.push({
+        id: `library:sound:${base}`,
+        name: base,
+        path: path.join(dir, e.name),
+        category,
+      });
+    }
+  }
+  return out;
 }
 
 let cachedFontList: Array<{ family: string; source: 'bundled' | 'google' | 'system'; path?: string }> | null = null;

@@ -122,7 +122,7 @@ export function computeVisibleFrameWindow(
   pxPerFrame: number,
   bufferFrames = 90,
 ): TimelineFrameWindow {
-  const safePxPerFrame = Math.max(0.01, pxPerFrame);
+  const safePxPerFrame = Math.max(1e-4, pxPerFrame);
   const safeWidth = Math.max(320, viewportWidthPx);
   const rawStart = Math.floor(Math.max(0, scrollLeftPx) / safePxPerFrame);
   const rawEnd = Math.ceil((Math.max(0, scrollLeftPx) + safeWidth) / safePxPerFrame);
@@ -590,12 +590,51 @@ export function getActiveDraggedAssetKind(): string | null {
   return activeDraggedAssetKind;
 }
 
-export const TIMELINE_ZOOM_MIN = 8;
+export const TIMELINE_ZOOM_MIN = 0.4;
 export const TIMELINE_ZOOM_MAX = 180;
+export const TIMELINE_ZOOM_SLIDER_MAX = 1000;
 
 export function clampTimelineZoom(pxPerSec: number): number {
   if (!Number.isFinite(pxPerSec)) return 40;
   return Math.max(TIMELINE_ZOOM_MIN, Math.min(TIMELINE_ZOOM_MAX, pxPerSec));
+}
+
+export function timelineZoomToSliderValue(pxPerSec: number): number {
+  const clamped = clampTimelineZoom(pxPerSec);
+  const ratio = Math.log(clamped / TIMELINE_ZOOM_MIN) / Math.log(TIMELINE_ZOOM_MAX / TIMELINE_ZOOM_MIN);
+  return Math.round(Math.max(0, Math.min(1, ratio)) * TIMELINE_ZOOM_SLIDER_MAX);
+}
+
+export function sliderValueToTimelineZoom(sliderValue: number): number {
+  if (!Number.isFinite(sliderValue)) return 40;
+  const t = Math.max(0, Math.min(1, sliderValue / TIMELINE_ZOOM_SLIDER_MAX));
+  return clampTimelineZoom(TIMELINE_ZOOM_MIN * Math.pow(TIMELINE_ZOOM_MAX / TIMELINE_ZOOM_MIN, t));
+}
+
+export function formatTimelineZoomPercent(pxPerSec: number): string {
+  const pct = (clampTimelineZoom(pxPerSec) / 40) * 100;
+  return pct < 10 ? `${pct.toFixed(1)}%` : `${Math.round(pct)}%`;
+}
+
+export function computeTimelineRulerStepSec(zoomPxPerSec: number): number {
+  const safeZoom = Number.isFinite(zoomPxPerSec) ? zoomPxPerSec : 40;
+  if (safeZoom >= 90) return 1;
+  if (safeZoom >= 35) return 5;
+  if (safeZoom >= 12) return 15;
+  if (safeZoom >= 4) return 30;
+  if (safeZoom >= 1.8) return 60;
+  if (safeZoom >= 0.9) return 120;
+  if (safeZoom >= 0.35) return 300;
+  return 600;
+}
+
+export function formatTimelineRulerTime(seconds: number): string {
+  const totalSec = Math.max(0, Math.round(seconds));
+  const ss = totalSec % 60;
+  const mm = Math.floor(totalSec / 60) % 60;
+  const hh = Math.floor(totalSec / 3600);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return hh > 0 ? `${hh}:${pad2(mm)}:${pad2(ss)}` : `${pad2(mm)}:${pad2(ss)}`;
 }
 
 export interface TimelineZoomAnchor {

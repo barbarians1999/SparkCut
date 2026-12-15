@@ -2,10 +2,12 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
   Cpu,
+  Film,
   FolderInput,
   FolderOpen,
   FolderPlus,
   Mic,
+  Music,
   Palette,
   Pause,
   Play,
@@ -16,7 +18,7 @@ import {
   Trash2,
   Type,
 } from 'lucide-react';
-import { PillSelect } from './ui/PillSelect';
+import { PillSelect, type PillSelectOption } from './ui/PillSelect';
 import { SegmentedTabsContainer, SlideTabPanel } from './ui/SegmentedTabs';
 import { MediaThumbCard } from './library/MediaThumbCard';
 import {
@@ -70,7 +72,6 @@ import { MediaCleanupModal } from './MediaCleanupModal';
 import { SubtitleListPanel, type UpdateCaptionsResult } from './library/SubtitleListPanel';
 import {
   extractEditableCuesForTrack,
-  resolveDefaultTargetTrack,
   setActiveDraggedAssetKind,
   trackKindOfTimeline,
 } from './timeline/timelineUtils';
@@ -160,7 +161,9 @@ export interface LibraryPanelProps extends LibraryPanelWatchProps {
   onImportFolder?: () => Promise<void>;
   onImportDroppedPaths?: (paths: string[]) => Promise<void>;
   onOpenCleanup?: () => void;
-  onAddAssetToTimeline: (asset: MediaAsset) => Promise<void>;
+  onAddAssetToTimeline: (asset: MediaAsset, trackId?: TrackId) => Promise<void>;
+  onSetDefaultImportTrack?: (trackId: TrackId, kind: 'video' | 'audio') => Promise<void>;
+  onCreateAndSelectTrack?: (kind: 'video' | 'audio') => Promise<TrackId | null>;
   onForceProxy?: (asset: MediaAsset) => Promise<void>;
   onRemoveAsset?: (asset: MediaAsset) => Promise<void>;
   onRefreshProject?: () => Promise<void>;
@@ -173,6 +176,7 @@ export interface LibraryPanelProps extends LibraryPanelWatchProps {
   onOpenTranscriptWorkspace?: () => void;
   onSeekFrame?: (frame: number) => void;
   selectedCueId?: string | null;
+  selectedCueSeq?: number;
   onSelectCue?: (cueId: string | null, opts?: { fromPlaybackFollow?: boolean }) => void;
   isPlaying?: boolean;
   selectedAssetId?: string | null;
@@ -199,6 +203,8 @@ export const LibraryPanel = memo(function LibraryPanel({
   onImportDroppedPaths,
   onOpenCleanup,
   onAddAssetToTimeline,
+  onSetDefaultImportTrack,
+  onCreateAndSelectTrack,
   onForceProxy,
   onRemoveAsset,
   onRefreshProject,
@@ -211,6 +217,7 @@ export const LibraryPanel = memo(function LibraryPanel({
   onOpenTranscriptWorkspace,
   onSeekFrame,
   selectedCueId,
+  selectedCueSeq = 0,
   onSelectCue,
   isPlaying = false,
   selectedAssetId,
@@ -248,6 +255,12 @@ export const LibraryPanel = memo(function LibraryPanel({
   const [internalCleanupOpen, setInternalCleanupOpen] = useState(false);
   const [localImporting, setLocalImporting] = useState(false);
   const [assetMenu, setAssetMenu] = useState<{ x: number; y: number; asset: MediaAsset } | null>(null);
+  const [sfxMenu, setSfxMenu] = useState<{
+    x: number;
+    y: number;
+    entry: BundledAudioEntry;
+    title: string;
+  } | null>(null);
   const [userTextStyles, setUserTextStyles] = useState<SavedTextStyleItem[]>(() =>
     loadUserSavedTextStyles(),
   );
@@ -362,15 +375,18 @@ export const LibraryPanel = memo(function LibraryPanel({
   }, [tab]);
 
   useEffect(() => {
-    if (!assetMenu) return;
-    const close = () => setAssetMenu(null);
+    if (!assetMenu && !sfxMenu) return;
+    const close = () => {
+      setAssetMenu(null);
+      setSfxMenu(null);
+    };
     window.addEventListener('click', close);
     window.addEventListener('scroll', close, true);
     return () => {
       window.removeEventListener('click', close);
       window.removeEventListener('scroll', close, true);
     };
-  }, [assetMenu]);
+  }, [assetMenu, sfxMenu]);
 
   useEffect(() => {
     if (watchRules) {
@@ -425,11 +441,133 @@ export const LibraryPanel = memo(function LibraryPanel({
     [onSelectAsset],
   );
 
+  const videoTrackIds = useMemo(
+    () => timeline.trackOrder.filter((id) => trackKindOfTimeline(timeline, id) === 'video'),
+    [timeline],
+  );
+  const audioTrackIds = useMemo(
+    () => timeline.trackOrder.filter((id) => trackKindOfTimeline(timeline, id) === 'audio'),
+    [timeline],
+  );
+
+  const resolvePreferredTrack = useCallback(
+    (kind: 'video' | 'audio'): TrackId => {
+      const configured = timeline.interaction?.defaultImportTracks?.[kind];
+      if (
+        configured &&
+        timeline.tracks[configured] &&
+        trackKindOfTimeline(timeline, configured) === kind &&
+        !timeline.tracks[configured]?.locked
+      ) {
+        return configured;
+      }
+      const selectedTid = timeline.interaction?.selectedTrackId;
+      if (
+        selectedTid &&
+        timeline.tracks[selectedTid] &&
+        trackKindOfTimeline(timeline, selectedTid) === kind &&
+        !timeline.tracks[selectedTid]?.locked
+      ) {
+        return selectedTid;
+      }
+      if (kind === 'video') {
+        const mainId = timeline.interaction?.mainTrackId;
+        if (
+          mainId &&
+          timeline.tracks[mainId] &&
+          trackKindOfTimeline(timeline, mainId) === 'video' &&
+          !timeline.tracks[mainId]?.locked
+        ) {
+          return mainId;
+        }
+        if (timeline.tracks['V1'] && !timeline.tracks['V1']?.locked) {
+          return 'V1';
+        }
+      }
+      const list = kind === 'video' ? videoTrackIds : audioTrackIds;
+      const firstUnlocked = list.find((id) => !timeline.tracks[id]?.locked);
+      if (firstUnlocked) return firstUnlocked;
+      return list[0] ?? (kind === 'audio' ? 'A1' : 'V1');
+    },
+    [audioTrackIds, timeline, videoTrackIds],
+  );
+
+  const targetVideoTrack = useMemo(
+    () => resolvePreferredTrack('video'),
+    [resolvePreferredTrack],
+  );
+  const targetAudioTrack = useMemo(
+    () => resolvePreferredTrack('audio'),
+    [resolvePreferredTrack],
+  );
+
+  const shortTrackName = useCallback(
+    (tid: TrackId): string => timeline.tracks[tid]?.name?.trim() || tid,
+    [timeline.tracks],
+  );
+
+  const formatTrackLabel = useCallback(
+    (tid: TrackId): string => {
+      const cfg = timeline.tracks[tid];
+      const base = cfg?.name?.trim() || tid;
+      const isMain = tid === timeline.interaction?.mainTrackId;
+      return `${base}${isMain ? ' ★' : ''}${cfg?.locked ? ` (${tt('锁定', 'Locked')})` : ''}`;
+    },
+    [timeline.interaction?.mainTrackId, timeline.tracks, tt],
+  );
+
+  const CREATE_VIDEO_TRACK_VAL = '__create_video__';
+  const CREATE_AUDIO_TRACK_VAL = '__create_audio__';
+
+  const videoTrackOptions = useMemo<PillSelectOption[]>(() => {
+    const opts: PillSelectOption[] = videoTrackIds.map((tid) => ({
+      value: tid,
+      label: formatTrackLabel(tid),
+      disabled: Boolean(timeline.tracks[tid]?.locked),
+    }));
+    if (onCreateAndSelectTrack) {
+      opts.push({
+        value: CREATE_VIDEO_TRACK_VAL,
+        label: tt('+ 新建视频轨', '+ New Video Track'),
+      });
+    }
+    return opts;
+  }, [formatTrackLabel, onCreateAndSelectTrack, timeline.tracks, tt, videoTrackIds]);
+
+  const audioTrackOptions = useMemo<PillSelectOption[]>(() => {
+    const opts: PillSelectOption[] = audioTrackIds.map((tid) => ({
+      value: tid,
+      label: formatTrackLabel(tid),
+      disabled: Boolean(timeline.tracks[tid]?.locked),
+    }));
+    if (onCreateAndSelectTrack) {
+      opts.push({
+        value: CREATE_AUDIO_TRACK_VAL,
+        label: tt('+ 新建音频轨', '+ New Audio Track'),
+      });
+    }
+    return opts;
+  }, [audioTrackIds, formatTrackLabel, onCreateAndSelectTrack, timeline.tracks, tt]);
+
+  const handleTargetTrackSelect = useCallback(
+    (kind: 'video' | 'audio', val: string) => {
+      if (val === CREATE_VIDEO_TRACK_VAL || val === CREATE_AUDIO_TRACK_VAL) {
+        void onCreateAndSelectTrack?.(kind);
+        return;
+      }
+      if (timeline.tracks[val]) {
+        void onSetDefaultImportTrack?.(val, kind);
+      }
+    },
+    [onCreateAndSelectTrack, onSetDefaultImportTrack, timeline.tracks],
+  );
+
   const handleCardAddToTimeline = useCallback(
     (asset: MediaAsset) => {
-      void onAddAssetToTimeline(asset);
+      const targetTrack = asset.kind === 'audio' ? targetAudioTrack : targetVideoTrack;
+      void onAddAssetToTimeline(asset, targetTrack);
     },
-    [onAddAssetToTimeline],
+    [onAddAssetToTimeline, targetAudioTrack, targetVideoTrack],
   );
 
   const isCompatibleReplaceTarget = useCallback(
@@ -615,12 +753,6 @@ export const LibraryPanel = memo(function LibraryPanel({
       setInternalCleanupOpen(true);
     }
   };
-
-  const targetVideoTrack = resolveDefaultTargetTrack(
-    timeline,
-    'video',
-    timeline.interaction?.selectedTrackId,
-  );
 
   const handleAddSolidBackdrop = () => {
     if (solidMode === 'gradient') {
@@ -938,6 +1070,40 @@ export const LibraryPanel = memo(function LibraryPanel({
           <SlideTabPanel tabKey={tab} tabOrder={tabs.map((t) => t.id)}>
           {tab === 'media' && (
             <div className="zrjd-lib-section">
+              <div className="zrjd-lib-target-bar is-dual" data-lib-target-bar="media">
+                <div
+                  className="zrjd-lib-target-slot"
+                  title={tt('点击 + 添加视频/图片/底图时的目标轨道', 'Target track when clicking + on visual media')}
+                >
+                  <Film size={12} className="zrjd-lib-target-icon is-video" />
+                  <PillSelect
+                    size="sm"
+                    className="zrjd-lib-target-select"
+                    data-lib-target-select="video"
+                    aria-label={tt('目标视频轨', 'Target Video Track')}
+                    disabled={disabled || videoTrackOptions.length === 0}
+                    value={targetVideoTrack}
+                    options={videoTrackOptions}
+                    onChange={(val) => handleTargetTrackSelect('video', val)}
+                  />
+                </div>
+                <div
+                  className="zrjd-lib-target-slot"
+                  title={tt('点击 + 添加音频时的目标轨道', 'Target track when clicking + on audio media')}
+                >
+                  <Music size={12} className="zrjd-lib-target-icon is-audio" />
+                  <PillSelect
+                    size="sm"
+                    className="zrjd-lib-target-select"
+                    data-lib-target-select="audio"
+                    aria-label={tt('目标音频轨', 'Target Audio Track')}
+                    disabled={disabled || audioTrackOptions.length === 0}
+                    value={targetAudioTrack}
+                    options={audioTrackOptions}
+                    onChange={(val) => handleTargetTrackSelect('audio', val)}
+                  />
+                </div>
+              </div>
               {watchDrawerOpen && (
                 <div className="zrjd-lib-drawer">
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
@@ -1051,6 +1217,9 @@ export const LibraryPanel = memo(function LibraryPanel({
                         isUsed={usedAssetIds.has(asset.id) || usedAssetSrcs.has(asset.src)}
                         canReplaceSelected={isCompatibleReplaceTarget(asset)}
                         disabled={disabled}
+                        targetTrackName={shortTrackName(
+                          asset.kind === 'audio' ? targetAudioTrack : targetVideoTrack,
+                        )}
                         decodeBaseUrl={decodeBaseUrl}
                         decodeToken={decodeToken}
                         onClick={handleCardClick}
@@ -1172,6 +1341,23 @@ export const LibraryPanel = memo(function LibraryPanel({
 
           {tab === 'sfx' && (
             <div className="zrjd-lib-section">
+              <div className="zrjd-lib-target-bar" data-lib-target-bar="sfx">
+                <span className="zrjd-lib-target-label">
+                  <Music size={12} className="zrjd-lib-target-icon is-audio" />
+                  {tt('音频轨', 'Audio Track')}
+                </span>
+                <PillSelect
+                  size="sm"
+                  className="zrjd-lib-target-select"
+                  data-lib-target-select="sfx-audio"
+                  aria-label={tt('目标音频轨', 'Target Audio Track')}
+                  disabled={disabled || audioTrackOptions.length === 0}
+                  value={targetAudioTrack}
+                  options={audioTrackOptions}
+                  onChange={(val) => handleTargetTrackSelect('audio', val)}
+                />
+              </div>
+
               <SegmentedTabsContainer activeKey={audioCat} className="zrjd-chip-group zrjd-seg-chip-group">
                 {(
                   [
@@ -1207,6 +1393,10 @@ export const LibraryPanel = memo(function LibraryPanel({
                         key={entry.id}
                         className="zrjd-asset-card"
                         draggable={!disabled}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setSfxMenu({ x: e.clientX, y: e.clientY, entry, title });
+                        }}
                         onDragStart={(e) => {
                           if (disabled) {
                             e.preventDefault();
@@ -1251,12 +1441,15 @@ export const LibraryPanel = memo(function LibraryPanel({
                         onClick={() =>
                           void onAddAuthoredItem({
                             type: 'audio',
+                            track: targetAudioTrack,
                             assetId: entry.id,
                             name: title,
                             startFrame: getPlayheadFrame(),
                           })
                         }
-                        title={tt('添加到播放头', 'Add at playhead')}
+                        title={tt('添加到 {track}', 'Add to {track}', {
+                          track: shortTrackName(targetAudioTrack),
+                        })}
                       >
                         <Plus size={14} />
                       </button>
@@ -1478,6 +1671,23 @@ export const LibraryPanel = memo(function LibraryPanel({
 
           {tab === 'authoring' && (
             <div className="zrjd-lib-section">
+              <div className="zrjd-lib-target-bar" data-lib-target-bar="authoring">
+                <span className="zrjd-lib-target-label">
+                  <Film size={12} className="zrjd-lib-target-icon is-video" />
+                  {tt('目标轨道', 'Target Track')}
+                </span>
+                <PillSelect
+                  size="sm"
+                  className="zrjd-lib-target-select"
+                  data-lib-target-select="authoring-video"
+                  aria-label={tt('目标视频轨', 'Target Video Track')}
+                  disabled={disabled || videoTrackOptions.length === 0}
+                  value={targetVideoTrack}
+                  options={videoTrackOptions}
+                  onChange={(val) => handleTargetTrackSelect('video', val)}
+                />
+              </div>
+
               <button
                 type="button"
                 className="zrjd-btn zrjd-btn-primary"
@@ -1486,6 +1696,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                 onClick={() =>
                   void onAddAuthoredItem({
                     type: 'text',
+                    track: targetVideoTrack,
                     startFrame: getPlayheadFrame(),
                     durationInFrames: timeline.fps * 4,
                     text: tt('输入文字内容', 'Enter Text'),
@@ -1546,6 +1757,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                       } else {
                         void onAddAuthoredItem({
                           type: 'text',
+                          track: targetVideoTrack,
                           startFrame: getPlayheadFrame(),
                           durationInFrames: timeline.fps * 4,
                           text: card.name,
@@ -1742,6 +1954,23 @@ export const LibraryPanel = memo(function LibraryPanel({
 
             return (
               <div className="zrjd-lib-section">
+                <div className="zrjd-lib-target-bar" data-lib-target-bar="explainers">
+                  <span className="zrjd-lib-target-label">
+                    <Film size={12} className="zrjd-lib-target-icon is-video" />
+                    {tt('目标轨道', 'Target Track')}
+                  </span>
+                  <PillSelect
+                    size="sm"
+                    className="zrjd-lib-target-select"
+                    data-lib-target-select="explainers-video"
+                    aria-label={tt('目标视频轨', 'Target Video Track')}
+                    disabled={disabled || videoTrackOptions.length === 0}
+                    value={targetVideoTrack}
+                    options={videoTrackOptions}
+                    onChange={(val) => handleTargetTrackSelect('video', val)}
+                  />
+                </div>
+
                 {!hasAnyMatch && (
                   <div className="zrjd-empty-hint">
                     {tt('未找到匹配的图卡、底板或图形', 'No matching graphics or backdrops found')}
@@ -1764,6 +1993,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                           onClick={() =>
                             void onAddAuthoredItem({
                               type: 'motion-graphic',
+                              track: targetVideoTrack,
                               templateId: tpl.id,
                               startFrame: getPlayheadFrame(),
                               durationInFrames: tpl.durationInFrames,
@@ -1854,6 +2084,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                           onClick={() =>
                             void onAddAuthoredItem({
                               type: 'shape',
+                              track: targetVideoTrack,
                               startFrame: getPlayheadFrame(),
                               durationInFrames: timeline.fps * 4,
                               shapeKind: s.id,
@@ -1889,6 +2120,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                             onClick={() =>
                               void onAddAuthoredItem({
                                 type: 'camera',
+                                track: targetVideoTrack,
                                 startFrame: getPlayheadFrame(),
                                 durationInFrames: timeline.fps * 5,
                                 cameraPreset: cid,
@@ -1910,6 +2142,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                           onClick={() =>
                             void onAddAuthoredItem({
                               type: 'mosaic',
+                              track: targetVideoTrack,
                               startFrame: getPlayheadFrame(),
                               durationInFrames: timeline.fps * 3,
                               name: tt('局部马赛克遮挡', 'Local Mosaic Blur'),
@@ -1962,6 +2195,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                   isPlaying={isPlaying}
                   disabled={disabled}
                   selectedCueId={selectedCueId}
+                  selectedCueSeq={selectedCueSeq}
                   onSelectCue={onSelectCue}
                   onSeekFrame={onSeekFrame}
                   onUpdateCaptions={onUpdateCaptions}
@@ -2145,6 +2379,7 @@ export const LibraryPanel = memo(function LibraryPanel({
               setTextStyleMenu(null);
               void onAddAuthoredItem({
                 type: 'text',
+                track: targetVideoTrack,
                 startFrame: getPlayheadFrame(),
                 durationInFrames: timeline.fps * 4,
                 text: target.name,
@@ -2189,15 +2424,21 @@ export const LibraryPanel = memo(function LibraryPanel({
       )}
 
       {/* Right-click context menu for media pool items */}
-      {assetMenu && (
+      {assetMenu && (() => {
+        const isAudioAsset = assetMenu.asset.kind === 'audio';
+        const defaultTrack = isAudioAsset ? targetAudioTrack : targetVideoTrack;
+        const unlockedCompatible = (isAudioAsset ? audioTrackIds : videoTrackIds).filter(
+          (tid) => !timeline.tracks[tid]?.locked,
+        );
+        return (
         <div
           className="zrjd-context-menu"
           style={{
             position: 'fixed',
-            left: Math.min(assetMenu.x, window.innerWidth - 210),
-            top: Math.min(assetMenu.y, window.innerHeight - 180),
+            left: Math.min(assetMenu.x, window.innerWidth - 220),
+            top: Math.min(assetMenu.y, window.innerHeight - 220),
             zIndex: 2500,
-            minWidth: 190,
+            minWidth: 200,
             padding: 4,
             borderRadius: 8,
             border: '1px solid var(--border-strong)',
@@ -2215,12 +2456,34 @@ export const LibraryPanel = memo(function LibraryPanel({
             onClick={() => {
               const target = assetMenu.asset;
               setAssetMenu(null);
-              void onAddAssetToTimeline(target);
+              void onAddAssetToTimeline(target, defaultTrack);
             }}
           >
             <Plus size={13} />
-            <span>{tt('添加到播放头', 'Add at Playhead')}</span>
+            <span>
+              {tt('添加到 {track}', 'Add to {track}', { track: shortTrackName(defaultTrack) })}
+            </span>
           </button>
+          {unlockedCompatible.length >= 2 && (
+            <div className="zrjd-ctx-track-row" data-ctx-track-picker="true">
+              <span className="zrjd-ctx-track-label">{tt('指定轨道', 'Track')}</span>
+              {unlockedCompatible.map((tid) => (
+                <button
+                  key={tid}
+                  type="button"
+                  className={`zrjd-ctx-track-pill${tid === defaultTrack ? ' is-active' : ''}`}
+                  disabled={disabled}
+                  onClick={() => {
+                    const target = assetMenu.asset;
+                    setAssetMenu(null);
+                    void onAddAssetToTimeline(target, tid);
+                  }}
+                >
+                  {shortTrackName(tid)}
+                </button>
+              ))}
+            </div>
+          )}
           <button
             type="button"
             className="zrjd-ctx-item"
@@ -2271,7 +2534,83 @@ export const LibraryPanel = memo(function LibraryPanel({
             </button>
           )}
         </div>
-      )}
+        );
+      })()}
+
+      {/* Right-click context menu for bundled SFX/BGM items */}
+      {sfxMenu && (() => {
+        const unlockedAudio = audioTrackIds.filter((tid) => !timeline.tracks[tid]?.locked);
+        return (
+          <div
+            className="zrjd-context-menu"
+            style={{
+              position: 'fixed',
+              left: Math.min(sfxMenu.x, window.innerWidth - 220),
+              top: Math.min(sfxMenu.y, window.innerHeight - 160),
+              zIndex: 2500,
+              minWidth: 200,
+              padding: 4,
+              borderRadius: 8,
+              border: '1px solid var(--border-strong)',
+              boxShadow: '0 12px 32px rgba(0,0,0,0.45)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 2,
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="zrjd-ctx-item"
+              disabled={disabled}
+              onClick={() => {
+                const { entry, title } = sfxMenu;
+                setSfxMenu(null);
+                void onAddAuthoredItem({
+                  type: 'audio',
+                  track: targetAudioTrack,
+                  assetId: entry.id,
+                  name: title,
+                  startFrame: getPlayheadFrame(),
+                });
+              }}
+            >
+              <Plus size={13} />
+              <span>
+                {tt('添加到 {track}', 'Add to {track}', {
+                  track: shortTrackName(targetAudioTrack),
+                })}
+              </span>
+            </button>
+            {unlockedAudio.length >= 2 && (
+              <div className="zrjd-ctx-track-row" data-ctx-track-picker="true">
+                <span className="zrjd-ctx-track-label">{tt('指定轨道', 'Track')}</span>
+                {unlockedAudio.map((tid) => (
+                  <button
+                    key={tid}
+                    type="button"
+                    className={`zrjd-ctx-track-pill${tid === targetAudioTrack ? ' is-active' : ''}`}
+                    disabled={disabled}
+                    onClick={() => {
+                      const { entry, title } = sfxMenu;
+                      setSfxMenu(null);
+                      void onAddAuthoredItem({
+                        type: 'audio',
+                        track: tid,
+                        assetId: entry.id,
+                        name: title,
+                        startFrame: getPlayheadFrame(),
+                      });
+                    }}
+                  >
+                    {shortTrackName(tid)}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {confirmRemoveAsset && (
         <div

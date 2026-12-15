@@ -34,6 +34,7 @@ import {
   DEFAULT_SUBTITLE_WARN_CHARS,
   buildReplaceUpdates,
   buildTimeShiftUpdates,
+  computeCenteredScrollTop,
   countCueVisibleChars,
   filterCuesByQuery,
   findActiveCueIndex,
@@ -45,6 +46,8 @@ import {
   planCueSplitByTime,
   realCueId,
   resolveCueSeekFrame,
+  resolveSubtitleScrollBehavior,
+  splitTextByHighlightQuery,
 } from '../../utils/subtitleListUtils';
 import { extractEditableCuesForTrack } from '../timeline/timelineUtils';
 
@@ -105,17 +108,69 @@ function resolveClickCaretOffset(
   return fallbackLength;
 }
 
+function findScrollableContainer(el: HTMLElement): HTMLElement | null {
+  let cur: HTMLElement | null = el.parentElement;
+  while (cur) {
+    const style = typeof window !== 'undefined' ? window.getComputedStyle(cur) : null;
+    const overflowY = style?.overflowY ?? '';
+    if (
+      (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') &&
+      cur.scrollHeight > cur.clientHeight + 1
+    ) {
+      return cur;
+    }
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function scrollSubtitleRowToCenter(
+  rowEl: HTMLElement | null | undefined,
+  preferred: 'auto' | 'smooth' = 'smooth',
+): void {
+  if (!rowEl) return;
+  const container = findScrollableContainer(rowEl);
+  if (container && container.clientHeight > 0) {
+    const containerRect = container.getBoundingClientRect();
+    const rowRect = rowEl.getBoundingClientRect();
+    const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+    const targetTop = computeCenteredScrollTop(
+      container.scrollTop,
+      containerRect.top,
+      container.clientHeight,
+      rowRect.top,
+      rowRect.height,
+      maxScrollTop,
+    );
+    const behavior = resolveSubtitleScrollBehavior(
+      container.scrollTop,
+      targetTop,
+      container.clientHeight,
+      preferred,
+    );
+    if (typeof container.scrollTo === 'function') {
+      container.scrollTo({ top: targetTop, behavior });
+    } else {
+      container.scrollTop = targetTop;
+    }
+    return;
+  }
+  rowEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: preferred });
+}
+
 export interface SubtitleListPanelProps {
   timeline: TimelineDoc;
   activeTrackId: TrackId;
   captionTracks: readonly TrackId[];
   onChangeTrackId: (trackId: TrackId) => void;
   searchQuery: string;
+  hideReplaceAction?: boolean;
   playheadFrame: number;
   playheadFrameRef?: MutableRefObject<number>;
   isPlaying?: boolean;
   disabled: boolean;
   selectedCueId?: string | null;
+  selectedCueSeq?: number;
   onSelectCue?: (cueId: string | null, opts?: { fromPlaybackFollow?: boolean }) => void;
   onSeekFrame?: (frame: number) => void;
   onUpdateCaptions: (args: Record<string, unknown>) => Promise<UpdateCaptionsResult>;
@@ -128,6 +183,7 @@ interface SubtitleCueRowProps {
   cueIndex: number;
   rowNum: number;
   text: string;
+  highlightQuery: string;
   startMs: number;
   endMs: number;
   prevCueId: string | null;
@@ -186,6 +242,7 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
   cueIndex,
   rowNum,
   text,
+  highlightQuery,
   startMs,
   endMs,
   prevCueId,
@@ -671,7 +728,17 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
             onSwitchEditText(cueId, startMs, endMs, offset);
           }}
         >
-          {text}
+          {highlightQuery
+            ? splitTextByHighlightQuery(text, highlightQuery).map((seg, idx) =>
+                seg.match ? (
+                  <mark key={idx} className="zrjd-sublist-match">
+                    {seg.text}
+                  </mark>
+                ) : (
+                  <span key={idx}>{seg.text}</span>
+                ),
+              )
+            : text}
         </div>
       )}
     </div>
@@ -684,11 +751,13 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
   captionTracks,
   onChangeTrackId,
   searchQuery,
+  hideReplaceAction = false,
   playheadFrame,
   playheadFrameRef,
   isPlaying = false,
   disabled,
   selectedCueId = null,
+  selectedCueSeq = 0,
   onSelectCue,
   onSeekFrame,
   onUpdateCaptions,
@@ -777,9 +846,12 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const rowElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
-  const prevExternalSelectedRef = useRef<string | null>(null);
+  const prevExternalSelectRef = useRef<{ cueId: string | null; seq: number }>({
+    cueId: null,
+    seq: -1,
+  });
   const prevAutoScrollActiveRef = useRef<string | null>(null);
-  const suppressNextSelectedScrollRef = useRef(false);
+  const localListSelectRef = useRef<{ cueId: string; at: number } | null>(null);
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
   const activeCueIdRef = useRef(activeCueId);
@@ -797,6 +869,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
   const visibleCueIdSetRef = useRef(visibleCueIdSet);
   visibleCueIdSetRef.current = visibleCueIdSet;
   const searchQueryRef = useRef(searchQuery);
+  const prevSearchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
   const prevPlaybackSyncRef = useRef<{ isPlaying: boolean; activeCueId: string | null }>({
     isPlaying: false,
@@ -829,28 +902,44 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
     setCaretRequest(null);
   }, [activeTrackId]);
 
-  // Scroll to cue when selected from the timeline
+  // Scroll to cue when selected from the timeline/preview/search
   useEffect(() => {
-    if (!selectedCueId || selectedCueId === prevExternalSelectedRef.current) {
-      prevExternalSelectedRef.current = selectedCueId ?? null;
+    if (!selectedCueId) {
+      prevExternalSelectRef.current = { cueId: null, seq: selectedCueSeq };
       return;
     }
-    const wasInitial = prevExternalSelectedRef.current === null;
-    prevExternalSelectedRef.current = selectedCueId;
-    if (suppressNextSelectedScrollRef.current) {
-      suppressNextSelectedScrollRef.current = false;
+    const prev = prevExternalSelectRef.current;
+    const cueChanged = selectedCueId !== prev.cueId;
+    const seqChanged = selectedCueSeq !== prev.seq;
+    const wasInitial = prev.cueId === null;
+    prevExternalSelectRef.current = { cueId: selectedCueId, seq: selectedCueSeq };
+    if (!cueChanged && !seqChanged) return;
+
+    const local = localListSelectRef.current;
+    if (local && local.cueId === selectedCueId && performance.now() - local.at < 300) {
+      localListSelectRef.current = null;
       return;
     }
-    if (isPlayingRef.current && selectedCueId === activeCueIdRef.current) {
+    localListSelectRef.current = null;
+
+    if (!seqChanged && isPlayingRef.current && selectedCueId === activeCueIdRef.current) {
       return;
     }
     const el = rowElsRef.current.get(selectedCueId);
-    el?.scrollIntoView({
-      block: 'center',
-      inline: 'nearest',
-      behavior: wasInitial ? 'auto' : 'smooth',
+    scrollSubtitleRowToCenter(el, wasInitial ? 'auto' : 'smooth');
+  }, [selectedCueId, selectedCueSeq, activeTrackId]);
+
+  // Restore scroll position to selected cue when clearing search filter
+  useEffect(() => {
+    const prevTrimmed = prevSearchQueryRef.current.trim();
+    const curTrimmed = searchQuery.trim();
+    prevSearchQueryRef.current = searchQuery;
+    if (!prevTrimmed || curTrimmed || !selectedCueId) return;
+    const rafId = requestAnimationFrame(() => {
+      scrollSubtitleRowToCenter(rowElsRef.current.get(selectedCueId), 'auto');
     });
-  }, [selectedCueId]);
+    return () => cancelAnimationFrame(rafId);
+  }, [searchQuery, selectedCueId]);
 
   // Auto-follow active cue during playback when not editing or filtering
   useEffect(() => {
@@ -868,7 +957,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
     if (prevAutoScrollActiveRef.current === activeCueId) return;
     prevAutoScrollActiveRef.current = activeCueId;
     const el = rowElsRef.current.get(activeCueId);
-    el?.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
+    scrollSubtitleRowToCenter(el, 'smooth');
   }, [followPlayhead, isPlaying, activeCueId, editingTextId, editingTimeId, searchQuery]);
 
   // Sync selected cue with the active cue during playback so there aren't two separate highlights
@@ -891,7 +980,6 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
     }
     if (searchQuery.trim() && !visibleCueIdSet.has(activeCueId)) return;
     if (captionTracks.length > 1 && !rowNumberById.has(selectedCueId)) return;
-    suppressNextSelectedScrollRef.current = true;
     onSelectCue(activeCueId, { fromPlaybackFollow: true });
     if (typeof document !== 'undefined') {
       const activeEl = document.activeElement as HTMLElement | null;
@@ -923,7 +1011,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
 
   const handleSelectAndSeek = useCallback(
     (cueId: string, startMs: number, endMs?: number) => {
-      suppressNextSelectedScrollRef.current = true;
+      localListSelectRef.current = { cueId, at: performance.now() };
       onSelectCue?.(cueId);
       const targetFrame = resolveCueSeekFrame(startMs, endMs, fps);
       onSeekFrame?.(targetFrame);
@@ -1006,14 +1094,14 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
             : undefined;
         if (rightCue?.id) {
           const nextId = rightCue.id;
-          suppressNextSelectedScrollRef.current = true;
+          localListSelectRef.current = { cueId: nextId, at: performance.now() };
           onSelectCueRef.current?.(nextId);
           if (typeof rightCue.start === 'number') {
             onSeekFrame?.(resolveCueSeekFrame(rightCue.start, rightCue.end, fps));
           }
           requestEditWithCaret(nextId, 0);
           requestAnimationFrame(() => {
-            rowElsRef.current.get(nextId)?.scrollIntoView({ block: 'center', inline: 'nearest' });
+            scrollSubtitleRowToCenter(rowElsRef.current.get(nextId), 'auto');
           });
         } else {
           setEditingTextId(null);
@@ -1077,7 +1165,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
         const targetId = mergedCue?.id ?? firstCue.id;
         const caretOffset =
           direction === 'prev' ? joined.joinCaretForBackward : joined.joinCaretForForward;
-        suppressNextSelectedScrollRef.current = true;
+        localListSelectRef.current = { cueId: targetId, at: performance.now() };
         onSelectCueRef.current?.(targetId);
         const curPlayheadMs = getLivePlayheadMs();
         if (
@@ -1090,7 +1178,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
         }
         requestEditWithCaret(targetId, caretOffset);
         requestAnimationFrame(() => {
-          rowElsRef.current.get(targetId)?.scrollIntoView({ block: 'center', inline: 'nearest' });
+          scrollSubtitleRowToCenter(rowElsRef.current.get(targetId), 'auto');
         });
         return true;
       } finally {
@@ -1108,7 +1196,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
       handleSelectAndSeek(targetCue.id, targetCue.startMs, targetCue.endMs);
       requestEditWithCaret(targetCue.id, caretOffset);
       requestAnimationFrame(() => {
-        rowElsRef.current.get(targetCue.id)?.scrollIntoView({ block: 'center', inline: 'nearest' });
+        scrollSubtitleRowToCenter(rowElsRef.current.get(targetCue.id), 'auto');
       });
     },
     [handleSelectAndSeek, requestEditWithCaret],
@@ -1420,19 +1508,21 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
           <span>{tt('导入SRT', 'SRT')}</span>
         </button>
 
-        <button
-          type="button"
-          className={`zrjd-btn zrjd-btn-sm${replaceOpen ? ' zrjd-btn-primary' : ''}`}
-          disabled={disabled || readOnly || cues.length === 0}
-          title={tt('批量查找替换字幕错别字', 'Batch find & replace')}
-          onClick={() => {
-            setReplaceOpen((v) => !v);
-            setShiftOpen(false);
-          }}
-        >
-          <ArrowRightLeft size={12} />
-          <span>{tt('替换', 'Replace')}</span>
-        </button>
+        {!hideReplaceAction && (
+          <button
+            type="button"
+            className={`zrjd-btn zrjd-btn-sm${replaceOpen ? ' zrjd-btn-primary' : ''}`}
+            disabled={disabled || readOnly || cues.length === 0}
+            title={tt('批量查找替换字幕错别字', 'Batch find & replace')}
+            onClick={() => {
+              setReplaceOpen((v) => !v);
+              setShiftOpen(false);
+            }}
+          >
+            <ArrowRightLeft size={12} />
+            <span>{tt('替换', 'Replace')}</span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -1508,7 +1598,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
         </div>
       )}
 
-      {replaceOpen && !readOnly && (
+      {!hideReplaceAction && replaceOpen && !readOnly && (
         <div className="zrjd-sublist-drawer">
           <div className="zrjd-sublist-drawer-row">
             <input
@@ -1678,6 +1768,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
               cueIndex={cue.index}
               rowNum={rowNumberById.get(cue.id) ?? cue.index + 1}
               text={cue.text}
+              highlightQuery={searchQuery.trim()}
               startMs={cue.startMs}
               endMs={cue.endMs}
               nextCueId={nextCueById.get(cue.id) ?? null}

@@ -34,7 +34,6 @@ export interface CaptionTrackLaneProps {
   selectedCueId: string | null;
   disabled?: boolean;
   onSelectCue: (cueId: string | null) => void;
-  onPausePlayback?: () => void;
   onSnapGuideChange?: (frame: number | null) => void;
   onRunTool?: (toolName: string, args: Record<string, unknown>) => Promise<void>;
   onToast?: (msg: string) => void;
@@ -57,7 +56,6 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
   selectedCueId,
   disabled = false,
   onSelectCue,
-  onPausePlayback,
   onSnapGuideChange,
   onRunTool,
   onToast,
@@ -148,7 +146,7 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
     const origDur = Math.max(minCueMs, origEnd - origStart);
     const prevCue = cueIdx > 0 ? cues[cueIdx - 1] : undefined;
     const nextCue = cueIdx + 1 < cues.length ? cues[cueIdx + 1] : undefined;
-    const thresholdFrames = Math.max(2, Math.round(8 / Math.max(0.01, pxPerFrame)));
+    const thresholdFrames = Math.max(2, Math.round(8 / Math.max(1e-4, pxPerFrame)));
     const dragSnapTargets = snapping
       ? insertFrameIntoSortedTargets(snapTargets, getPlayheadFrame ? getPlayheadFrame() : playheadFrame)
       : snapTargets;
@@ -175,9 +173,8 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
       if (!dragStarted) {
         if (Math.abs(ev.clientX - originX) < 3) return;
         dragStarted = true;
-        onPausePlayback?.();
       }
-      const rawDeltaFrames = (ev.clientX - originX) / Math.max(0.01, pxPerFrame);
+      const rawDeltaFrames = (ev.clientX - originX) / Math.max(1e-4, pxPerFrame);
       const rawDeltaMs = Math.round(rawDeltaFrames * frameMs);
       let guide: number | null = null;
       const nextOv: Record<string, { startMs: number; endMs: number }> = {};
@@ -378,7 +375,7 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
       onDoubleClick={(e) => {
         if (disabled || locked) return;
         const rect = e.currentTarget.getBoundingClientRect();
-        const frame = Math.max(0, Math.round((e.clientX - rect.left) / Math.max(0.01, pxPerFrame)));
+        const frame = Math.max(0, Math.round((e.clientX - rect.left) / Math.max(1e-4, pxPerFrame)));
         void addCueAtFrame(frame);
       }}
       title={disabled || locked ? undefined : tt('双击添加字幕句块', 'Double-click to add caption cue')}

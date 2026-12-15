@@ -1,6 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, Volume2, VolumeX } from 'lucide-react';
 import type { AudioPlaybackEngine } from '../../audio/AudioPlaybackEngine';
 import { useT } from '../../i18n/locale';
+
+export type AudioMeterDock = 'timeline' | 'preview' | 'hidden';
 
 export const AUDIO_METER_FLOOR_DB = -60;
 export const AUDIO_METER_CLIP_DB = -0.2;
@@ -28,6 +31,10 @@ export interface AudioLevelMeterProps {
   muted?: boolean;
   seekSeq?: number;
   className?: string;
+  docked?: boolean;
+  onToggleMute?: () => void;
+  dockPosition?: 'timeline' | 'preview';
+  onSwitchDock?: () => void;
 }
 
 export function AudioLevelMeter({
@@ -38,9 +45,13 @@ export function AudioLevelMeter({
   muted: mutedProp,
   seekSeq,
   className,
+  docked = false,
+  onToggleMute,
+  dockPosition,
+  onSwitchDock,
 }: AudioLevelMeterProps) {
   const { tt } = useT();
-  const isVertical = orientation === 'vertical';
+  const isVertical = docked || orientation === 'vertical';
   const [muted, setMuted] = useState(() =>
     Boolean(mutedProp ?? audioEngine?.getStereoLevels().muted),
   );
@@ -62,6 +73,15 @@ export function AudioLevelMeter({
     clipUntilR: 0,
     lastTs: 0,
   });
+
+  const clearClipLatch = useCallback(() => {
+    const st = stateRef.current;
+    st.clipUntilL = 0;
+    st.clipUntilR = 0;
+    const idleBg = 'var(--zrjd-meter-clip-idle, var(--cc-border, #2c2e36))';
+    if (leftClipRef.current) leftClipRef.current.style.background = idleBg;
+    if (rightClipRef.current) rightClipRef.current.style.background = idleBg;
+  }, []);
 
   useEffect(() => {
     let rafId = 0;
@@ -140,12 +160,12 @@ export function AudioLevelMeter({
       if (leftClipRef.current) {
         leftClipRef.current.style.background = clipL
           ? 'var(--cc-danger, #ff453a)'
-          : 'var(--cc-border, #2c2e36)';
+          : 'var(--zrjd-meter-clip-idle, var(--cc-border, #2c2e36))';
       }
       if (rightClipRef.current) {
         rightClipRef.current.style.background = clipR
           ? 'var(--cc-danger, #ff453a)'
-          : 'var(--cc-border, #2c2e36)';
+          : 'var(--zrjd-meter-clip-idle, var(--cc-border, #2c2e36))';
       }
       if (readoutRef.current) {
         const maxDb = Math.max(leftDb, rightDb);
@@ -202,11 +222,126 @@ export function AudioLevelMeter({
   }, [audioEngine, active, isVertical, tt, mutedProp, seekSeq]);
 
   const gradient = isVertical
-    ? 'linear-gradient(to top, #30d158 0%, #30d158 65%, #ffd60a 85%, #ff453a 100%)'
-    : 'linear-gradient(to right, #30d158 0%, #30d158 65%, #ffd60a 85%, #ff453a 100%)';
+    ? 'linear-gradient(to top, #30d158 0%, #30d158 70%, #ffd60a 88%, #ff453a 100%)'
+    : 'linear-gradient(to right, #30d158 0%, #30d158 70%, #ffd60a 88%, #ff453a 100%)';
 
   const trackThickness = compact ? 5 : 6;
   const trackLength = compact ? 74 : 112;
+
+  if (docked) {
+    const switchLabel =
+      dockPosition === 'timeline'
+        ? tt('固定到画面右侧', 'Dock to Preview Right')
+        : tt('固定到时间轴右侧', 'Dock to Timeline Right');
+    const muteLabel = muted ? tt('取消静音', 'Unmute') : tt('静音预览', 'Mute');
+
+    return (
+      <aside
+        className={`zrjd-audio-meter is-docked${muted ? ' is-muted' : ''}${className ? ` ${className}` : ''}`}
+        role="region"
+        aria-label={tt('立体声音量电平表', 'Stereo Audio Level Meter')}
+        title={tt('实时音量电平（-60dB ~ 0dB）', 'Real-time Stereo Audio Meter (-60dB to 0dB)')}
+      >
+        <span ref={readoutRef} className="zrjd-audio-meter-readout">
+          {muted ? tt('静音', 'MUTE') : '-∞'}
+        </span>
+
+        <div
+          className="zrjd-audio-meter-body"
+          onClick={clearClipLatch}
+          title={tt('实时音量电平（点击清除削波红灯）', 'Audio Level Meter (click to clear clip)')}
+        >
+          <div className="zrjd-audio-meter-scale" aria-hidden="true">
+            <span className="zrjd-audio-meter-scale-label is-top">0</span>
+            <span className="zrjd-audio-meter-scale-label" style={{ bottom: '80%' }}>
+              -12
+            </span>
+            <span className="zrjd-audio-meter-scale-label" style={{ bottom: '60%' }}>
+              -24
+            </span>
+            <span className="zrjd-audio-meter-scale-label" style={{ bottom: '20%' }}>
+              -48
+            </span>
+          </div>
+
+          <div className="zrjd-audio-meter-bars">
+            {[
+              { label: 'L', barRef: leftBarRef, peakRef: leftPeakRef, clipRef: leftClipRef },
+              { label: 'R', barRef: rightBarRef, peakRef: rightPeakRef, clipRef: rightClipRef },
+            ].map((ch) => (
+              <div key={ch.label} className="zrjd-audio-meter-channel">
+                <span
+                  ref={ch.clipRef}
+                  className="zrjd-audio-meter-clip"
+                  aria-label={
+                    ch.label === 'L'
+                      ? tt('左声道削波指示', 'Left Clip Indicator')
+                      : tt('右声道削波指示', 'Right Clip Indicator')
+                  }
+                />
+                <div
+                  className="zrjd-audio-meter-track"
+                  aria-label={
+                    ch.label === 'L'
+                      ? tt('左声道电平', 'Left Channel Level')
+                      : tt('右声道电平', 'Right Channel Level')
+                  }
+                >
+                  <div
+                    ref={ch.barRef}
+                    className="zrjd-audio-meter-fill"
+                    style={{
+                      background: gradient,
+                      clipPath: 'inset(100% 0 0 0)',
+                    }}
+                  />
+                  <div className="zrjd-audio-meter-ticks" aria-hidden="true" />
+                  <div ref={ch.peakRef} className="zrjd-audio-meter-peak" />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="zrjd-audio-meter-labels" aria-hidden="true">
+          <span className="zrjd-audio-meter-labels-spacer" />
+          <span className="zrjd-audio-meter-labels-lr">
+            <span>L</span>
+            <span>R</span>
+          </span>
+        </div>
+
+        {(onToggleMute || (onSwitchDock && dockPosition)) && (
+          <div className="zrjd-audio-meter-actions">
+            {onToggleMute && (
+              <button
+                type="button"
+                className={`zrjd-audio-meter-action-btn${muted ? ' is-muted' : ''}`}
+                onClick={onToggleMute}
+                aria-pressed={muted}
+                title={muteLabel}
+                aria-label={muteLabel}
+              >
+                {muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+              </button>
+            )}
+            {onSwitchDock && dockPosition && (
+              <button
+                type="button"
+                className="zrjd-audio-meter-action-btn"
+                data-audio-meter-switch="true"
+                onClick={onSwitchDock}
+                title={switchLabel}
+                aria-label={switchLabel}
+              >
+                {dockPosition === 'timeline' ? <ArrowUp size={12} /> : <ArrowDown size={12} />}
+              </button>
+            )}
+          </div>
+        )}
+      </aside>
+    );
+  }
 
   return (
     <aside

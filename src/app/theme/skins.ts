@@ -57,6 +57,13 @@ export interface SkinFamilyMeta {
 
 export const SKIN_FAMILIES: readonly SkinFamilyMeta[] = [
   {
+    id: 'prism',
+    nameZh: '卡片',
+    nameEn: 'Card',
+    taglineZh: '无边超椭圆浮卡 · 液态弹簧动效',
+    taglineEn: 'Borderless squircle cards & fluid spring motion',
+  },
+  {
     id: 'liquid-glass',
     nameZh: '毛玻璃',
     nameEn: 'Frosted Glass',
@@ -83,13 +90,6 @@ export const SKIN_FAMILIES: readonly SkinFamilyMeta[] = [
     nameEn: 'Minimalism',
     taglineZh: '哑光细线分隔 · 极简橙点',
     taglineEn: 'Matte hairline borders & Braun orange dot',
-  },
-  {
-    id: 'prism',
-    nameZh: '棱镜流光',
-    nameEn: 'Prism',
-    taglineZh: '无边超椭圆浮卡 · 液态弹簧动效',
-    taglineEn: 'Borderless squircle cards & fluid spring motion',
   },
 ];
 
@@ -548,7 +548,7 @@ const TOKEN_MATRIX: Record<SkinFamily, Record<ResolvedSkinMode, SkinTokens>> = {
 
 const SKIN_STORAGE_KEY = 'cc.skin';
 const MODE_PREF_STORAGE_KEY = 'cc.skin.modePref';
-const DEFAULT_FAMILY: SkinFamily = 'liquid-glass';
+const DEFAULT_FAMILY: SkinFamily = 'prism';
 const DEFAULT_MODE_PREF: SkinModePref = 'dark';
 
 export interface SkinSnapshot {
@@ -586,7 +586,7 @@ function normalizeFamily(raw: string | null | undefined): SkinFamily {
   }
   if (raw === 'studio' || raw.startsWith('studio-')) return 'studio';
   if (raw === 'minimalism' || raw.startsWith('minimalism-')) return 'minimalism';
-  if (raw === 'prism' || raw.startsWith('prism-') || raw === 'flclash') return 'prism';
+  if (raw === 'prism' || raw.startsWith('prism-') || raw === 'flclash' || raw === 'card') return 'prism';
   return DEFAULT_FAMILY;
 }
 

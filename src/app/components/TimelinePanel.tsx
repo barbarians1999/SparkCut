@@ -61,6 +61,8 @@ import type {
   TransitionType,
 } from '../../core/types';
 import type { ProxyStatus } from '../../media/ProxyManager';
+import type { AudioPlaybackEngine } from '../audio/AudioPlaybackEngine';
+import { AudioLevelMeter } from './preview/AudioLevelMeter';
 import { useT } from '../i18n/locale';
 import { SegmentedTabsContainer } from './ui/SegmentedTabs';
 import { formatShortcutForDisplay } from '../shortcuts';
@@ -92,8 +94,7 @@ import {
   type VolumeDragPreviewState,
 } from './timeline/ViewportTrackCanvas';
 import {
-  TIMELINE_ZOOM_MAX,
-  TIMELINE_ZOOM_MIN,
+  TIMELINE_ZOOM_SLIDER_MAX,
   TRACK_ROW_MAX_HEIGHT,
   TRACK_ROW_MIN_HEIGHT,
   canMoveTrackInGroup,
@@ -101,16 +102,18 @@ import {
   clampTimelineZoom,
   collectSnapTargets,
   computeAnchoredScrollLeft,
-  computeCursorZoomAnchor,
   computePlayheadZoomAnchor,
   computeTrackDeletePlan,
   findOverlappingMainClip,
   formatFramesTimecode,
+  formatTimelineZoomPercent,
   formatVolumeDbText,
   getMainTrackId,
   getTrackHeightPx,
   isTrackCompatibleWithClipKind,
   planTrackCollisionResolution,
+  sliderValueToTimelineZoom,
+  timelineZoomToSliderValue,
   trackKindOfTimeline,
   type TimelineToolMode,
   type TimelineZoomAnchor,
@@ -185,12 +188,17 @@ export interface TimelinePanelProps {
   selectedTransitionId?: string | null;
   onSelectTransition?: (transitionId: string | null, incomingItemId?: string) => void;
   hasSubSelection?: boolean;
-  onPausePlayback?: () => void;
   onApplyEffect?: (assetId: string, targetItemId?: string) => Promise<void>;
   heightPx?: number;
   zoomActionsRef?: {
     current: { zoomIn: () => void; zoomOut: () => void; zoomFit: () => void } | null;
   };
+  audioEngine?: AudioPlaybackEngine | null;
+  audioMeterVisible?: boolean;
+  audioMuted?: boolean;
+  onToggleAudioMute?: () => void;
+  audioSeekSeq?: number;
+  onSwitchAudioMeterDock?: () => void;
 }
 
 const P2_STYLE_ELEMENT_ID = 'zrjd-timeline-p2-styles';
@@ -1138,10 +1146,15 @@ export function TimelinePanel({
   selectedTransitionId: controlledSelectedTransitionId,
   onSelectTransition: controlledOnSelectTransition,
   hasSubSelection = false,
-  onPausePlayback,
   onApplyEffect,
   heightPx,
   zoomActionsRef,
+  audioEngine = null,
+  audioMeterVisible = false,
+  audioMuted = false,
+  onToggleAudioMute,
+  audioSeekSeq = 0,
+  onSwitchAudioMeterDock,
 }: TimelinePanelProps) {
   const { tt } = useT();
   const paneRef = useRef<HTMLElement | null>(null);
@@ -1631,11 +1644,6 @@ export function TimelinePanel({
   const pendingScrollAnchorRef = useRef<
     { kind: 'anchor'; anchor: TimelineZoomAnchor } | { kind: 'fit-zero' } | null
   >(null);
-  const wheelAnchorSessionRef = useRef<{
-    anchor: TimelineZoomAnchor;
-    clientX: number;
-    lastAt: number;
-  } | null>(null);
   const playheadAnchorSessionRef = useRef<{
     anchor: TimelineZoomAnchor;
     lastAt: number;
@@ -1668,7 +1676,6 @@ export function TimelinePanel({
     if (!el) return;
     lastKnownScrollLeftRef.current = el.scrollLeft;
     if (performance.now() - lastProgramScrollAtRef.current < 150) return;
-    wheelAnchorSessionRef.current = null;
     playheadAnchorSessionRef.current = null;
     if (!isPlayingRef.current) return;
     const playheadPx = playheadFrameRef.current * pxPerFrameRef.current;
@@ -1728,9 +1735,8 @@ export function TimelinePanel({
     (nextZoomRaw: number) => {
       const nextZoom = clampTimelineZoom(nextZoomRaw);
       const baseZoom = queuedZoomTargetRef.current ?? zoomPxPerSecRef.current;
-      if (Math.abs(nextZoom - baseZoom) < 0.001) return;
+      if (Math.abs(nextZoom - baseZoom) < 1e-5) return;
 
-      wheelAnchorSessionRef.current = null;
       const el = lanesRef.current;
       const viewW = el ? lanesClientWidthRef.current || el.clientWidth || 1000 : 1000;
       const scrollLeft = el ? el.scrollLeft : lastKnownScrollLeftRef.current;
@@ -1779,13 +1785,13 @@ export function TimelinePanel({
     const rightEdge = leftEdge + Math.max(40, viewW - 24);
 
     if (isPlaying) {
+      if (isScrubbingRulerRef.current) return;
       if (!wasPlaying) {
         userScrolledDuringPlayRef.current = false;
         if (playheadPx < leftEdge || playheadPx >= rightEdge) {
           lastProgramScrollAtRef.current = performance.now();
           el.scrollLeft = Math.max(0, playheadPx - 24);
           lastKnownScrollLeftRef.current = el.scrollLeft;
-          wheelAnchorSessionRef.current = null;
           playheadAnchorSessionRef.current = null;
         }
         return;
@@ -1804,7 +1810,6 @@ export function TimelinePanel({
           ? Math.max(0, playheadPx - Math.max(24, viewW - 48))
           : Math.max(0, playheadPx - 24);
         lastKnownScrollLeftRef.current = el.scrollLeft;
-        wheelAnchorSessionRef.current = null;
         playheadAnchorSessionRef.current = null;
       }
       return;
@@ -1816,7 +1821,6 @@ export function TimelinePanel({
         lastProgramScrollAtRef.current = performance.now();
         el.scrollLeft = Math.max(0, playheadPx - Math.min(80, viewW * 0.25));
         lastKnownScrollLeftRef.current = el.scrollLeft;
-        wheelAnchorSessionRef.current = null;
         playheadAnchorSessionRef.current = null;
       }
     }
@@ -1941,17 +1945,21 @@ export function TimelinePanel({
   const handleRulerMouseDownImpl = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('.zrjd-marker-pin, .zrjd-marker-range-bar')) return;
-    onPausePlayback?.();
     isScrubbingRulerRef.current = true;
     emitPreviewAxisFrame(null);
     setPlaybackActivity({ scrubbing: true });
-    onSeekFrame(frameFromClientX(e.clientX));
+    let lastFrame = frameFromClientX(e.clientX);
+    onSeekFrame(lastFrame);
     const onMove = (ev: MouseEvent) => {
       if (scrubRafRef.current !== null) cancelAnimationFrame(scrubRafRef.current);
       const cx = ev.clientX;
       scrubRafRef.current = requestAnimationFrame(() => {
         scrubRafRef.current = null;
-        onSeekFrame(frameFromClientX(cx));
+        const nextFrame = frameFromClientX(cx);
+        if (nextFrame !== lastFrame) {
+          lastFrame = nextFrame;
+          onSeekFrame(nextFrame);
+        }
       });
     };
     const onUp = () => {
@@ -1975,39 +1983,37 @@ export function TimelinePanel({
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
       if (e.deltaY === 0) return;
-      playheadAnchorSessionRef.current = null;
       const now = performance.now();
       if (!pendingZoomRef.current) {
-        const session = wheelAnchorSessionRef.current;
+        const session = playheadAnchorSessionRef.current;
         let anchor: TimelineZoomAnchor;
         let baseZoom: number;
         if (
           session &&
-          now - session.lastAt < 350 &&
-          Math.abs(e.clientX - session.clientX) <= 2
+          now - session.lastAt < 400 &&
+          session.anchor.anchorFrame === playheadFrameRef.current
         ) {
           anchor = session.anchor;
           baseZoom = queuedZoomTargetRef.current ?? zoomPxPerSecRef.current;
           session.lastAt = now;
         } else {
           const rect = el.getBoundingClientRect();
-          const viewW = el.clientWidth || rect.width || 1000;
-          const cursorOffsetX = Math.max(0, Math.min(viewW, e.clientX - rect.left));
-          anchor = computeCursorZoomAnchor(
+          const viewW = lanesClientWidthRef.current || el.clientWidth || rect.width || 1000;
+          anchor = computePlayheadZoomAnchor(
+            playheadFrameRef.current,
             el.scrollLeft,
             viewW,
-            cursorOffsetX,
             pxPerFrameRef.current,
           );
-          wheelAnchorSessionRef.current = { anchor, clientX: e.clientX, lastAt: now };
-          baseZoom = zoomPxPerSecRef.current;
+          playheadAnchorSessionRef.current = { anchor, lastAt: now };
+          baseZoom = queuedZoomTargetRef.current ?? zoomPxPerSecRef.current;
         }
         pendingZoomRef.current = {
           targetZoom: baseZoom,
           anchor,
         };
-      } else if (wheelAnchorSessionRef.current) {
-        wheelAnchorSessionRef.current.lastAt = now;
+      } else if (playheadAnchorSessionRef.current) {
+        playheadAnchorSessionRef.current.lastAt = now;
       }
       const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
       pendingZoomRef.current.targetZoom = clampTimelineZoom(
@@ -2019,7 +2025,7 @@ export function TimelinePanel({
           const pending = pendingZoomRef.current;
           pendingZoomRef.current = null;
           if (!pending) return;
-          if (Math.abs(pending.targetZoom - zoomPxPerSecRef.current) < 0.001) return;
+          if (Math.abs(pending.targetZoom - zoomPxPerSecRef.current) < 1e-5) return;
           pendingScrollAnchorRef.current = { kind: 'anchor', anchor: pending.anchor };
           queuedZoomTargetRef.current = pending.targetZoom;
           markZoomActivity();
@@ -2034,7 +2040,6 @@ export function TimelinePanel({
         e.preventDefault();
         el.scrollLeft = Math.max(0, el.scrollLeft + delta);
         lastKnownScrollLeftRef.current = el.scrollLeft;
-        wheelAnchorSessionRef.current = null;
         playheadAnchorSessionRef.current = null;
       }
       return;
@@ -2047,7 +2052,6 @@ export function TimelinePanel({
     const vw = el?.clientWidth ?? 1000;
     const durSec = Math.max(5, totalFrames / fpsRef.current);
     const targetZoom = clampTimelineZoom((vw * 0.88) / durSec);
-    wheelAnchorSessionRef.current = null;
     playheadAnchorSessionRef.current = null;
     pendingZoomRef.current = null;
     if (Math.abs(targetZoom - zoomPxPerSecRef.current) < 1e-6) {
@@ -2367,7 +2371,6 @@ export function TimelinePanel({
         container.scrollLeft = Math.max(0, origLeft - (ev.clientX - origX));
         container.scrollTop = Math.max(0, origTop - (ev.clientY - origY));
         lastKnownScrollLeftRef.current = container.scrollLeft;
-        wheelAnchorSessionRef.current = null;
         playheadAnchorSessionRef.current = null;
       };
       const onUp = () => {
@@ -2525,7 +2528,6 @@ export function TimelinePanel({
         if (!slipMoved) {
           if (Math.abs(ev.clientX - originX) < 3) return;
           slipMoved = true;
-          onPausePlayback?.();
         }
         const deltaFrames = Math.round((ev.clientX - originX) / pxPerFrame);
         latestDeltaFrames = deltaFrames;
@@ -2629,7 +2631,7 @@ export function TimelinePanel({
     const originY = e.clientY;
     const origStart = item.startFrame;
     const origDur = item.durationInFrames;
-    const thresholdFrames = Math.max(2, Math.round(8 / Math.max(0.01, pxPerFrame)));
+    const thresholdFrames = Math.max(2, Math.round(8 / Math.max(1e-4, pxPerFrame)));
     const excludeSet = new Set(origMap.keys());
     const sortedSnapFrames = timelineIndices.sortedSnapFrames;
     const snapFrameCounts = timelineIndices.snapFrameCounts;
@@ -2653,7 +2655,6 @@ export function TimelinePanel({
       if (!pointerMoved) {
         if (Math.hypot(ev.clientX - originX, ev.clientY - originY) < 3) return;
         pointerMoved = true;
-        onPausePlayback?.();
       }
       const rawDeltaFrames = Math.round((ev.clientX - originX) / pxPerFrame);
       let guide: number | null = null;
@@ -3095,7 +3096,6 @@ export function TimelinePanel({
       if (!dragStarted) {
         if (Math.abs(ev.clientX - originX) < 3) return;
         dragStarted = true;
-        onPausePlayback?.();
       }
       const deltaFrames = Math.round((ev.clientX - originX) / pxPerFrame);
       const raw = side === 'in' ? origFadeIn + deltaFrames : origFadeOut - deltaFrames;
@@ -3151,7 +3151,6 @@ export function TimelinePanel({
       if (!dragStarted) {
         if (Math.abs(ev.clientY - originY) < 3) return;
         dragStarted = true;
-        onPausePlayback?.();
       }
       const dy = originY - ev.clientY;
       const deltaVol = (dy / usableH) * 2.0;
@@ -4295,10 +4294,11 @@ export function TimelinePanel({
           <input
             type="range"
             aria-label={tt('时间轴缩放比例', 'Timeline zoom')}
-            min={TIMELINE_ZOOM_MIN}
-            max={TIMELINE_ZOOM_MAX}
-            value={Math.round(zoomPxPerSec)}
-            onChange={(e) => applyPlayheadAnchoredZoom(Number(e.target.value))}
+            min={0}
+            max={TIMELINE_ZOOM_SLIDER_MAX}
+            step={1}
+            value={timelineZoomToSliderValue(zoomPxPerSec)}
+            onChange={(e) => applyPlayheadAnchoredZoom(sliderValueToTimelineZoom(Number(e.target.value)))}
           />
           <button
             type="button"
@@ -4310,7 +4310,7 @@ export function TimelinePanel({
             <ZoomIn size={14} />
           </button>
           <span className="zrjd-zoom-label">
-            {Math.round((zoomPxPerSec / 40) * 100)}%
+            {formatTimelineZoomPercent(zoomPxPerSec)}
           </span>
         </div>
       </div>
@@ -4620,13 +4620,27 @@ export function TimelinePanel({
           onTransitionMouseDown={handleTransitionMouseDown}
           onTransitionContextMenu={handleTransitionContextMenu}
           onSelectCue={handleSelectCue}
-          onPausePlayback={onPausePlayback}
           onApplyEffect={onApplyEffect}
           onSnapGuideChange={setSnapGuideFrame}
           onRunTool={onRunTool}
           onCreateTrack={handleCreateTrack}
           onNotify={notify}
         />
+        {audioMeterVisible && (
+          <div className="zrjd-audio-meter-dock is-timeline" data-audio-meter-dock="timeline">
+            <AudioLevelMeter
+              audioEngine={audioEngine}
+              active={isPlaying}
+              orientation="vertical"
+              docked
+              muted={audioMuted}
+              onToggleMute={onToggleAudioMute}
+              dockPosition="timeline"
+              onSwitchDock={onSwitchAudioMeterDock}
+              seekSeq={audioSeekSeq}
+            />
+          </div>
+        )}
       </div>
 
       {/* Slip Two-Up Preview */}

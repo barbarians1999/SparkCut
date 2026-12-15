@@ -73,8 +73,11 @@ export function ProjectDashboard({
   const [aspectLabel, setAspectLabel] = useState('16:9');
   const [fps, setFps] = useState(30);
   const [creating, setCreating] = useState(false);
-  const [pendingDeleteProject, setPendingDeleteProject] = useState<ProjectSummary | null>(null);
-  const [deletingPermanent, setDeletingPermanent] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<{
+    project: ProjectSummary;
+    permanent: boolean;
+  } | null>(null);
+  const [deletingProject, setDeletingProject] = useState(false);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const renameComposingRef = useRef(false);
@@ -101,17 +104,17 @@ export function ProjectDashboard({
   }, [showCreate, creating]);
 
   useEffect(() => {
-    if (!pendingDeleteProject) return;
+    if (!pendingDelete) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !deletingPermanent) {
+      if (e.key === 'Escape' && !deletingProject) {
         e.preventDefault();
         e.stopPropagation();
-        setPendingDeleteProject(null);
+        setPendingDelete(null);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [pendingDeleteProject, deletingPermanent]);
+  }, [pendingDelete, deletingProject]);
 
   const defaultProjectName = tt('未命名视频作品', 'Untitled Video');
 
@@ -441,9 +444,11 @@ export function ProjectDashboard({
                         </button>
                       )}
                       <button
+                        type="button"
                         className="zrjd-btn zrjd-btn-sm zrjd-btn-danger"
-                        onClick={() => void onDeleteProject(p.id, false)}
+                        onClick={() => setPendingDelete({ project: p, permanent: false })}
                         title={tt('移入回收站', 'Move to Trash')}
+                        aria-label={tt('移入回收站', 'Move to Trash')}
                       >
                         <Trash2 size={13} />
                       </button>
@@ -460,7 +465,7 @@ export function ProjectDashboard({
                       <button
                         type="button"
                         className="zrjd-btn zrjd-btn-sm zrjd-btn-danger"
-                        onClick={() => setPendingDeleteProject(p)}
+                        onClick={() => setPendingDelete({ project: p, permanent: true })}
                       >
                         <Trash2 size={13} />
                         {tt('彻底删除', 'Delete Permanently')}
@@ -555,11 +560,11 @@ export function ProjectDashboard({
         </div>
       )}
 
-      {pendingDeleteProject && (
+      {pendingDelete && (
         <div
           className="zrjd-modal-backdrop"
           onClick={() => {
-            if (!deletingPermanent) setPendingDeleteProject(null);
+            if (!deletingProject) setPendingDelete(null);
           }}
         >
           <div
@@ -575,14 +580,16 @@ export function ProjectDashboard({
               <div className="zrjd-delete-confirm-title-row">
                 <AlertTriangle size={18} className="zrjd-delete-confirm-icon" aria-hidden="true" />
                 <h3 id="zrjd-delete-confirm-title">
-                  {tt('确认彻底删除作品', 'Confirm Permanent Deletion')}
+                  {pendingDelete.permanent
+                    ? tt('确认彻底删除作品', 'Confirm Permanent Deletion')
+                    : tt('确认移入回收站', 'Move Project to Trash')}
                 </h3>
               </div>
               <button
                 type="button"
                 className="zrjd-icon-btn zrjd-btn-sm"
-                disabled={deletingPermanent}
-                onClick={() => setPendingDeleteProject(null)}
+                disabled={deletingProject}
+                onClick={() => setPendingDelete(null)}
                 title={tt('关闭', 'Close')}
                 aria-label={tt('关闭', 'Close')}
               >
@@ -593,17 +600,24 @@ export function ProjectDashboard({
             <div className="zrjd-modal-body">
               <div className="zrjd-delete-confirm-project-box">
                 <span className="zrjd-delete-confirm-project-label">
-                  {tt('即将永久删除的作品', 'Project to be deleted permanently')}
+                  {pendingDelete.permanent
+                    ? tt('即将永久删除的作品', 'Project to be deleted permanently')
+                    : tt('即将移入回收站的作品', 'Project to move to Trash')}
                 </span>
                 <strong className="zrjd-delete-confirm-project-name">
-                  {pendingDeleteProject.name}
+                  {pendingDelete.project.name}
                 </strong>
               </div>
               <p id="zrjd-delete-confirm-desc" className="zrjd-delete-confirm-warning">
-                {tt(
-                  '此操作不可撤销：作品工程文件与仅由该作品引用的本地素材将被永久清理，无法从回收站恢复。',
-                  'This action cannot be undone. The project file and any unshared local assets will be permanently erased and cannot be recovered from Trash.',
-                )}
+                {pendingDelete.permanent
+                  ? tt(
+                      '此操作不可撤销：作品工程文件与仅由该作品引用的本地素材将被永久清理，无法从回收站恢复。',
+                      'This action cannot be undone. The project file and any unshared local assets will be permanently erased and cannot be recovered from Trash.',
+                    )
+                  : tt(
+                      '移入回收站后，你可以随时在「回收站」标签页中恢复该作品，或选择彻底删除。',
+                      'You can restore this project anytime from the Trash tab, or delete it permanently later.',
+                    )}
               </p>
             </div>
 
@@ -612,30 +626,35 @@ export function ProjectDashboard({
                 type="button"
                 className="zrjd-btn"
                 autoFocus
-                disabled={deletingPermanent}
-                onClick={() => setPendingDeleteProject(null)}
+                disabled={deletingProject}
+                onClick={() => setPendingDelete(null)}
               >
                 {tt('取消', 'Cancel')}
               </button>
               <button
                 type="button"
                 className="zrjd-btn zrjd-btn-danger-solid"
-                data-confirm-permanent-delete="true"
-                disabled={deletingPermanent}
+                data-confirm-permanent-delete={pendingDelete.permanent ? 'true' : undefined}
+                data-confirm-trash-delete={!pendingDelete.permanent ? 'true' : undefined}
+                disabled={deletingProject}
                 onClick={async () => {
-                  setDeletingPermanent(true);
+                  setDeletingProject(true);
                   try {
-                    await onDeleteProject(pendingDeleteProject.id, true);
-                    setPendingDeleteProject(null);
+                    await onDeleteProject(pendingDelete.project.id, pendingDelete.permanent);
+                    setPendingDelete(null);
                   } finally {
-                    setDeletingPermanent(false);
+                    setDeletingProject(false);
                   }
                 }}
               >
                 <Trash2 size={14} />
-                {deletingPermanent
-                  ? tt('正在彻底删除...', 'Deleting Permanently...')
-                  : tt('确认彻底删除', 'Confirm Permanent Delete')}
+                {pendingDelete.permanent
+                  ? deletingProject
+                    ? tt('正在彻底删除...', 'Deleting Permanently...')
+                    : tt('确认彻底删除', 'Confirm Permanent Delete')
+                  : deletingProject
+                    ? tt('正在移入回收站...', 'Moving to Trash...')
+                    : tt('确认移入回收站', 'Move to Trash')}
               </button>
             </div>
           </div>
