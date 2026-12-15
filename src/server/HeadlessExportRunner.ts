@@ -184,6 +184,7 @@ export interface ExportProgressEvent {
   readonly outputPath?: string;
   readonly bytes?: number;
   readonly error?: string;
+  readonly createdAt?: string;
   readonly updatedAt: string;
 }
 
@@ -559,13 +560,13 @@ function resolveScaledDimensions(
 function formatEtaTextZh(remainingSec: number): string {
   if (!Number.isFinite(remainingSec) || remainingSec <= 0) return '即将完成';
   const s = Math.ceil(remainingSec);
-  if (s < 60) return `预计剩余约 ${s} 秒`;
+  if (s < 60) return `预计剩余约 ${String(s).padStart(2, '0')} 秒`;
   const mins = Math.floor(s / 60);
   const secs = s % 60;
-  if (mins < 60) return secs > 0 ? `预计剩余约 ${mins} 分 ${secs} 秒` : `预计剩余约 ${mins} 分钟`;
+  if (mins < 60) return `预计剩余约 ${mins} 分 ${String(secs).padStart(2, '0')} 秒`;
   const hrs = Math.floor(mins / 60);
   const remMins = mins % 60;
-  return `预计剩余约 ${hrs} 小时 ${remMins} 分钟`;
+  return `预计剩余约 ${hrs} 小时 ${String(remMins).padStart(2, '0')} 分钟`;
 }
 
 function formatByteSizeZh(bytes: number): string {
@@ -690,6 +691,7 @@ export class HeadlessExportRunner {
       ...(nextRecord.outputPath ? { outputPath: nextRecord.outputPath } : {}),
       ...(typeof nextRecord.bytes === 'number' ? { bytes: nextRecord.bytes } : {}),
       ...(nextRecord.error ? { error: nextRecord.error } : {}),
+      createdAt: nextRecord.createdAt,
       updatedAt: new Date().toISOString(),
     };
     for (const cb of this.progressListeners) {

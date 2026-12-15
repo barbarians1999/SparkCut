@@ -42,6 +42,7 @@ import {
   readProjectLock,
 } from '../src/core/projectStore';
 import { sharedFontRegistry } from '../src/layers/FontRegistry';
+import { buildWindowsCliShims } from '../src/cli/windowsShims';
 import { AudioAssetCache } from '../src/media/AudioAssetCache';
 import { extractPcmWindow } from '../src/media/AudioMixPlanner';
 import type { ProjectDoc } from '../src/core/types';
@@ -232,7 +233,7 @@ function resolvePaths() {
       ? path.join(resourcesPath, 'public')
       : path.join(appRoot, 'public');
 
-  let appVersion = '0.2.2';
+  let appVersion = '0.2.3';
   const pkgPath = path.join(appRoot, 'package.json');
   if (existsSync(pkgPath)) {
     try {
@@ -305,22 +306,15 @@ export async function installCliToPath(appRoot: string): Promise<CliInstallResul
     const localAppData = process.env.LOCALAPPDATA?.trim() || path.join(os.homedir(), 'AppData', 'Local');
     const binDir = path.join(localAppData, 'ZuorenJiandao2', 'bin');
     const binPath = path.join(binDir, 'scut.cmd');
+    const ps1Path = path.join(binDir, 'scut.ps1');
     const legacyBinPath = path.join(binDir, 'zrjd.cmd');
+    const legacyPs1Path = path.join(binDir, 'zrjd.ps1');
     await mkdir(binDir, { recursive: true });
     await rm(legacyBinPath, { force: true }).catch(() => undefined);
-    const cmdBody = [
-      '@echo off',
-      'setlocal',
-      'where node >nul 2>nul',
-      'if %errorlevel%==0 (',
-      `  node "${cliEntry}" %*`,
-      ') else (',
-      '  set ELECTRON_RUN_AS_NODE=1',
-      `  "${process.execPath}" "${cliEntry}" %*`,
-      ')',
-      '',
-    ].join('\r\n');
+    await rm(legacyPs1Path, { force: true }).catch(() => undefined);
+    const { cmdBody, ps1Body } = buildWindowsCliShims(cliEntry, process.execPath);
     await writeFile(binPath, cmdBody, 'utf8');
+    await writeFile(ps1Path, ps1Body, 'utf8');
     const pathUpdated = await addWindowsUserPathEntry(binDir);
     if (pathUpdated && !(process.env.PATH ?? '').toLowerCase().includes(binDir.toLowerCase())) {
       process.env.PATH = `${binDir};${process.env.PATH ?? ''}`;

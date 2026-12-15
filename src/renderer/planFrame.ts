@@ -55,7 +55,8 @@ export interface PlanFrameOptions {
 }
 
 const MAX_SEQUENCE_DEPTH = 16;
-const LINGER_MS = 1500;
+export const CAPTION_LINGER_MS = 1500;
+const LINGER_MS = CAPTION_LINGER_MS;
 const CJK_RE = /[\u3000-\u30ff\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -382,7 +383,17 @@ function wordDisplayLength(text: string): number {
   return len;
 }
 
-function paginateWords(
+export function joinCaptionWords(ws: readonly { text: string }[]): string {
+  let out = '';
+  for (const w of ws) {
+    if (!w.text) continue;
+    if (out && !(CJK_RE.test(out.slice(-1)) && CJK_RE.test(w.text[0] ?? ''))) out += ' ';
+    out += w.text;
+  }
+  return out;
+}
+
+export function paginateWords(
   words: readonly TranscriptWord[],
   pacing: 'word' | 'phrase',
   maxWordsPerPage = 6,

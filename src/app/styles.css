@@ -1654,6 +1654,8 @@ input[type='range']::-moz-range-thumb {
 }
 .zrjd-mono-val {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
   color: var(--text-primary);
 }
 .zrjd-two-col {
@@ -2116,6 +2118,147 @@ input[type='range']::-moz-range-thumb {
 }
 .zrjd-verify-issue {
   font-size: 11px;
+}
+.zrjd-export-modal {
+  width: min(760px, 95vw);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+}
+.zrjd-export-modal .zrjd-modal-header {
+  padding: 10px 14px;
+  flex-shrink: 0;
+}
+.zrjd-export-modal .zrjd-export-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.zrjd-export-modal .zrjd-modal-body {
+  padding: 10px 14px;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+.zrjd-export-modal .zrjd-modal-footer {
+  padding: 9px 14px;
+  flex-shrink: 0;
+}
+.zrjd-export-modal .zrjd-field {
+  gap: 3px;
+}
+.zrjd-export-grid-3 {
+  display: grid;
+  grid-template-columns: 1.35fr 1.15fr 0.72fr;
+  gap: 8px;
+}
+.zrjd-export-grid-accel {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr;
+  gap: 8px;
+}
+.zrjd-export-grid-accel.has-custom {
+  grid-template-columns: 1.35fr 1fr 0.75fr;
+}
+@media (max-width: 600px) {
+  .zrjd-export-grid-3,
+  .zrjd-export-grid-accel,
+  .zrjd-export-grid-accel.has-custom {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+.zrjd-export-options-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+}
+.zrjd-export-options-row .zrjd-check-row {
+  white-space: nowrap;
+}
+.zrjd-export-preflight {
+  padding: 7px 12px;
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.zrjd-export-preflight.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
+}
+.zrjd-export-preflight-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.zrjd-export-preflight-title {
+  font-size: 12px;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.zrjd-export-reconnected-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  margin-left: 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 500;
+  background: var(--accent-soft);
+  color: var(--accent);
+  vertical-align: middle;
+}
+.zrjd-export-modal .zrjd-export-progress-card {
+  padding: 8px 12px;
+  gap: 5px;
+}
+.zrjd-exp-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+.zrjd-export-modal .zrjd-exp-row {
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+.zrjd-export-modal .zrjd-exp-row .zrjd-mono-val {
+  min-width: 4ch;
+  text-align: right;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.zrjd-export-modal .zrjd-exp-telemetry,
+.zrjd-export-modal .zrjd-export-preflight-row {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1;
+}
+.zrjd-export-modal .zrjd-exp-path {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  word-break: normal;
+}
+.zrjd-export-modal .zrjd-verify-box {
+  padding: 8px 10px;
+  gap: 4px;
 }
 .zrjd-error-box {
   padding: 8px 10px;

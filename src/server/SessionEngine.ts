@@ -157,7 +157,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.2.2';
+  return '0.2.3';
 }
 
 export interface ProjectCommittedEvent {
@@ -2733,7 +2733,14 @@ export class SessionEngine {
     }
 
     if (name === 'manage_media_pool') {
+      if (args.action === 'replace_asset') {
+        return this.handleReplaceAsset(doc, timeline, args);
+      }
       return this.handleManageMediaPool(doc, args);
+    }
+
+    if (name === 'replace_asset') {
+      return this.handleReplaceAsset(doc, timeline, args);
     }
 
     if (name === 'manage_versions') {
@@ -3268,8 +3275,13 @@ export class SessionEngine {
         return { ok: true, deletedAssetIds: targets.map((t) => t.id) };
       }
       case 'relink_asset': {
-        if (assetRefs.length !== 1) throw new Error('relink_asset 需要恰好一个 assetId。');
-        const asset = resolveAssetByIdOrPrefix(doc, assetRefs[0]!);
+        const relinkIds = assetRefs.length
+          ? assetRefs
+          : typeof args.assetId === 'string' && args.assetId.trim()
+            ? [args.assetId.trim()]
+            : [];
+        if (relinkIds.length !== 1) throw new Error('relink_asset 需要恰好一个 assetId。');
+        const asset = resolveAssetByIdOrPrefix(doc, relinkIds[0]!);
         const newSrc = String(args.src ?? '').trim();
         if (!newSrc) throw new Error('relink_asset 需要提供 src。');
         asset.src = newSrc;
@@ -3311,6 +3323,343 @@ export class SessionEngine {
     }
   }
 
+  private async handleReplaceAsset(
+    doc: ProjectDoc,
+    timeline: TimelineDoc,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const rawPath = String(args.path ?? args.src ?? args.newPath ?? '').trim();
+    if (!rawPath) {
+      throw new Error('replace_asset 需要提供新素材路径 (path)。');
+    }
+    const adapter = getPlatformAdapter();
+    const absPath = adapter.normalizePath(path.resolve(rawPath));
+    if (!existsSync(absPath)) {
+      throw new Error(`替换素材文件不存在: ${absPath}`);
+    }
+    const fileStat = await stat(absPath);
+    if (!fileStat.isFile()) {
+      throw new Error(`目标路径不是文件: ${absPath}`);
+    }
+    const ext = path.extname(absPath).toLowerCase();
+    if (!SUPPORTED_MEDIA_EXTS.has(ext)) {
+      throw new Error(`不支持的媒体格式 (${ext || 'unknown'})`);
+    }
+
+    const assetIdArg = typeof args.assetId === 'string' && args.assetId.trim() ? args.assetId.trim() : undefined;
+    const itemIdArg = typeof args.itemId === 'string' && args.itemId.trim() ? args.itemId.trim() : undefined;
+    const trackArg = typeof args.track === 'string' && args.track.trim() ? args.track.trim() : undefined;
+    const oldSrcArg = typeof args.oldSrc === 'string' && args.oldSrc.trim() ? args.oldSrc.trim() : undefined;
+
+    if (!assetIdArg && !itemIdArg && !trackArg && !oldSrcArg) {
+      throw new Error('replace_asset 需要至少提供一个定位参数：assetId、itemId、track 或 oldSrc。');
+    }
+
+    let targetAsset: MediaAsset | undefined;
+    let targetClip: TimelineItem | undefined;
+
+    if (assetIdArg) {
+      try {
+        targetAsset = resolveAssetByIdOrPrefix(doc, assetIdArg);
+      } catch (err) {
+        const byName = Object.values(doc.media).filter(
+          (a) => a.name === assetIdArg || a.sourceFilename === assetIdArg,
+        );
+        if (byName.length === 1) {
+          targetAsset = byName[0];
+        } else {
+          throw err;
+        }
+      }
+    } else if (oldSrcArg) {
+      const oldNorm = adapter.normalizePath(oldSrcArg);
+      const oldBase = path.basename(oldSrcArg);
+      const hasSep = oldSrcArg.includes('/') || oldSrcArg.includes('\\');
+      const byExact = Object.values(doc.media).filter(
+        (a) => a.src === oldNorm || a.src === oldSrcArg || a.originalFilePath === oldNorm,
+      );
+      if (byExact.length === 1) {
+        targetAsset = byExact[0];
+      } else if (!hasSep) {
+        const byBase = Object.values(doc.media).filter(
+          (a) => path.basename(a.src) === oldBase || a.sourceFilename === oldBase || a.name === oldBase,
+        );
+        if (byBase.length === 1) targetAsset = byBase[0];
+        else if (byBase.length > 1) {
+          throw new Error(`匹配到多个同名素材 "${oldBase}"，请改用 --asset <assetId> 或完整路径。`);
+        }
+      }
+      if (!targetAsset) {
+        const clipMatches = Object.values(timeline.items).filter(
+          (it) => it.src === oldNorm || it.src === oldSrcArg || (!hasSep && (path.basename(it.src ?? '') === oldBase || it.name === oldBase)),
+        );
+        if (clipMatches.length === 1) {
+          targetClip = clipMatches[0];
+          if (targetClip?.sourceAssetId) targetAsset = doc.media[targetClip.sourceAssetId];
+        } else if (clipMatches.length > 1) {
+          throw new Error(`匹配到 ${clipMatches.length} 个旧路径片段，请改用 --clip <itemId> 或 --asset <assetId>。`);
+        } else {
+          throw new Error(`找不到旧素材 "${oldSrcArg}"。`);
+        }
+      }
+    }
+
+    if (itemIdArg) {
+      targetClip = resolveItemByIdOrPrefix(timeline, itemIdArg);
+      if (!targetAsset && targetClip.sourceAssetId) {
+        targetAsset = doc.media[targetClip.sourceAssetId];
+      }
+    } else if (trackArg && !targetClip) {
+      const tid = resolveTrackId(timeline, trackArg);
+      const candidates = Object.values(timeline.items).filter(
+        (it) => it.track === tid && ['video', 'image', 'gif', 'svg', 'audio'].includes(it.kind),
+      );
+      if (candidates.length === 0) {
+        throw new Error(`轨道 "${tid}" 上没有可替换的音视频或图片片段。`);
+      }
+      if (candidates.length > 1) {
+        const listing = candidates.map((c) => `${c.id}(${c.name})`).join(', ');
+        throw new Error(`轨道 "${tid}" 上有 ${candidates.length} 个片段，请改用 --clip <itemId> 或 --asset <assetId> 指定：${listing}`);
+      }
+      targetClip = candidates[0]!;
+      if (!targetAsset && targetClip.sourceAssetId) {
+        targetAsset = doc.media[targetClip.sourceAssetId];
+      }
+    }
+
+    if (targetClip && !['video', 'image', 'gif', 'svg', 'audio'].includes(targetClip.kind)) {
+      throw new Error(`片段类型 "${targetClip.kind}" 不支持原位替换素材文件。`);
+    }
+
+    const hw = await probeHwPolicy();
+    const contentHash =
+      fileStat.size <= STREAM_SHA1_MAX_BYTES
+        ? await streamSha1Hex(absPath)
+        : sha1Hex(Buffer.from(`${absPath}|${fileStat.size}|${fileStat.mtimeMs}`));
+
+    let normalizedPath = absPath;
+    let imageCompatibility: ImageCompatibilityResult | undefined;
+    if (IMAGE_COMPAT_EXTS.has(ext)) {
+      imageCompatibility = await inspectImageCompatibility(absPath, {
+        cacheRoot: this.cacheDir,
+        dataDir: this.dataDir,
+        ffmpegPath: hw.ffmpegPath,
+      });
+      normalizedPath = imageCompatibility.normalizedPath;
+    }
+
+    const probed = await probeMedia(normalizedPath, timeline.fps, hw.ffprobePath);
+    const newKind: MediaAssetKind =
+      probed.kind === 'video' || probed.kind === 'image' || probed.kind === 'audio' || probed.kind === 'gif' || probed.kind === 'svg'
+        ? probed.kind
+        : 'file';
+    if (newKind === 'file') {
+      throw new Error(`无法识别的媒体类型: ${absPath}`);
+    }
+
+    const targetKind = targetClip?.kind ?? targetAsset?.kind;
+    if (targetKind) {
+      const targetIsAudio = targetKind === 'audio';
+      const newIsAudio = newKind === 'audio';
+      if (targetIsAudio !== newIsAudio) {
+        throw new Error('不支持跨类型原位替换：音频素材只能替换为音频，视觉素材只能替换为视频/图片。');
+      }
+    }
+
+    const newDurationInFrames =
+      probed.kind === 'image' || probed.kind === 'svg'
+        ? Math.max(1, Math.round(5 * timeline.fps))
+        : probed.durationSec > 0
+          ? Math.max(1, Math.round(probed.durationSec * timeline.fps))
+          : Math.max(1, probed.durationInFrames);
+
+    const newSourceRevision = `${contentHash.slice(0, 12)}-${Date.now()}`;
+
+    let effectiveScope: 'asset' | 'clip';
+    if (args.scope === 'asset' || args.scope === 'clip') {
+      effectiveScope = args.scope;
+    } else if (assetIdArg || oldSrcArg) {
+      effectiveScope = targetAsset ? 'asset' : 'clip';
+    } else if (targetAsset) {
+      let refCount = 0;
+      for (const tl of Object.values(doc.timelines)) {
+        for (const it of Object.values(tl.items)) {
+          if (
+            it.sourceAssetId === targetAsset.id ||
+            (!it.sourceAssetId && (it.src === targetAsset.src || (targetAsset.originalFilePath && it.src === targetAsset.originalFilePath)))
+          ) {
+            refCount += 1;
+          }
+        }
+      }
+      effectiveScope = refCount <= 1 ? 'asset' : 'clip';
+    } else {
+      effectiveScope = 'clip';
+    }
+
+    if (effectiveScope === 'asset' && !targetAsset && !targetClip) {
+      throw new Error('找不到要替换的媒体库素材。');
+    }
+
+    const affectedClips: Array<{ tl: TimelineDoc; item: TimelineItem }> = [];
+    if (effectiveScope === 'asset' && targetAsset) {
+      for (const tl of Object.values(doc.timelines)) {
+        for (const it of Object.values(tl.items)) {
+          if (
+            it.sourceAssetId === targetAsset.id ||
+            (!it.sourceAssetId && (it.src === targetAsset.src || (targetAsset.originalFilePath && it.src === targetAsset.originalFilePath)))
+          ) {
+            affectedClips.push({ tl, item: it });
+          }
+        }
+      }
+    } else if (targetClip) {
+      affectedClips.push({ tl: timeline, item: targetClip });
+    }
+
+    for (const { tl, item } of affectedClips) {
+      this.assertTrackUnlocked(tl, item.track);
+    }
+
+    const oldSrc = targetClip?.src ?? targetAsset?.src ?? '';
+    const oldDurationInFrames = targetClip?.durationInFrames ?? targetAsset?.durationInFrames ?? newDurationInFrames;
+    const oldSourceDur = targetAsset?.durationInFrames ?? targetClip?.sourceDurationInFrames ?? oldDurationInFrames;
+    const explicitName = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined;
+    const preserveName = args.preserveName === true;
+
+    let finalAsset: MediaAsset;
+    if (effectiveScope === 'asset' && targetAsset) {
+      targetAsset.src = normalizedPath;
+      Object.assign(targetAsset, {
+        originalFilePath: absPath,
+        sourceFilename: path.basename(absPath),
+      });
+      if (!preserveName) {
+        targetAsset.name = explicitName ?? path.basename(absPath);
+      }
+      targetAsset.kind = newKind;
+      targetAsset.durationInFrames = newDurationInFrames;
+      targetAsset.fps = probed.fps;
+      targetAsset.hasAudio = probed.hasAudio;
+      targetAsset.sourceContentHash = contentHash;
+      targetAsset.sourceSize = fileStat.size;
+      targetAsset.sourceModifiedAt = fileStat.mtimeMs;
+      targetAsset.sourceRevision = newSourceRevision;
+      if (newKind === 'audio') {
+        delete targetAsset.width;
+        delete targetAsset.height;
+      } else {
+        if (probed.width) targetAsset.width = probed.width;
+        if (probed.height) targetAsset.height = probed.height;
+      }
+      if (imageCompatibility && (imageCompatibility.isDisguised || imageCompatibility.isCmykOrTiff)) {
+        targetAsset.props = { ...(targetAsset.props ?? {}), imageCompatibility };
+      }
+      finalAsset = targetAsset;
+    } else {
+      const existingNew = Object.values(doc.media).find(
+        (a) => a.src === normalizedPath || a.sourceContentHash === contentHash,
+      );
+      if (existingNew) {
+        existingNew.sourceRevision = newSourceRevision;
+        finalAsset = existingNew;
+      } else {
+        const assetId = `asset-${randomUUID().slice(0, 8)}`;
+        finalAsset = {
+          id: assetId,
+          name: explicitName ?? path.basename(absPath),
+          sourceFilename: path.basename(absPath),
+          originalFilePath: absPath,
+          kind: newKind,
+          src: normalizedPath,
+          durationInFrames: newDurationInFrames,
+          fps: probed.fps,
+          hasAudio: probed.hasAudio,
+          sourceContentHash: contentHash,
+          sourceSize: fileStat.size,
+          sourceModifiedAt: fileStat.mtimeMs,
+          sourceRevision: newSourceRevision,
+          ...(probed.width ? { width: probed.width } : {}),
+          ...(probed.height ? { height: probed.height } : {}),
+          ...(targetAsset?.folderId ? { folderId: targetAsset.folderId } : {}),
+        };
+        doc.media[assetId] = finalAsset;
+      }
+    }
+
+    const syncDuration =
+      args.syncDuration === 'keep' || args.syncDuration === 'source' ? args.syncDuration : 'auto';
+
+    const updatedClips: Array<Record<string, unknown>> = [];
+    for (const { tl, item } of affectedClips) {
+      const prevClipDur = item.durationInFrames;
+      const prevSrcDur = item.sourceDurationInFrames ?? oldSourceDur;
+      item.sourceAssetId = finalAsset.id;
+      item.src = finalAsset.src;
+      Object.assign(item, {
+        sourceFilename: finalAsset.sourceFilename ?? finalAsset.name,
+        originalFilePath: finalAsset.originalFilePath ?? finalAsset.src,
+      });
+      item.sourceContentHash = finalAsset.sourceContentHash;
+      item.sourceRevision = finalAsset.sourceRevision;
+      item.sourceDurationInFrames = newDurationInFrames;
+      if (!preserveName) {
+        item.name = explicitName ?? finalAsset.name;
+      }
+      if (newKind !== 'audio') {
+        if (finalAsset.width) item.width = finalAsset.width;
+        if (finalAsset.height) item.height = finalAsset.height;
+        if (item.kind !== 'audio' && item.kind !== 'sequence') {
+          item.kind = newKind as TimelineItemKind;
+        }
+      }
+
+      const isFiniteMedia = item.kind !== 'image' && item.kind !== 'svg';
+      if (isFiniteMedia) {
+        const wasFullUntrimmed =
+          (item.srcInFrame ?? 0) === 0 &&
+          Math.abs((item.playbackRate ?? 1) - 1) < 1e-4 &&
+          prevSrcDur > 0 &&
+          Math.abs(prevClipDur - prevSrcDur) <= 2;
+        if (syncDuration === 'source' || (syncDuration === 'auto' && wasFullUntrimmed)) {
+          item.durationInFrames = newDurationInFrames;
+          item.srcInFrame = 0;
+        } else {
+          const rate = item.playbackRate ?? 1;
+          const neededSpan = Math.max(1, Math.round(item.durationInFrames * rate));
+          const maxIn = Math.max(0, newDurationInFrames - neededSpan);
+          if ((item.srcInFrame ?? 0) > maxIn) {
+            item.srcInFrame = maxIn;
+          }
+        }
+      }
+
+      updatedClips.push({
+        timelineId: tl.id,
+        itemId: item.id,
+        track: item.track,
+        startFrame: item.startFrame,
+        oldDurationInFrames: prevClipDur,
+        newDurationInFrames: item.durationInFrames,
+      });
+    }
+
+    return {
+      ok: true,
+      scope: effectiveScope,
+      assetId: finalAsset.id,
+      sourceRevision: finalAsset.sourceRevision ?? null,
+      sourceContentHash: finalAsset.sourceContentHash ?? null,
+      oldSrc,
+      newSrc: finalAsset.src,
+      oldDurationInFrames,
+      newDurationInFrames,
+      durationDeltaFrames: newDurationInFrames - oldDurationInFrames,
+      updatedClipCount: updatedClips.length,
+      updatedClips,
+    };
+  }
+
   private async handleManageVersions(
     doc: ProjectDoc,
     session: InternalEditSession,
@@ -3349,7 +3698,15 @@ export class SessionEngine {
       };
       await atomicWriteFile(filePath, JSON.stringify(envelope, null, 2));
       const snap = { versionId, label, createdAt, revision: validatedDraft.revision, filePath };
-      return { ok: true, version: { id: snap.versionId, ...snap } };
+      return {
+        ok: true,
+        versionId: snap.versionId,
+        name: snap.label,
+        label: snap.label,
+        revision: snap.revision,
+        createdAt: snap.createdAt,
+        version: { id: snap.versionId, name: snap.label, ...snap },
+      };
     }
     if (action === 'restore') {
       const rawId = String(args.versionId ?? '').trim();

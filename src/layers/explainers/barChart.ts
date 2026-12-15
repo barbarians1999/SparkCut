@@ -23,6 +23,160 @@ import {
   withDesignSpace,
 } from './theme';
 
+function niceCeiling(maxVal: number): number {
+  if (maxVal <= 0) return 100;
+  const padded = maxVal * 1.12;
+  const exp = Math.floor(Math.log10(padded));
+  const base = Math.pow(10, exp);
+  const frac = padded / base;
+  let niceFrac = 10;
+  if (frac <= 1.2) niceFrac = 1.2;
+  else if (frac <= 1.5) niceFrac = 1.5;
+  else if (frac <= 2) niceFrac = 2;
+  else if (frac <= 2.5) niceFrac = 2.5;
+  else if (frac <= 3) niceFrac = 3;
+  else if (frac <= 4) niceFrac = 4;
+  else if (frac <= 5) niceFrac = 5;
+  else if (frac <= 6) niceFrac = 6;
+  else if (frac <= 8) niceFrac = 8;
+  return niceFrac * base;
+}
+
+export function computeBarChartAxisMax(
+  items: readonly { value: number; unit: string }[],
+  defaultUnit: string,
+  customMax?: number,
+): number {
+  const dataMax = Math.max(1, ...items.map((it) => it.value));
+  if (typeof customMax === 'number' && Number.isFinite(customMax) && customMax > 0) {
+    return Math.max(dataMax, customMax);
+  }
+  const isPercentUnit = (u: string): boolean => u === '%' || u === '％';
+  const isPercentSeries =
+    items.length > 0 &&
+    items.every((it) => isPercentUnit(it.unit) || (!it.unit && isPercentUnit(defaultUnit)));
+  const rawMax = niceCeiling(dataMax);
+  if (isPercentSeries && dataMax <= 100) {
+    return Math.min(100, rawMax);
+  }
+  return rawMax;
+}
+
+interface FittedLabel {
+  lines: string[];
+  fontSize: number;
+}
+
+function splitTwoBalancedLines(
+  ctx: Canvas2DContextLike,
+  text: string,
+  maxW: number,
+  fontWeight: number,
+  fontFamily: string,
+  fontSize: number,
+): string[] {
+  setCanvasFont(ctx, { fontWeight, fontSize, fontFamily });
+  if (ctx.measureText(text).width <= maxW) return [text];
+
+  const chars = Array.from(text);
+  if (chars.length <= 1) return [text];
+
+  let bestSplit = -1;
+  let bestScore = Number.POSITIVE_INFINITY;
+  for (let i = 1; i < chars.length; i += 1) {
+    const line1 = chars.slice(0, i).join('').trimEnd();
+    const line2 = chars.slice(i).join('').trimStart();
+    if (!line1 || !line2) continue;
+    const w1 = ctx.measureText(line1).width;
+    const w2 = ctx.measureText(line2).width;
+    const overflow = Math.max(0, w1 - maxW) + Math.max(0, w2 - maxW);
+    const prevCh = chars[i - 1]!;
+    const curCh = chars[i]!;
+    const isGoodBreak =
+      curCh === '（' ||
+      curCh === '(' ||
+      /\s/.test(prevCh) ||
+      /[，、；：,:·\-—/]/.test(prevCh);
+    const balance = Math.abs(w1 - w2);
+    const score = overflow * 1000 + (isGoodBreak ? 0 : 120) + balance;
+    if (score < bestScore) {
+      bestScore = score;
+      bestSplit = i;
+    }
+  }
+  if (bestSplit > 0) {
+    const l1 = chars.slice(0, bestSplit).join('').trimEnd();
+    const l2 = chars.slice(bestSplit).join('').trimStart();
+    if (l1 && l2) return [l1, l2];
+  }
+  return [text];
+}
+
+function truncateLineToWidth(
+  ctx: Canvas2DContextLike,
+  text: string,
+  maxW: number,
+  fontWeight: number,
+  fontFamily: string,
+  fontSize: number,
+): string {
+  setCanvasFont(ctx, { fontWeight, fontSize, fontFamily });
+  if (ctx.measureText(text).width <= maxW) return text;
+  const chars = Array.from(text);
+  while (chars.length > 1 && ctx.measureText(`${chars.join('')}…`).width > maxW) {
+    chars.pop();
+  }
+  return chars.length ? `${chars.join('')}…` : '…';
+}
+
+function fitLabelLines(
+  ctx: Canvas2DContextLike,
+  text: string,
+  maxW: number,
+  baseFontSize: number,
+  fontWeight: number,
+  fontFamily: string,
+  maxLines = 2,
+): FittedLabel {
+  const safeMaxW = Math.max(24, maxW);
+  setCanvasFont(ctx, { fontWeight, fontSize: baseFontSize, fontFamily });
+  if (ctx.measureText(text).width <= safeMaxW) {
+    return { lines: [text], fontSize: baseFontSize };
+  }
+
+  if (maxLines <= 1) {
+    const measured = ctx.measureText(text).width;
+    const scaled = Math.max(13, Math.floor(baseFontSize * (safeMaxW / Math.max(1, measured))));
+    setCanvasFont(ctx, { fontWeight, fontSize: scaled, fontFamily });
+    if (ctx.measureText(text).width <= safeMaxW) {
+      return { lines: [text], fontSize: scaled };
+    }
+    return {
+      lines: [truncateLineToWidth(ctx, text, safeMaxW, fontWeight, fontFamily, scaled)],
+      fontSize: scaled,
+    };
+  }
+
+  let fontSize = Math.max(13, Math.round(baseFontSize * 0.84));
+  let lines = splitTwoBalancedLines(ctx, text, safeMaxW, fontWeight, fontFamily, fontSize);
+  setCanvasFont(ctx, { fontWeight, fontSize, fontFamily });
+  let widest = Math.max(...lines.map((l) => ctx.measureText(l).width));
+
+  if (widest > safeMaxW) {
+    const ratio = safeMaxW / widest;
+    fontSize = Math.max(13, Math.floor(fontSize * ratio * 0.98));
+    lines = splitTwoBalancedLines(ctx, text, safeMaxW, fontWeight, fontFamily, fontSize);
+    setCanvasFont(ctx, { fontWeight, fontSize, fontFamily });
+    widest = Math.max(...lines.map((l) => ctx.measureText(l).width));
+  }
+
+  if (widest > safeMaxW) {
+    lines = lines.map((l) => truncateLineToWidth(ctx, l, safeMaxW, fontWeight, fontFamily, fontSize));
+  }
+
+  return { lines, fontSize };
+}
+
 export function renderBarChartToContext(
   ctx: Canvas2DContextLike,
   layer: PlannedLayer,
@@ -131,28 +285,8 @@ export function renderBarChartToContext(
               { name: '新中国', value: 27, decimals: 0, unit: '年', displayText: '', isAccent: true },
             ];
 
-    const niceCeiling = (maxVal: number): number => {
-      if (maxVal <= 0) return 100;
-      const padded = maxVal * 1.12;
-      const exp = Math.floor(Math.log10(padded));
-      const base = Math.pow(10, exp);
-      const frac = padded / base;
-      let niceFrac = 10;
-      if (frac <= 1.2) niceFrac = 1.2;
-      else if (frac <= 1.5) niceFrac = 1.5;
-      else if (frac <= 2) niceFrac = 2;
-      else if (frac <= 2.5) niceFrac = 2.5;
-      else if (frac <= 3) niceFrac = 3;
-      else if (frac <= 4) niceFrac = 4;
-      else if (frac <= 5) niceFrac = 5;
-      else if (frac <= 6) niceFrac = 6;
-      else if (frac <= 8) niceFrac = 8;
-      return niceFrac * base;
-    };
-
-    const dataMax = Math.max(1, ...items.map((it) => it.value));
     const customMax = Number(p.maxValue ?? 0);
-    const axisMax = customMax > 0 ? Math.max(dataMax, customMax) : niceCeiling(dataMax);
+    const axisMax = computeBarChartAxisMax(items, defaultUnit, customMax);
 
     const parsedItemFrames = String(p.itemFrames || '')
       .split(/[,，\s]+/)
@@ -206,8 +340,6 @@ export function renderBarChartToContext(
       Number(p.titleFontSize) > 0 ? Math.round(Number(p.titleFontSize)) : fs(32);
     const chartTitle = String(p.chartTitle ?? '工业化进程耗时对比').trim();
     const footnote = String(p.footnote || '').trim();
-    const hLabelW = Math.round(168 * Math.max(1, fontScale * 0.88));
-    const hValW = Math.round(156 * Math.max(1, fontScale * 0.92));
     const vAxisW = Math.round(84 * Math.max(1, fontScale * 0.88));
 
     const formatNum = (val: number, decimals: number) => {
@@ -227,13 +359,84 @@ export function renderBarChartToContext(
 
     const count = items.length;
     const rowGap = count >= 6 ? 18 : count === 5 ? 22 : 28;
-    const barHeight = count >= 6 ? 34 : count === 5 ? 40 : 48;
+    const baseBarHeight = count >= 6 ? 34 : count === 5 ? 40 : 48;
     const ticks = [0, 0.25, 0.5, 0.75, 1];
 
     const cardW = Math.min(1120, dw * 0.88);
+    const contentWPre = cardW - chrome.padX * 2;
+    const baseLabelFontSize = fs(count >= 5 ? 23 : 26);
+
+    let hValW = Math.round(156 * Math.max(1, fontScale * 0.92));
+    let hLabelW = Math.round(168 * Math.max(1, fontScale * 0.88));
+    let barHeight = baseBarHeight;
+    let fittedHorizontalLabels: FittedLabel[] = [];
+    let fittedVerticalLabels: FittedLabel[] = [];
+
+    if (!isVertical) {
+      let maxValW = 0;
+      let maxLabelMeasured = 0;
+      for (const it of items) {
+        const valText =
+          it.displayText || `${formatNum(it.value, it.decimals)}${it.unit ? ` ${it.unit}` : ''}`;
+        setCanvasFont(ctx, {
+          fontWeight: it.isAccent ? 900 : 700,
+          fontSize: baseLabelFontSize,
+          fontFamily: resolvedFont,
+        });
+        maxValW = Math.max(maxValW, ctx.measureText(valText).width);
+
+        setCanvasFont(ctx, {
+          fontWeight: it.isAccent ? 800 : 700,
+          fontSize: baseLabelFontSize,
+          fontFamily: resolvedFont,
+        });
+        maxLabelMeasured = Math.max(maxLabelMeasured, ctx.measureText(it.name).width);
+      }
+      hValW = Math.round(
+        clamp(Math.max(156 * Math.max(1, fontScale * 0.92), maxValW + 8), 120, contentWPre * 0.24),
+      );
+      const minLabelW = Math.round(168 * Math.max(1, fontScale * 0.88));
+      const minPlotW = Math.max(260, Math.round(contentWPre * 0.34));
+      const maxLabelW = Math.max(
+        minLabelW,
+        Math.min(Math.round(contentWPre * 0.38), contentWPre - hValW - 30 - minPlotW),
+      );
+      hLabelW = Math.round(clamp(Math.ceil(maxLabelMeasured) + 8, minLabelW, maxLabelW));
+
+      fittedHorizontalLabels = items.map((it) =>
+        fitLabelLines(
+          ctx,
+          it.name,
+          hLabelW,
+          baseLabelFontSize,
+          it.isAccent ? 800 : 700,
+          resolvedFont,
+          2,
+        ),
+      );
+      const maxWrappedLabelFs = fittedHorizontalLabels.reduce(
+        (m, fl) => (fl.lines.length > 1 ? Math.max(m, fl.fontSize) : m),
+        0,
+      );
+      if (maxWrappedLabelFs > 0) {
+        barHeight = Math.max(baseBarHeight, Math.ceil(maxWrappedLabelFs * 2.35));
+      }
+    } else {
+      const plotWPre = Math.max(120, contentWPre - vAxisW - 26);
+      const vSlotMaxW = Math.max(60, Math.floor(plotWPre / count - 10));
+      const vBaseFs = fs(count >= 5 ? 21 : 24);
+      fittedVerticalLabels = items.map((it) =>
+        fitLabelLines(ctx, it.name, vSlotMaxW, vBaseFs, it.isAccent ? 800 : 700, resolvedFont, 2),
+      );
+    }
+
+    const maxVertWrapFs = fittedVerticalLabels.reduce(
+      (m, fl) => (fl.lines.length > 1 ? Math.max(m, fl.fontSize) : m),
+      0,
+    );
     const titleH = chartTitle ? titleFontSize * 1.25 + (isVertical ? 20 : 24) + (chrome.isEditorial ? 12 : 0) : 0;
     const bodyH = isVertical
-      ? 10 + 340 + 12 + fs(24) * 1.3
+      ? 10 + 340 + 12 + fs(24) * 1.3 + (maxVertWrapFs > 0 ? Math.ceil(maxVertWrapFs * 1.2) : 0)
       : count * barHeight + Math.max(0, count - 1) * rowGap + (showGrid ? Math.round(38 * Math.max(1, fontScale * 0.9)) : 4);
     const footH = footnote ? 18 + 12 + fs(22) * 1.25 : 0;
     const cardH = chrome.padY * 2 + titleH + bodyH + footH;
@@ -341,18 +544,27 @@ export function renderBarChartToContext(
 
         // Category label
         if (labelFade > 0.002) {
+          const fitted = fittedHorizontalLabels[idx] ?? {
+            lines: [it.name],
+            fontSize: baseLabelFontSize,
+          };
+          const lineH = fitted.fontSize * 1.18;
+          const totalH = fitted.lines.length * lineH;
+          const firstLineY = midY - totalH / 2 + lineH / 2;
           ctx.save();
           ctx.globalAlpha *= labelFade;
           ctx.textAlign = 'right';
           ctx.textBaseline = 'middle';
           setCanvasFont(ctx, {
             fontWeight: it.isAccent ? 800 : 700,
-            fontSize: fs(count >= 5 ? 23 : 26),
+            fontSize: fitted.fontSize,
             fontFamily: resolvedFont,
           });
-          drawStyledText(ctx, it.name, contentX + hLabelW, midY, {
-            fillColor: it.isAccent ? accentColor : inkColor,
-          });
+          for (let li = 0; li < fitted.lines.length; li += 1) {
+            drawStyledText(ctx, fitted.lines[li]!, contentX + hLabelW, firstLineY + li * lineH, {
+              fillColor: it.isAccent ? accentColor : inkColor,
+            });
+          }
           ctx.restore();
         }
 
@@ -485,18 +697,25 @@ export function renderBarChartToContext(
         }
 
         if (labelFade > 0.002) {
+          const fitted = fittedVerticalLabels[idx] ?? {
+            lines: [it.name],
+            fontSize: fs(count >= 5 ? 21 : 24),
+          };
+          const lineH = fitted.fontSize * 1.18;
           ctx.save();
           ctx.globalAlpha *= labelFade;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'top';
           setCanvasFont(ctx, {
             fontWeight: it.isAccent ? 800 : 700,
-            fontSize: fs(count >= 5 ? 21 : 24),
+            fontSize: fitted.fontSize,
             fontFamily: resolvedFont,
           });
-          drawStyledText(ctx, it.name, cx, plotTop + plotH + 12, {
-            fillColor: it.isAccent ? accentColor : inkColor,
-          });
+          for (let li = 0; li < fitted.lines.length; li += 1) {
+            drawStyledText(ctx, fitted.lines[li]!, cx, plotTop + plotH + 12 + li * lineH, {
+              fillColor: it.isAccent ? accentColor : inkColor,
+            });
+          }
           ctx.restore();
         }
       }

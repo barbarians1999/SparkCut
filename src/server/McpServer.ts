@@ -66,7 +66,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.2.2';
+  return '0.2.3';
 }
 
 function toStructuredObject(value: unknown): Record<string, unknown> {

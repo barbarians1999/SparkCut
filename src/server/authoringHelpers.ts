@@ -22,6 +22,7 @@ import {
   UNIVERSAL_TEXTURE_FX_IDS,
   VECTOR_SHAPE_DEFAULTS,
   ZOOM_SHAPE_ORDER,
+  captionStyleFor,
   parseBuiltinTransitionId,
 } from '../core/catalogs';
 import {
@@ -76,6 +77,7 @@ import type {
   ZoomShape,
 } from '../core/types';
 import { getPlatformAdapter } from '../platform/index';
+import { CAPTION_LINGER_MS, joinCaptionWords, paginateWords } from '../renderer/planFrame';
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -474,14 +476,14 @@ export function buildInspectDigest(
     : timeline.trackOrder.find((id) => trackKindOf(timeline, id) === 'caption') ?? 'C1';
   const caps = timeline.tracks[capTrackId]?.captions ?? timeline.captions ?? null;
   const words = collectCaptionWords(timeline, capTrackId);
-  let overWidthCount = 0;
+  let rawOverWidthCount = 0;
   let punctuationIssueCount = 0;
   let lineBreakCount = 0;
   const issues: Array<{ index: number; text: string; reasons: string[] }> = [];
   words.forEach((w, idx) => {
     const reasons: string[] = [];
     if (fullWidthEquivalentLength(w.text) > maxWidth) {
-      overWidthCount += 1;
+      rawOverWidthCount += 1;
       reasons.push(`超宽(>${maxWidth})`);
     }
     if (w.text.includes('\n')) {
@@ -496,6 +498,144 @@ export function buildInspectDigest(
       issues.push({ index: idx, text: w.text, reasons });
     }
   });
+
+  const effectivePacing: 'word' | 'phrase' | null = caps?.pacing ?? null;
+  const effectiveWordsPerPage =
+    caps?.styleOverride?.wordsPerPage ??
+    captionStyleFor(caps?.template ?? 'black-bar').wordsPerPage ??
+    6;
+  const useDirectCapWords =
+    Boolean(caps) &&
+    !caps!.sourceEntries?.length &&
+    caps!.sourceMode !== 'timeline' &&
+    !caps!.sources?.length &&
+    !caps!.sourceItemId;
+  const offsetMs = useDirectCapWords ? ((caps?.offsetFrames ?? 0) / Math.max(1, fps)) * 1000 : 0;
+  const effectiveWords: TranscriptWord[] = [];
+  const breakBefore = new Set<number>();
+  for (let i = 0; i < words.length; i += 1) {
+    const ov = caps?.wordOverrides?.[i];
+    if (ov?.hidden) continue;
+    if (ov?.forceBreak && effectiveWords.length > 0) breakBefore.add(effectiveWords.length);
+    const w = words[i]!;
+    const shift = (ov?.timingOffsetMs ?? 0) + offsetMs;
+    effectiveWords.push(
+      ov?.text || shift
+        ? {
+            ...w,
+            ...(ov?.text ? { text: ov.text } : {}),
+            start: w.start + shift,
+            end: w.end + shift,
+          }
+        : w,
+    );
+  }
+  const renderedPages = paginateWords(
+    effectiveWords,
+    effectivePacing ?? 'word',
+    effectiveWordsPerPage,
+    breakBefore,
+  );
+
+  let mergedPageCount = 0;
+  let renderedOverWidthCount = 0;
+  for (let pageIdx = 0; pageIdx < renderedPages.length; pageIdx += 1) {
+    const page = renderedPages[pageIdx]!;
+    if (page.words.length > 1) {
+      mergedPageCount += 1;
+    }
+    const pageText = joinCaptionWords(page.words);
+    if (fullWidthEquivalentLength(pageText) > maxWidth) {
+      renderedOverWidthCount += 1;
+      if (page.words.length > 1 && issues.length < 30) {
+        issues.push({
+          index: pageIdx,
+          text: pageText,
+          reasons: [`合并渲染超宽(>${maxWidth}, 合并${page.words.length}条, pacing=${effectivePacing})`],
+        });
+      }
+    }
+  }
+
+  let lingerOverGapCount = 0;
+  if (effectivePacing === 'phrase' && renderedPages.length > 0) {
+    const nonBlackVisualSpans: Array<{ startFrame: number; endFrame: number }> = [];
+    for (const tid of timeline.trackOrder) {
+      const cfg = timeline.tracks[tid];
+      if (cfg?.hidden === true) continue;
+      const tKind = trackKindOf(timeline, tid);
+      if (tKind === 'audio' || tKind === 'caption') continue;
+      for (const it of Object.values(timeline.items)) {
+        if (it.track !== tid) continue;
+        if (it.disabled === true || it.pictureDisabled === true) continue;
+        if (
+          it.kind === 'audio' ||
+          it.kind === 'camera' ||
+          it.kind === 'captions'
+        ) {
+          continue;
+        }
+        if (it.kind === 'solid') {
+          const rawColor = typeof it.props?.color === 'string' ? it.props.color.trim().toLowerCase().replace(/\s+/g, '') : '';
+          if (
+            !rawColor ||
+            rawColor === '#000' ||
+            rawColor === '#000000' ||
+            rawColor === 'black' ||
+            rawColor === 'rgb(0,0,0)' ||
+            rawColor === 'rgba(0,0,0,1)' ||
+            rawColor === 'rgba(0,0,0,0)' ||
+            rawColor === 'transparent'
+          ) {
+            continue;
+          }
+        }
+        nonBlackVisualSpans.push({
+          startFrame: it.startFrame,
+          endFrame: it.startFrame + it.durationInFrames,
+        });
+      }
+    }
+    const isFrameCoveredByVisual = (frame: number): boolean =>
+      nonBlackVisualSpans.some((span) => frame >= span.startFrame && frame < span.endFrame);
+    const minFrameMs = Math.max(34, 1000 / Math.max(1, fps));
+    for (let pageIdx = 0; pageIdx < renderedPages.length; pageIdx += 1) {
+      const p = renderedPages[pageIdx]!;
+      const nextP = renderedPages[pageIdx + 1];
+      const visibleUntilMs = nextP ? Math.min(nextP.start, p.end + CAPTION_LINGER_MS) : p.end + CAPTION_LINGER_MS;
+      if (visibleUntilMs - p.end < minFrameMs) continue;
+      const startLingerFrame = Math.ceil((p.end / 1000) * fps);
+      const endLingerFrame = Math.floor(((visibleUntilMs - 1) / 1000) * fps);
+      if (endLingerFrame < startLingerFrame) continue;
+      const midLingerFrame = Math.floor((startLingerFrame + endLingerFrame) / 2);
+      const samples = [startLingerFrame, midLingerFrame, endLingerFrame];
+      if (samples.some((fr) => !isFrameCoveredByVisual(fr))) {
+        lingerOverGapCount += 1;
+        if (issues.length < 30) {
+          issues.push({
+            index: pageIdx,
+            text: joinCaptionWords(p.words),
+            reasons: [`短语模式拖尾残留进黑场/空隙(+${Math.round(visibleUntilMs - p.end)}ms, pacing=phrase)`],
+          });
+        }
+      }
+    }
+  }
+
+  const overWidthCount = Math.max(rawOverWidthCount, renderedOverWidthCount);
+  const warnings: string[] = [];
+  const avgRawWidth =
+    words.length > 0 ? words.reduce((s, w) => s + fullWidthEquivalentLength(w.text), 0) / words.length : 0;
+  if (effectivePacing === 'phrase' && mergedPageCount > 0 && (renderedOverWidthCount > 0 || avgRawWidth >= 4)) {
+    warnings.push(
+      `当前字幕为短语合并模式 (pacing="phrase")，已将多条字幕自动合并为 ${mergedPageCount} 组（其中 ${renderedOverWidthCount} 组合并后超宽 >${maxWidth}），建议改为逐条严格对应模式 (pacing="word")。`,
+    );
+  }
+  if (lingerOverGapCount > 0) {
+    warnings.push(
+      `当前短语合并模式 (pacing="phrase") 存在 ${lingerOverGapCount} 处字幕在结束时间后继续拖尾残留进黑场或画面空隙（最长 +${CAPTION_LINGER_MS}ms），建议改为逐条严格对应模式 (pacing="word")。`,
+    );
+  }
 
   let offlineAssetCount = 0;
   for (const asset of Object.values(doc.media)) {
@@ -561,11 +701,19 @@ export function buildInspectDigest(
       fontFamily: caps?.styleOverride?.fontFamily ?? null,
       fontWeight: caps?.styleOverride?.fontWeight ?? null,
       layout: caps?.layout ?? null,
+      pacing: effectivePacing,
+      wordsPerPage: effectiveWordsPerPage,
       cueCount: words.length,
+      renderedPageCount: renderedPages.length,
+      mergedPageCount,
       maxWidthThreshold: maxWidth,
+      rawOverWidthCount,
+      renderedOverWidthCount,
       overWidthCount,
+      lingerOverGapCount,
       punctuationIssueCount,
       lineBreakCount,
+      warnings,
       issues,
     },
   };
@@ -1445,6 +1593,7 @@ export function applyCaptionsAction(
     }
     case 'cue_add': {
       caps.enabled = true;
+      const hadNoWords = (caps.words?.length ?? 0) === 0;
       const list = Array.isArray(payload.cues) ? payload.cues : [payload];
       const words = [...(caps.words ?? [])];
       const added: TranscriptWord[] = [];
@@ -1463,8 +1612,17 @@ export function applyCaptionsAction(
       }
       words.sort((a, b) => a.start - b.start || a.end - b.end);
       caps.words = words;
+      if (requestedPacing) {
+        caps.pacing = requestedPacing;
+      } else if (hadNoWords && caps.pacing === 'phrase') {
+        caps.pacing = 'word';
+      }
+      applyCommonCaptionPolicy(caps);
       if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
-      return { timeline, result: { ok: true, captionTrackId: capTrackId, addedCount: added.length, totalCues: words.length, added } };
+      return {
+        timeline,
+        result: { ok: true, captionTrackId: capTrackId, addedCount: added.length, totalCues: words.length, pacing: caps.pacing, added },
+      };
     }
     case 'cue_update': {
       const updates = Array.isArray(payload.cues) ? payload.cues : [payload];
@@ -1698,6 +1856,9 @@ export function applyCaptionsAction(
         const targetCaps = ensureTrack(timeline, targetTrack);
         targetCaps.enabled = true;
         targetCaps.pacing = srtPacing;
+        delete targetCaps.sourceMode;
+        delete targetCaps.sourceItemId;
+        delete targetCaps.sources;
         if (requestedMaxLines !== undefined) {
           targetCaps.styleOverride = { ...(targetCaps.styleOverride ?? {}), maxLines: requestedMaxLines };
         }
@@ -1724,6 +1885,9 @@ export function applyCaptionsAction(
       }));
       caps.enabled = true;
       caps.pacing = requestedPacing === 'phrase' ? 'phrase' : 'word';
+      delete caps.sourceMode;
+      delete caps.sourceItemId;
+      delete caps.sources;
       caps.words = cues;
       if (requestedMaxLines !== undefined) {
         caps.styleOverride = { ...(caps.styleOverride ?? {}), maxLines: requestedMaxLines };

@@ -111,6 +111,36 @@ function countTrackCues(timeline: TimelineDoc, trackId: string): number {
   return 0;
 }
 
+function formatElapsedText(
+  elapsedMs: number,
+  tt: (zh: string, en: string, vars?: Record<string, string | number>) => string,
+): string {
+  const totalSec = Math.max(0, Math.floor(elapsedMs / 1000));
+  if (totalSec < 60) {
+    return tt('{s} 秒', '{s}s', { s: String(totalSec).padStart(2, '0') });
+  }
+  const totalMins = Math.floor(totalSec / 60);
+  const secs = String(totalSec % 60).padStart(2, '0');
+  if (totalMins < 60) {
+    return tt('{m} 分 {s} 秒', '{m}m {s}s', { m: totalMins, s: secs });
+  }
+  const hrs = Math.floor(totalMins / 60);
+  const remMins = String(totalMins % 60).padStart(2, '0');
+  return tt('{h} 小时 {m} 分 {s} 秒', '{h}h {m}m {s}s', { h: hrs, m: remMins, s: secs });
+}
+
+function renderTabularNums(text: string) {
+  return text.split(/(\d+(?:[.:/]\d+)*)/g).map((part, idx) =>
+    part && /^\d/.test(part) ? (
+      <span key={idx} className="zrjd-exp-num">
+        {part}
+      </span>
+    ) : (
+      part
+    ),
+  );
+}
+
 export function ExportModal({
   project,
   timeline,
@@ -190,9 +220,11 @@ export function ExportModal({
   const [cancelling, setCancelling] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const autoQaTriggeredRef = useRef<string | null>(null);
   const renderIdRef = useRef<string | null>(null);
+  const progressCardRef = useRef<HTMLDivElement | null>(null);
   renderIdRef.current = renderId;
 
   useEffect(() => {
@@ -314,7 +346,12 @@ export function ExportModal({
               error: ev.error ?? prev?.error,
               videoCodecUsed: prev?.videoCodecUsed,
               hwEncodeUsed: prev?.hwEncodeUsed,
-              createdAt: prev?.createdAt ?? ev.updatedAt,
+              createdAt: ev.createdAt ?? prev?.createdAt ?? ev.updatedAt,
+              finishedAt:
+                prev?.finishedAt ??
+                (ev.status === 'completed' || ev.status === 'failed' || ev.status === 'cancelled'
+                  ? ev.updatedAt
+                  : undefined),
             }));
           })
         : undefined;
@@ -689,6 +726,18 @@ export function ExportModal({
     submitting || jobState?.status === 'queued' || jobState?.status === 'rendering';
 
   useEffect(() => {
+    if (!renderId) return;
+    progressCardRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [renderId]);
+
+  useEffect(() => {
+    if (!isRunning) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [isRunning]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape' && !submitting) {
@@ -716,11 +765,10 @@ export function ExportModal({
     <>
       <div className="zrjd-modal-backdrop" onClick={onClose}>
         <div
-          className="zrjd-modal zrjd-modal-lg"
+          className="zrjd-modal zrjd-modal-lg zrjd-export-modal"
           role="dialog"
           aria-modal="true"
           aria-label={tt('导出 — {name}', 'Export — {name}', { name: project.name })}
-          style={{ width: 'min(680px, 95vw)' }}
           onClick={(e) => e.stopPropagation()}
         >
           <div className="zrjd-modal-header">
@@ -749,13 +797,7 @@ export function ExportModal({
 
           <SegmentedTabsContainer
             activeKey={tab}
-            style={{
-              display: 'flex',
-              gap: 6,
-              padding: '10px 16px',
-              borderBottom: '1px solid var(--border-subtle)',
-              flexWrap: 'wrap',
-            }}
+            className="zrjd-export-tabs"
           >
             {tabs.map((tItem) => {
               const Icon = tItem.icon;
@@ -771,7 +813,7 @@ export function ExportModal({
                     alignItems: 'center',
                     gap: 5,
                     fontSize: 12,
-                    padding: '6px 12px',
+                    padding: '5px 10px',
                   }}
                   onClick={() => {
                     setTab(tItem.id);
@@ -810,18 +852,11 @@ export function ExportModal({
             <SlideTabPanel
               tabKey={tab}
               tabOrder={tabs.map((t) => t.id)}
-              style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
+              style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
             >
             {tab === 'video' && (
               <>
-                <div className="zrjd-export-note">
-                  {tt(
-                    '剪辑台预览到的所有特效、转场、立体透视、遮罩与科普组件都会原样导出，所见即所得。',
-                    'Every effect, transition, perspective transform, mask, and explainer component exports faithfully as previewed.',
-                  )}
-                </div>
-
-                <div className="zrjd-two-col">
+                <div className="zrjd-export-grid-3">
                   <label className="zrjd-field">
                     <span>{tt('视频格式', 'Format')}</span>
                     <PillSelect
@@ -859,9 +894,7 @@ export function ExportModal({
                       ]}
                     />
                   </label>
-                </div>
 
-                <div className="zrjd-two-col">
                   <label className="zrjd-field">
                     <span>{tt('导出帧率', 'Frame Rate')}</span>
                     <PillSelect
@@ -875,11 +908,13 @@ export function ExportModal({
                       }))}
                     />
                   </label>
+                </div>
 
+                {videoCodec === 'prores' ? (
                   <label className="zrjd-field">
                     <span>{tt('导出加速方式', 'Acceleration')}</span>
                     <PillSelect
-                      disabled={isRunning || videoCodec === 'prores'}
+                      disabled
                       value={hw}
                       aria-label={tt('导出加速方式', 'Acceleration')}
                       onChange={(val) => setHw(val as 'auto' | 'off')}
@@ -896,10 +931,29 @@ export function ExportModal({
                       ]}
                     />
                   </label>
-                </div>
+                ) : (
+                  <div className={`zrjd-export-grid-accel ${bitrateMode === 'custom' ? 'has-custom' : ''}`}>
+                    <label className="zrjd-field">
+                      <span>{tt('导出加速方式', 'Acceleration')}</span>
+                      <PillSelect
+                        disabled={isRunning}
+                        value={hw}
+                        aria-label={tt('导出加速方式', 'Acceleration')}
+                        onChange={(val) => setHw(val as 'auto' | 'off')}
+                        options={[
+                          {
+                            value: 'auto',
+                            label: !hwPolicy
+                              ? tt('自动硬件加速（检测中）', 'Auto Hardware Acceleration (Detecting)')
+                              : hasHwEncode
+                                ? tt('自动硬件加速（显卡加速就绪）', 'Auto Hardware Acceleration (Ready)')
+                                : tt('自动（处理器兼容模式）', 'Auto (Compatibility Mode)'),
+                          },
+                          { value: 'off', label: tt('仅处理器兼容模式（最稳妥）', 'Compatibility Mode Only (Most Stable)') },
+                        ]}
+                      />
+                    </label>
 
-                {videoCodec !== 'prores' && (
-                  <div className="zrjd-two-col">
                     <label className="zrjd-field">
                       <span>{tt('码率设置', 'Bitrate Mode')}</span>
                       <PillSelect
@@ -1029,14 +1083,17 @@ export function ExportModal({
                   </label>
                 </div>
 
-                <label className="zrjd-check-row">
+                <label
+                  className="zrjd-check-row"
+                  title={tt('纯透明贴纸通常无需声音', 'Transparent stickers usually do not need audio')}
+                >
                   <input
                     type="checkbox"
                     disabled={isRunning}
                     checked={alphaIncludeAudio}
                     onChange={(e) => setAlphaIncludeAudio(e.target.checked)}
                   />
-                  <span>{tt('同时保留声音轨道（纯透明贴纸通常无需声音）', 'Include audio track')}</span>
+                  <span>{tt('同时保留声音轨道', 'Include audio track')}</span>
                 </label>
               </>
             )}
@@ -1131,38 +1188,40 @@ export function ExportModal({
 
             {tab === 'jianying' && (
               <>
-                <label className="zrjd-field">
-                  <span>{tt('草稿名称', 'Draft Name')}</span>
-                  <input
-                    type="text"
-                    className="zrjd-input"
-                    disabled={isRunning}
-                    value={jyDraftName}
-                    onChange={(e) => setJyDraftName(e.target.value)}
-                    placeholder={tt('输入草稿显示名称', 'Draft name')}
-                  />
-                </label>
+                <div className="zrjd-two-col">
+                  <label className="zrjd-field">
+                    <span>{tt('草稿名称', 'Draft Name')}</span>
+                    <input
+                      type="text"
+                      className="zrjd-input"
+                      disabled={isRunning}
+                      value={jyDraftName}
+                      onChange={(e) => setJyDraftName(e.target.value)}
+                      placeholder={tt('输入草稿显示名称', 'Draft name')}
+                    />
+                  </label>
 
-                <label className="zrjd-field">
-                  <span>{tt('草稿库目录', 'Draft Library Location')}</span>
-                  <PillSelect
-                    disabled={isRunning}
-                    value={jyRootChoice}
-                    aria-label={tt('草稿库目录', 'Draft Library Location')}
-                    onChange={(val) => setJyRootChoice(val)}
-                    options={[
-                      {
-                        value: 'auto',
-                        label: tt('自动选择本机检测到的草稿库', 'Auto-detect Local Draft Folder'),
-                      },
-                      ...jyRoots.map((r) => ({
-                        value: r.path,
-                        label: `${r.label} ${r.exists ? tt('（已检测到）', '(Found)') : tt('（默认路径）', '(Default)')}`,
-                      })),
-                      { value: 'custom', label: tt('手动输入自定义目录…', 'Custom Folder Path…') },
-                    ]}
-                  />
-                </label>
+                  <label className="zrjd-field">
+                    <span>{tt('草稿库目录', 'Draft Library Location')}</span>
+                    <PillSelect
+                      disabled={isRunning}
+                      value={jyRootChoice}
+                      aria-label={tt('草稿库目录', 'Draft Library Location')}
+                      onChange={(val) => setJyRootChoice(val)}
+                      options={[
+                        {
+                          value: 'auto',
+                          label: tt('自动选择本机检测到的草稿库', 'Auto-detect Local Draft Folder'),
+                        },
+                        ...jyRoots.map((r) => ({
+                          value: r.path,
+                          label: `${r.label} ${r.exists ? tt('（已检测到）', '(Found)') : tt('（默认路径）', '(Default)')}`,
+                        })),
+                        { value: 'custom', label: tt('手动输入自定义目录…', 'Custom Folder Path…') },
+                      ]}
+                    />
+                  </label>
+                </div>
 
                 {jyRootChoice === 'custom' && (
                   <label className="zrjd-field">
@@ -1223,17 +1282,7 @@ export function ExportModal({
             </SlideTabPanel>
 
             {(tab === 'video' || tab === 'audio' || tab === 'alpha' || tab === 'fcpxml') && (
-              <div
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 10,
-                  padding: '10px 12px',
-                  borderRadius: 8,
-                  background: 'var(--bg-elevated)',
-                  border: '1px solid var(--border-subtle)',
-                }}
-              >
+              <div className="zrjd-export-options-row">
                 <label
                   className="zrjd-check-row"
                   style={{ alignItems: 'center' }}
@@ -1285,52 +1334,42 @@ export function ExportModal({
             {effectivePreflight && (
               <div
                 data-export-preflight="true"
-                style={{
-                  padding: '10px 12px',
-                  borderRadius: 8,
-                  background: 'var(--bg-elevated)',
-                  border: effectivePreflight.diskSpaceOk
-                    ? '1px solid var(--border-subtle)'
-                    : '1px solid color-mix(in srgb, var(--danger) 50%, transparent)',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                }}
+                className={`zrjd-export-preflight ${effectivePreflight.diskSpaceOk ? '' : 'is-danger'}`}
               >
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <strong style={{ fontSize: 12.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <Clock size={13} color="var(--accent)" />
-                    {tt('导出前耗时预检', 'Pre-Export Estimate')}
+                <div className="zrjd-export-preflight-row">
+                  <strong className="zrjd-export-preflight-title">
+                    <Clock size={12.5} color="var(--accent)" />
+                    {tt('导出预检', 'Pre-Export')}
                   </strong>
-                  <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                    {tt('成片时长约 {sec} 秒', 'Duration ~{sec}s', {
-                      sec: Math.max(1, Math.round(effectivePreflight.timelineDurationSec)),
-                    })}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, fontSize: 12, color: 'var(--text-secondary)' }}>
                   <span>
-                    {tt('预计耗时：', 'Est. Time: ')}
+                    {renderTabularNums(
+                      tt('时长约 {sec} 秒', 'Duration ~{sec}s', {
+                        sec: Math.max(1, Math.round(effectivePreflight.timelineDurationSec)),
+                      }),
+                    )}
+                  </span>
+                  <span>
+                    {tt('预计耗时 ', 'Est. Time ')}
                     <strong style={{ color: 'var(--text-primary)' }}>
-                      {effectivePreflight.estimatedDurationTextZh}
+                      {renderTabularNums(effectivePreflight.estimatedDurationTextZh)}
                     </strong>
                   </span>
                   <span>
-                    {tt('预计文件：', 'Est. Size: ')}
+                    {tt('预计文件 ', 'Est. Size ')}
                     <strong style={{ color: 'var(--text-primary)' }}>
-                      {effectivePreflight.estimatedSizeTextZh}
+                      {renderTabularNums(effectivePreflight.estimatedSizeTextZh)}
                     </strong>
                   </span>
                   {effectivePreflight.freeDiskTextZh && (
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                       <HardDrive size={12} />
-                      {tt('可用空间：', 'Free Space: ')}
+                      {tt('可用空间 ', 'Free ')}
                       <strong
                         style={{
                           color: effectivePreflight.diskSpaceOk ? 'var(--text-primary)' : 'var(--danger)',
                         }}
                       >
-                        {effectivePreflight.freeDiskTextZh}
+                        {renderTabularNums(effectivePreflight.freeDiskTextZh)}
                       </strong>
                     </span>
                   )}
@@ -1378,20 +1417,32 @@ export function ExportModal({
                   : isAudioOnlyExport
                     ? Math.max(2, rawStageIndex)
                     : rawStageIndex;
+              const createdAtMs = jobState.createdAt ? Date.parse(jobState.createdAt) : Number.NaN;
+              const isTerminalJob =
+                jobState.status === 'completed' ||
+                jobState.status === 'failed' ||
+                jobState.status === 'cancelled';
+              const finishedAtMs = jobState.finishedAt ? Date.parse(jobState.finishedAt) : Number.NaN;
+              const elapsedMs = Number.isFinite(createdAtMs)
+                ? Math.max(0, (isTerminalJob && Number.isFinite(finishedAtMs) ? finishedAtMs : nowMs) - createdAtMs)
+                : null;
+              const elapsedLabel =
+                elapsedMs !== null
+                  ? jobState.status === 'completed'
+                    ? tt('总耗时 {t}', 'Elapsed {t}', { t: formatElapsedText(elapsedMs, tt) })
+                    : tt('已用 {t}', 'Elapsed {t}', { t: formatElapsedText(elapsedMs, tt) })
+                  : null;
               return (
-              <div className="zrjd-export-progress-card" data-export-stage={progressEvent?.stage ?? jobState.stage ?? (isAudioOnlyExport ? 'audio-mix' : 'video-encode')}>
-                {reconnectedMidExport && isRunning && (
-                  <div style={{ fontSize: 11, color: 'var(--accent)', marginBottom: 4 }}>
-                    {tt('已自动恢复连接进行中的导出任务', 'Reconnected to active export job')}
-                  </div>
-                )}
-
+              <div
+                ref={progressCardRef}
+                className="zrjd-export-progress-card"
+                data-export-stage={progressEvent?.stage ?? jobState.stage ?? (isAudioOnlyExport ? 'audio-mix' : 'video-encode')}
+              >
                 <div
                   style={{
                     display: 'grid',
                     gridTemplateColumns: isAudioOnlyExport ? 'repeat(2, 1fr)' : 'repeat(3, 1fr)',
                     gap: 6,
-                    marginBottom: 8,
                   }}
                 >
                   {steps.map((step) => {
@@ -1406,7 +1457,7 @@ export function ExportModal({
                         data-stage-index={step.idx}
                         data-stage-active={isActive ? 'true' : 'false'}
                         style={{
-                          padding: '5px 8px',
+                          padding: '4px 8px',
                           borderRadius: 6,
                           fontSize: 11,
                           fontWeight: isActive || isDone ? 600 : 400,
@@ -1439,22 +1490,37 @@ export function ExportModal({
 
                 <div className="zrjd-exp-row">
                   <span>
-                    {tt('状态：', 'Status: ')}
-                    {jobState.status === 'completed'
-                      ? tt('导出完成', 'Export Complete')
-                      : jobState.status === 'failed'
-                        ? tt('导出失败', 'Export Failed')
-                        : jobState.status === 'cancelled'
-                          ? tt('已取消', 'Cancelled')
-                          : isAudioOnlyExport
-                            ? tt('正在导出音频…', 'Exporting audio…')
-                            : tt('正在导出（第 {cur}/{total} 帧）', 'Exporting ({cur}/{total})', {
-                                cur: jobState.currentFrame,
-                                total: jobState.totalFrames || '?',
-                              })}
-                    {(progressEvent?.etaTextZh ?? jobState.etaTextZh) && jobState.status !== 'completed' && jobState.status !== 'failed'
-                      ? ` · ${progressEvent?.etaTextZh ?? jobState.etaTextZh}`
-                      : ''}
+                    {renderTabularNums(
+                      `${tt('状态：', 'Status: ')}${
+                        jobState.status === 'completed'
+                          ? tt('导出完成', 'Export Complete')
+                          : jobState.status === 'failed'
+                            ? tt('导出失败', 'Export Failed')
+                            : jobState.status === 'cancelled'
+                              ? tt('已取消', 'Cancelled')
+                              : isAudioOnlyExport
+                                ? tt('正在导出音频…', 'Exporting audio…')
+                                : tt('正在导出（第 {cur}/{total} 帧）', 'Exporting ({cur}/{total})', {
+                                    cur: jobState.currentFrame,
+                                    total: jobState.totalFrames || '?',
+                                  })
+                      }${elapsedLabel ? ` · ${elapsedLabel}` : ''}${
+                        (progressEvent?.etaTextZh ?? jobState.etaTextZh) &&
+                        jobState.status !== 'completed' &&
+                        jobState.status !== 'failed' &&
+                        jobState.status !== 'cancelled'
+                          ? ` · ${progressEvent?.etaTextZh ?? jobState.etaTextZh}`
+                          : ''
+                      }`,
+                    )}
+                    {reconnectedMidExport && isRunning && (
+                      <span
+                        className="zrjd-export-reconnected-badge"
+                        title={tt('已自动恢复连接进行中的导出任务', 'Reconnected to active export job')}
+                      >
+                        {tt('已恢复连接', 'Reconnected')}
+                      </span>
+                    )}
                   </span>
                   <span className="zrjd-mono-val">
                     {Math.round(jobState.progress * 100)}%
@@ -1483,9 +1549,11 @@ export function ExportModal({
                   )}
                   {jobState.bytes ? (
                     <span>
-                      {tt('文件大小: {size}', 'File Size: {size}', {
-                        size: formatBytes(jobState.bytes),
-                      })}
+                      {renderTabularNums(
+                        tt('文件大小: {size}', 'File Size: {size}', {
+                          size: formatBytes(jobState.bytes),
+                        }),
+                      )}
                     </span>
                   ) : null}
                 </div>
@@ -1636,9 +1704,12 @@ export function ExportModal({
                   </div>
                 ))}
                 {verifyResult.contactSheetPath && (
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 6 }}>
-                    <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                      {tt('已生成关键剪辑接缝抽帧拼图，方便快速抽查画面衔接。', 'Cut-boundary contact sheet saved for visual inspection.')}
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 4 }}>
+                    <span
+                      style={{ fontSize: 11, color: 'var(--text-secondary)' }}
+                      title={tt('已生成关键剪辑接缝抽帧拼图，方便快速抽查画面衔接。', 'Cut-boundary contact sheet saved for visual inspection.')}
+                    >
+                      {tt('关键接缝抽帧拼图', 'Cut-boundary contact sheet')}
                     </span>
                     <button
                       type="button"
@@ -1693,7 +1764,12 @@ export function ExportModal({
                       if (res?.ok) {
                         setJobState((prev) =>
                           prev
-                            ? { ...prev, status: 'cancelled', etaTextZh: '已取消导出' }
+                            ? {
+                                ...prev,
+                                status: 'cancelled',
+                                etaTextZh: '已取消导出',
+                                finishedAt: prev.finishedAt ?? new Date().toISOString(),
+                              }
                             : prev,
                         );
                       } else if (res?.message) {

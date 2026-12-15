@@ -567,7 +567,7 @@ export const MCP_TOOL_CATALOG: readonly CatalogToolEntry[] = [
     category: 'media',
     tool: {
       name: 'manage_media_pool',
-      description: 'Manage media folders and assets: list, scan_unused, clean_unused, create_folder, rename_folder, delete_empty_folder, move_assets, rename_asset, favorite_assets, unfavorite_assets, delete_assets, relink_asset, set_transcript.',
+      description: 'Manage media folders and assets: list, scan_unused, clean_unused, create_folder, rename_folder, delete_empty_folder, move_assets, rename_asset, favorite_assets, unfavorite_assets, delete_assets, relink_asset, replace_asset, set_transcript.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -586,11 +586,20 @@ export const MCP_TOOL_CATALOG: readonly CatalogToolEntry[] = [
               'unfavorite_assets',
               'delete_assets',
               'relink_asset',
+              'replace_asset',
               'set_transcript',
             ],
           },
           assetId: { type: 'string' },
           assetIds: { type: ['string', 'array'], items: { type: 'string' } },
+          itemId: { type: 'string' },
+          track: { type: 'string' },
+          oldSrc: { type: 'string' },
+          path: { type: 'string' },
+          scope: { type: 'string', enum: ['asset', 'clip'] },
+          syncDuration: { type: 'string', enum: ['auto', 'keep', 'source'] },
+          preserveName: { type: 'boolean' },
+          timelineId: { type: 'string' },
           folderPath: { type: 'string' },
           name: { type: 'string' },
           newName: { type: 'string' },
@@ -667,6 +676,33 @@ export const MCP_TOOL_CATALOG: readonly CatalogToolEntry[] = [
         required: ['path'],
       },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+  },
+  {
+    category: 'media',
+    tool: {
+      name: 'replace_asset',
+      description:
+        'Non-ripple in-place media file replacement: re-probes the new local file (metadata & SHA-1 hash) and updates the target asset and referencing timeline clip(s) in place while preserving subtitles, clip startFrame, volume, fades, effects, masks, and keyframes.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Local path to the replacement media file.' },
+          src: { type: 'string', description: 'Alias for path.' },
+          assetId: { type: 'string', description: 'Target media pool asset ID, prefix, or unique name.' },
+          itemId: { type: 'string', description: 'Target timeline clip ID or prefix.' },
+          track: { type: 'string', description: 'Target track ID/alias when the track holds a single replaceable media clip (e.g. A1).' },
+          oldSrc: { type: 'string', description: 'Old file path or filename to match.' },
+          timelineId: { type: 'string' },
+          scope: { type: 'string', enum: ['asset', 'clip'] },
+          syncDuration: { type: 'string', enum: ['auto', 'keep', 'source'] },
+          preserveName: { type: 'boolean' },
+          name: { type: 'string' },
+          editSessionId: SESSION_ID_PROP,
+          autoCommit: AUTO_COMMIT_PROP,
+        },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
   },
 

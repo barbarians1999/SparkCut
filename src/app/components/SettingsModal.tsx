@@ -158,7 +158,7 @@ export function SettingsModal({
   >({});
   const [aiLoading, setAiLoading] = useState(false);
 
-  const [appVersion, setAppVersion] = useState('0.2.2');
+  const [appVersion, setAppVersion] = useState('0.2.3');
   const [repoOverrideInput, setRepoOverrideInput] = useState('');
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateDownloading, setUpdateDownloading] = useState(false);

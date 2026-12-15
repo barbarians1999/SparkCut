@@ -55,6 +55,7 @@ const VALUE_FLAGS = new Set([
   'manifest',
   'ext',
   'snapshot',
+  'snapshot-after',
   'args-file',
   'edit-session',
   'session',
@@ -75,6 +76,12 @@ const VALUE_FLAGS = new Set([
   'port',
   'host',
   'owner',
+  'asset',
+  'clip',
+  'track',
+  'old',
+  'scope',
+  'sync-duration',
 ]);
 
 class CliError extends Error {
@@ -187,7 +194,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.2.2';
+  return '0.2.3';
 }
 
 function printOutput(data: unknown, humanText: string | null, asJson: boolean): void {
@@ -467,6 +474,7 @@ interface BatchStep {
 interface BatchPlan {
   readonly projectId?: string;
   readonly saveVersionBefore?: string;
+  readonly saveVersionAfter?: string;
   readonly commit?: boolean;
   readonly summary?: string;
   readonly vars?: Record<string, unknown>;
@@ -568,6 +576,7 @@ function helpText(): string {
     '  inspect [projectId] [--full]   只读免锁工程体检',
     '  frames [projectId]             静默渲染单帧 / 九宫格拼图 (--grid)',
     '  import <文件或目录...>         批量导入本地素材并去重入库',
+    '  replace <新文件> [选项]        原位替换素材或时间轴片段（保留字幕、位置与效果）',
     '  batch <plan.json | ->          在单个编辑会话内执行批量编排（失败自动回滚）',
     '  export [projectId] --confirm-export',
     '                                 通过统一渲染引擎导出 MP4/HEVC/WebM/MP3/WAV（需显式确认）',
@@ -744,10 +753,14 @@ async function handleInspect(parsed: ParsedArgs, asJson: boolean): Promise<void>
       includeTimelineList: true,
     });
     const tl = (digest.timeline ?? {}) as Record<string, unknown>;
+    const cap = (digest.captions ?? {}) as Record<string, unknown>;
+    const capWarnings = Array.isArray(cap.warnings) ? (cap.warnings as unknown[]).map(String) : [];
     const human = [
       `工程体检：${String(digest.projectName ?? projectId)} (${projectId}, r${String(digest.revision ?? 0)})`,
       `时间轴：${String(tl.id)} | ${String(tl.width)}x${String(tl.height)} @ ${String(tl.fps)}fps | ${String(tl.totalFrames)}f (${String(tl.durationSeconds)}s)`,
       `片段总数：${String(tl.totalItemCount ?? 0)} | 媒体库：${String((digest.mediaPool as Record<string, unknown> | undefined)?.assetCount ?? 0)} 个`,
+      `字幕检查：${String(cap.cueCount ?? 0)} 条 | 模式=${String(cap.pacing ?? '-')} | 超宽=${String(cap.overWidthCount ?? 0)} | 黑场拖尾=${String(cap.lingerOverGapCount ?? 0)}`,
+      ...capWarnings.map((w) => `  ⚠ ${w}`),
     ].join('\n');
     printOutput(digest, human, asJson);
   } finally {
@@ -873,19 +886,141 @@ async function handleImport(parsed: ParsedArgs, asJson: boolean): Promise<void> 
         paths: files,
         editSessionId,
       });
+      let importReviewResult: Record<string, unknown> | undefined;
       if (flagBool(flags, 'dry-run')) {
         await client.callTool('discard_edit_session', { editSessionId });
       } else if (!flagBool(flags, 'no-commit')) {
-        await client.callTool('review_edit_session', {
+        importReviewResult = await client.callTool<Record<string, unknown>>('review_edit_session', {
           editSessionId,
           summary: `scut import (${files.length} files)`,
         });
       }
+      const enriched =
+        importReviewResult && typeof importReviewResult.revision === 'number'
+          ? { ...res, revision: importReviewResult.revision }
+          : res;
       const outPath = flagString(flags, 'out');
       if (outPath) {
-        await writeFile(path.resolve(outPath), JSON.stringify(res, null, 2), 'utf8');
+        await writeFile(path.resolve(outPath), JSON.stringify(enriched, null, 2), 'utf8');
       }
-      printOutput(res, `素材导入完成：请求 ${files.length} 个，结果：${JSON.stringify(res)}`, asJson);
+      printOutput(enriched, `素材导入完成：请求 ${files.length} 个，结果：${JSON.stringify(enriched)}`, asJson);
+    } catch (err) {
+      await client.callTool('discard_edit_session', { editSessionId }).catch(() => {});
+      throw err;
+    }
+  } finally {
+    await client.close();
+  }
+}
+
+async function handleReplace(parsed: ParsedArgs, asJson: boolean): Promise<void> {
+  const { flags, positionals } = parsed;
+  const newPathRaw = positionals[1];
+  if (!newPathRaw) {
+    throw new CliError('missing-path', '请指定要替换成的新素材文件路径，例如：scut replace new_vo.wav --track A1');
+  }
+  const absNewPath = path.resolve(newPathRaw);
+  if (!existsSync(absNewPath)) {
+    throw new CliError('path-not-found', `新素材文件不存在：${absNewPath}`);
+  }
+
+  const assetId = flagString(flags, 'asset', 'id');
+  const itemId = flagString(flags, 'clip');
+  const track = flagString(flags, 'track');
+  const oldSrc = flagString(flags, 'old');
+  if (!assetId && !itemId && !track && !oldSrc) {
+    throw new CliError('missing-target', '请指定定位方式：--track <轨道>、--clip <片段ID>、--asset <素材ID> 或 --old <旧文件>');
+  }
+
+  const { client } = await createToolClient(flags);
+  try {
+    const projectId = await resolveTargetProject(client, flagString(flags, 'project', 'p'));
+    await client.callTool('target_project', { projectId });
+    const begun = await client.callTool<{ editSessionId: string; baseRevision?: number }>('begin_edit_session', {
+      projectId,
+      owner: 'cli',
+      summary: flagString(flags, 'summary') ?? `scut replace ${path.basename(absNewPath)}`,
+    });
+    const editSessionId = begun.editSessionId;
+
+    try {
+      let snapshotResult: Record<string, unknown> | null = null;
+      const snapshotName = flagString(flags, 'snapshot');
+      const dryRun = flagBool(flags, 'dry-run');
+      if (snapshotName && !dryRun) {
+        snapshotResult = await client.callTool<Record<string, unknown>>('manage_versions', {
+          action: 'save',
+          name: snapshotName,
+          editSessionId,
+        });
+      }
+
+      const replaceRes = await client.callTool<Record<string, unknown>>('replace_asset', {
+        path: absNewPath,
+        ...(assetId ? { assetId } : {}),
+        ...(itemId ? { itemId } : {}),
+        ...(track ? { track } : {}),
+        ...(oldSrc ? { oldSrc } : {}),
+        ...(flagString(flags, 'timeline') ? { timelineId: flagString(flags, 'timeline') } : {}),
+        ...(flagString(flags, 'scope') ? { scope: flagString(flags, 'scope') } : {}),
+        ...(flagString(flags, 'sync-duration') ? { syncDuration: flagString(flags, 'sync-duration') } : {}),
+        ...(flagString(flags, 'name') ? { name: flagString(flags, 'name') } : {}),
+        ...(flagBool(flags, 'preserve-name') ? { preserveName: true } : {}),
+        editSessionId,
+      });
+
+      let committed = false;
+      let reviewResult: Record<string, unknown> | undefined;
+      if (dryRun) {
+        await client.callTool('discard_edit_session', { editSessionId });
+      } else if (!flagBool(flags, 'no-commit')) {
+        reviewResult = await client.callTool<Record<string, unknown>>('review_edit_session', {
+          editSessionId,
+          summary: flagString(flags, 'summary') ?? `scut replace -> ${path.basename(absNewPath)}`,
+        });
+        committed = true;
+      }
+
+      const snapVersion =
+        snapshotResult && typeof snapshotResult.version === 'object' && snapshotResult.version !== null
+          ? (snapshotResult.version as Record<string, unknown>)
+          : null;
+      const resolvedSnapshotName =
+        (snapshotResult && typeof snapshotResult.name === 'string' ? snapshotResult.name : null) ??
+        (snapshotResult && typeof snapshotResult.label === 'string' ? snapshotResult.label : null) ??
+        (snapVersion && typeof snapVersion.name === 'string' ? snapVersion.name : null) ??
+        null;
+      const resolvedSnapshotId =
+        (snapshotResult && typeof snapshotResult.versionId === 'string' ? snapshotResult.versionId : null) ??
+        (snapVersion && typeof snapVersion.versionId === 'string' ? snapVersion.versionId : null) ??
+        (snapVersion && typeof snapVersion.id === 'string' ? snapVersion.id : null) ??
+        null;
+      const resolvedRevision =
+        reviewResult && typeof reviewResult.revision === 'number'
+          ? reviewResult.revision
+          : typeof begun.baseRevision === 'number'
+            ? begun.baseRevision
+            : null;
+
+      const out = {
+        ...replaceRes,
+        projectId,
+        revision: resolvedRevision,
+        snapshotName: resolvedSnapshotName,
+        snapshotId: resolvedSnapshotId,
+        committed,
+        dryRun,
+        editSessionId,
+        ...(snapshotResult ? { snapshot: snapshotResult } : {}),
+        ...(reviewResult ? { reviewResult } : {}),
+      };
+      const delta = Number(replaceRes.durationDeltaFrames ?? 0);
+      const deltaStr = delta === 0 ? '时长不变' : `时长变化 ${delta > 0 ? `+${delta}` : delta} 帧`;
+      const human = [
+        `原位替换完成：${String(replaceRes.oldSrc ?? '-')} -> ${String(replaceRes.newSrc ?? absNewPath)}`,
+        `影响片段：${String(replaceRes.updatedClipCount ?? 0)} 个 (${deltaStr}) | committed=${committed}${resolvedRevision !== null ? ` | revision=r${resolvedRevision}` : ''}${resolvedSnapshotName ? ` | snapshot=${resolvedSnapshotName}` : ''}`,
+      ].join('\n');
+      printOutput(out, human, asJson);
     } catch (err) {
       await client.callTool('discard_edit_session', { editSessionId }).catch(() => {});
       throw err;
@@ -929,7 +1064,7 @@ async function handleBatch(parsed: ParsedArgs, asJson: boolean): Promise<void> {
   try {
     const projectId = await resolveTargetProject(client, flagString(flags, 'project', 'p') ?? plan.projectId);
     await client.callTool('target_project', { projectId });
-    const begun = await client.callTool<{ editSessionId: string }>('begin_edit_session', {
+    const begun = await client.callTool<{ editSessionId: string; baseRevision?: number }>('begin_edit_session', {
       projectId,
       owner: 'cli',
       summary: plan.summary ?? 'scut batch',
@@ -937,9 +1072,13 @@ async function handleBatch(parsed: ParsedArgs, asJson: boolean): Promise<void> {
     const editSessionId = begun.editSessionId;
 
     try {
+      let preSnapshotResult: Record<string, unknown> | null = null;
+      let stepSnapshotResult: Record<string, unknown> | null = null;
+      let postSnapshotResult: Record<string, unknown> | null = null;
+
       const snapshotName = flagString(flags, 'snapshot') ?? plan.saveVersionBefore;
       if (snapshotName && !flagBool(flags, 'dry-run')) {
-        await client.callTool('manage_versions', {
+        preSnapshotResult = await client.callTool<Record<string, unknown>>('manage_versions', {
           action: 'save',
           name: snapshotName,
           editSessionId,
@@ -964,6 +1103,14 @@ async function handleBatch(parsed: ParsedArgs, asJson: boolean): Promise<void> {
           }
           const output = await client.callTool(step.tool, callArgs);
           if (step.id) stepOutputs[step.id] = output;
+          if (
+            step.tool === 'manage_versions' &&
+            callArgs.action === 'save' &&
+            output &&
+            typeof output === 'object'
+          ) {
+            stepSnapshotResult = output as Record<string, unknown>;
+          }
           const durationMs = Date.now() - t0;
           stepResults.push({ index: i + 1, id: step.id ?? null, tool: step.tool, ok: true, durationMs, result: output });
           if (!quiet) process.stderr.write(`[${i + 1}/${plan.steps.length}] ${step.tool} ok (${durationMs}ms)\n`);
@@ -976,32 +1123,75 @@ async function handleBatch(parsed: ParsedArgs, asJson: boolean): Promise<void> {
         }
       }
 
+      const postSnapshotName = flagString(flags, 'snapshot-after') ?? plan.saveVersionAfter;
+      if (postSnapshotName && !flagBool(flags, 'dry-run')) {
+        postSnapshotResult = await client.callTool<Record<string, unknown>>('manage_versions', {
+          action: 'save',
+          name: postSnapshotName,
+          editSessionId,
+        });
+      }
+
       let committed = false;
-      let reviewResult: unknown;
+      let reviewResult: Record<string, unknown> | undefined;
       const dryRun = flagBool(flags, 'dry-run');
       const shouldCommit = !dryRun && !flagBool(flags, 'no-commit') && plan.commit !== false;
       if (dryRun) {
         await client.callTool('discard_edit_session', { editSessionId });
       } else if (shouldCommit) {
-        reviewResult = await client.callTool('review_edit_session', {
+        reviewResult = await client.callTool<Record<string, unknown>>('review_edit_session', {
           editSessionId,
           summary: plan.summary ?? `scut batch (${stepResults.length} steps)`,
         });
         committed = true;
       }
 
+      const latestSnapshot = postSnapshotResult ?? stepSnapshotResult ?? preSnapshotResult;
+      const snapVersion =
+        latestSnapshot && typeof latestSnapshot.version === 'object' && latestSnapshot.version !== null
+          ? (latestSnapshot.version as Record<string, unknown>)
+          : null;
+      const resolvedSnapshotName =
+        (latestSnapshot && typeof latestSnapshot.name === 'string' ? latestSnapshot.name : null) ??
+        (latestSnapshot && typeof latestSnapshot.label === 'string' ? latestSnapshot.label : null) ??
+        (snapVersion && typeof snapVersion.name === 'string' ? snapVersion.name : null) ??
+        (snapVersion && typeof snapVersion.label === 'string' ? snapVersion.label : null);
+      const resolvedSnapshotId =
+        (latestSnapshot && typeof latestSnapshot.versionId === 'string' ? latestSnapshot.versionId : null) ??
+        (snapVersion && typeof snapVersion.versionId === 'string' ? snapVersion.versionId : null) ??
+        (snapVersion && typeof snapVersion.id === 'string' ? snapVersion.id : null);
+      const resolvedRevision =
+        reviewResult && typeof reviewResult.revision === 'number'
+          ? reviewResult.revision
+          : typeof begun.baseRevision === 'number'
+            ? begun.baseRevision
+            : null;
+      const resolvedUpdatedAt =
+        reviewResult && typeof reviewResult.updatedAt === 'string' ? reviewResult.updatedAt : null;
+
       const result = {
         ok: true,
         projectId,
+        revision: resolvedRevision,
+        updatedAt: resolvedUpdatedAt,
+        snapshotName: resolvedSnapshotName,
+        snapshotId: resolvedSnapshotId,
         committed,
         dryRun,
         editSessionId,
         completedSteps: stepResults.filter((s) => s.ok).length,
         totalSteps: plan.steps.length,
         steps: stepResults,
+        ...(latestSnapshot ? { snapshot: latestSnapshot } : {}),
         ...(reviewResult ? { reviewResult } : {}),
       };
-      printOutput(result, `批处理完成：${result.completedSteps}/${result.totalSteps} 步成功（committed=${committed}）`, asJson);
+      const summaryParts = [
+        `批处理完成：${result.completedSteps}/${result.totalSteps} 步成功`,
+        `committed=${committed}`,
+        ...(resolvedRevision !== null ? [`revision=r${resolvedRevision}`] : []),
+        ...(resolvedSnapshotName ? [`snapshot=${resolvedSnapshotName}`] : []),
+      ];
+      printOutput(result, summaryParts.join(' | '), asJson);
     } catch (err) {
       await client.callTool('discard_edit_session', { editSessionId }).catch(() => {});
       throw err;
@@ -1213,6 +1403,13 @@ async function handleCall(parsed: ParsedArgs, asJson: boolean): Promise<void> {
   const argsFile = flagString(flags, 'args-file');
   if (argsFile) {
     args = JSON.parse(await readFile(path.resolve(argsFile), 'utf8')) as Record<string, unknown>;
+  } else if (flagBool(flags, 'stdin') || positionals[2] === '-') {
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+    }
+    const raw = Buffer.concat(chunks).toString('utf8').trim();
+    args = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
   } else if (positionals[2]) {
     args = JSON.parse(positionals[2]) as Record<string, unknown>;
   }
@@ -1310,6 +1507,9 @@ async function main(): Promise<void> {
       return;
     case 'import':
       await handleImport(parsed, asJson);
+      return;
+    case 'replace':
+      await handleReplace(parsed, asJson);
       return;
     case 'batch':
       await handleBatch(parsed, asJson);
