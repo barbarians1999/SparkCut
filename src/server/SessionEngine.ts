@@ -43,6 +43,7 @@ import {
 } from '../core/projectStore';
 import {
   createDefaultTimelineDoc,
+  formatTextClipName,
   isTrackKindCompatibleWithItemKind,
   normalizeTimelineDoc,
   parseProjectDoc,
@@ -157,7 +158,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.2.4';
+  return '0.2.6';
 }
 
 export interface ProjectCommittedEvent {
@@ -2764,7 +2765,14 @@ export class SessionEngine {
       this.assertTrackUnlocked(timeline, item.track);
       const rawProps = isRecord(args.props) ? args.props : {};
       item.props = expandItemProps(item.kind, rawProps, item.props);
-      return { ok: true, itemId: item.id, props: item.props };
+      if (
+        item.kind === 'text' &&
+        Object.prototype.hasOwnProperty.call(rawProps, 'text') &&
+        rawProps.text !== undefined
+      ) {
+        item.name = formatTextClipName(item.props.text);
+      }
+      return { ok: true, itemId: item.id, name: item.name, props: item.props };
     }
 
     if (name === 'move_item') {
@@ -5811,6 +5819,14 @@ export class SessionEngine {
       }
       if (isRecord(rawEntry.props)) {
         item.props = expandItemProps(item.kind, rawEntry.props, item.props);
+        if (
+          item.kind === 'text' &&
+          typeof rawEntry.name !== 'string' &&
+          Object.prototype.hasOwnProperty.call(rawEntry.props, 'text') &&
+          rawEntry.props.text !== undefined
+        ) {
+          item.name = formatTextClipName(item.props.text);
+        }
       }
       if (linkageOn && oldTrack === mainTrackId && item.track === mainTrackId && item.startFrame !== oldStart) {
         this.shiftLinkedFollowers(draftTl, item.id, item.startFrame - oldStart);
@@ -6064,7 +6080,7 @@ export class SessionEngine {
       if (ripple) this.applyTrackRippleWithLinkage(timeline, trackId, startFrame, dur);
       return {
         ...baseCommon,
-        name: typeof raw.name === 'string' ? raw.name : String(props.text ?? '标题文字').slice(0, 24),
+        name: typeof raw.name === 'string' ? raw.name : formatTextClipName(props.text),
         kind: 'text',
         durationInFrames: dur,
         props,

@@ -185,6 +185,8 @@ export interface LibraryPanelProps extends LibraryPanelWatchProps {
   onPreviewAsset?: (asset: MediaAsset) => void;
 }
 
+const DEFAULT_CAPTION_TRACKS: readonly TrackId[] = ['C1'];
+
 export const LibraryPanel = memo(function LibraryPanel({
   mediaPool,
   timeline,
@@ -688,15 +690,18 @@ export const LibraryPanel = memo(function LibraryPanel({
     }
   };
 
-  const assets = Object.values(mediaPool).filter((a) => {
-    if (!q) return true;
-    const kindText = mediaKindLabel(a.kind).toLowerCase();
-    return (
-      a.name.toLowerCase().includes(q) ||
-      a.kind.toLowerCase().includes(q) ||
-      kindText.includes(q)
-    );
-  });
+  const assets = useMemo(() => {
+    const all = Object.values(mediaPool);
+    if (tab !== 'media' || !q) return all;
+    return all.filter((a) => {
+      const kindText = mediaKindLabel(a.kind).toLowerCase();
+      return (
+        a.name.toLowerCase().includes(q) ||
+        a.kind.toLowerCase().includes(q) ||
+        kindText.includes(q)
+      );
+    });
+  }, [mediaPool, q, tab, locale]);
 
   const filteredAudio = useMemo(() => {
     return bundledAudio.filter((entry) => {
@@ -711,15 +716,19 @@ export const LibraryPanel = memo(function LibraryPanel({
   }, [bundledAudio, audioCat, q]);
 
 
-  const tabs: Array<{ id: LibraryTab; label: string; title: string }> = [
-    { id: 'media', label: tt('素材', 'Media'), title: tt('我的素材', 'My Media') },
-    { id: 'fx', label: tt('特效', 'FX'), title: tt('特效与调色', 'Effects & Color') },
-    { id: 'transitions', label: tt('转场', 'Trans'), title: tt('画面转场', 'Transitions') },
-    { id: 'authoring', label: tt('文字', 'Text'), title: tt('文字与图形', 'Text & Shapes') },
-    { id: 'captions', label: tt('字幕', 'Subs'), title: tt('字幕与语音转写', 'Captions & ASR') },
-    { id: 'sfx', label: tt('音效', 'Audio'), title: tt('音效与配乐', 'Audio & SFX') },
-    { id: 'explainers', label: tt('图卡', 'Cards'), title: tt('科普图卡与模板', 'Explainer Cards') },
-  ];
+  const tabs: Array<{ id: LibraryTab; label: string; title: string }> = useMemo(
+    () => [
+      { id: 'media', label: tt('素材', 'Media'), title: tt('我的素材', 'My Media') },
+      { id: 'fx', label: tt('特效', 'FX'), title: tt('特效与调色', 'Effects & Color') },
+      { id: 'transitions', label: tt('转场', 'Trans'), title: tt('画面转场', 'Transitions') },
+      { id: 'authoring', label: tt('文字', 'Text'), title: tt('文字与图形', 'Text & Shapes') },
+      { id: 'captions', label: tt('字幕', 'Subs'), title: tt('字幕与语音转写', 'Captions & ASR') },
+      { id: 'sfx', label: tt('音效', 'Audio'), title: tt('音效与配乐', 'Audio & SFX') },
+      { id: 'explainers', label: tt('图卡', 'Cards'), title: tt('科普图卡与模板', 'Explainer Cards') },
+    ],
+    [tt],
+  );
+  const tabOrder = useMemo(() => tabs.map((t) => t.id), [tabs]);
 
   const handleImportFolderClick = async () => {
     if (isImporting) return;
@@ -1067,7 +1076,7 @@ export const LibraryPanel = memo(function LibraryPanel({
         </div>
 
         <div className="zrjd-library-scroll">
-          <SlideTabPanel tabKey={tab} tabOrder={tabs.map((t) => t.id)}>
+          <SlideTabPanel tabKey={tab} tabOrder={tabOrder}>
           {tab === 'media' && (
             <div className="zrjd-lib-section">
               <div className="zrjd-lib-target-bar is-dual" data-lib-target-bar="media">
@@ -2187,7 +2196,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                 <SubtitleListPanel
                   timeline={timeline}
                   activeTrackId={effectiveCaptionTrackId}
-                  captionTracks={captionTracks.length > 0 ? captionTracks : ['C1']}
+                  captionTracks={captionTracks.length > 0 ? captionTracks : DEFAULT_CAPTION_TRACKS}
                   onChangeTrackId={setActiveCaptionTrackId}
                   searchQuery={search}
                   playheadFrame={playheadFrame}

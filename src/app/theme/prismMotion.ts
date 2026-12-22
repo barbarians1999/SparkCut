@@ -150,6 +150,20 @@ export function initPrismMotion(): void {
   document.addEventListener('click', scheduleSyncAllRanges, { passive: true });
   document.addEventListener('focusin', scheduleSyncAllRanges, { passive: true });
 
+  const syncRangesInNode = (node: Node): void => {
+    if (node instanceof HTMLInputElement && node.type === 'range') {
+      syncRangeProgress(node);
+      return;
+    }
+    if (!(node instanceof Element)) return;
+    if (node.classList.contains('zrjd-sublist-row')) return;
+    if (!node.querySelector('input[type="range"]')) return;
+    const ranges = node.querySelectorAll<HTMLInputElement>('input[type="range"]');
+    for (const r of ranges) {
+      syncRangeProgress(r);
+    }
+  };
+
   const observer = new MutationObserver((mutations) => {
     for (const m of mutations) {
       if (m.type === 'attributes' && m.target === document.documentElement) {
@@ -158,9 +172,10 @@ export function initPrismMotion(): void {
       }
       if (m.type === 'attributes' && m.target instanceof HTMLInputElement && m.target.type === 'range') {
         syncRangeProgress(m.target);
-      } else if (m.type === 'childList') {
-        scheduleSyncAllRanges();
-        return;
+      } else if (m.type === 'childList' && m.addedNodes.length > 0) {
+        for (const added of m.addedNodes) {
+          syncRangesInNode(added);
+        }
       }
     }
   });

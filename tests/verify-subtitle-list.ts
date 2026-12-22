@@ -1,7 +1,16 @@
 import { AudioPlaybackEngine } from '../src/app/audio/AudioPlaybackEngine';
+import {
+  computeCaptionBoxResizeLayout,
+  computeTextBoxResizeUpdate,
+  measureItemBaseRect,
+} from '../src/app/components/preview/liveTransformPreview';
+import type { TimelineItem } from '../src/core/types';
 import { captionStyleFor } from '../src/core/catalogs';
 import { createDefaultTimelineDoc, createEmptyProjectDoc } from '../src/core/schema';
-import { describeCaptionOverlayCacheState } from '../src/layers/captions';
+import {
+  describeCaptionOverlayCacheState,
+  measureCaptionOverlayGeometry,
+} from '../src/layers/captions';
 import { resolveTextStyle } from '../src/layers/textAndShapes';
 import { planFrame } from '../src/renderer/planFrame';
 import { applyCaptionsAction } from '../src/server/authoringHelpers';
@@ -13,10 +22,15 @@ import {
 } from '../src/app/utils/fontWeight';
 import {
   DEFAULT_SUBTITLE_WARN_CHARS,
+  SUBTITLE_ROW_ESTIMATED_HEIGHT,
+  SUBTITLE_ROW_GAP,
   buildReplaceUpdates,
   buildSingleCueReplaceUpdate,
   buildTimeShiftUpdates,
   computeCenteredScrollTop,
+  computeVirtualCenteredScrollTop,
+  computeVirtualRowMetrics,
+  computeVirtualWindow,
   countCueVisibleChars,
   filterCuesByQuery,
   findActiveCueIndex,
@@ -141,6 +155,70 @@ function runPureUtilTests(): void {
   assert(
     resolveSubtitleScrollBehavior(100, 200, 400, 'auto') === 'auto',
     'explicit auto preference stays auto',
+  );
+
+  // Virtualization math helpers
+  const emptyMetrics = computeVirtualRowMetrics([], new Map());
+  assert(emptyMetrics.totalHeight === 0 && emptyMetrics.offsets.length === 0, 'empty virtual metrics');
+  const emptyWin = computeVirtualWindow(emptyMetrics.offsets, emptyMetrics.heights, emptyMetrics.totalHeight, 0, 500);
+  assert(emptyWin.startIdx === 0 && emptyWin.endIdx === -1 && emptyWin.topSpacerPx === 0 && emptyWin.bottomSpacerPx === 0, 'empty virtual window');
+
+  const ids600 = Array.from({ length: 600 }, (_, i) => `v-${i}`);
+  const measured = new Map<string, number>([
+    ['v-0', 80],
+    ['v-2', 100],
+  ]);
+  const m600 = computeVirtualRowMetrics(ids600, measured, SUBTITLE_ROW_ESTIMATED_HEIGHT, SUBTITLE_ROW_GAP);
+  assert(m600.offsets[0] === 0 && m600.heights[0] === 80, 'virtual row 0 uses measured height');
+  assert(m600.offsets[1] === 80 + SUBTITLE_ROW_GAP, 'virtual row 1 offset includes gap');
+  assert(
+    m600.offsets[2] === 80 + SUBTITLE_ROW_GAP + SUBTITLE_ROW_ESTIMATED_HEIGHT + SUBTITLE_ROW_GAP,
+    'virtual row 2 offset includes measured + estimated + gaps',
+  );
+
+  const winTop = computeVirtualWindow(m600.offsets, m600.heights, m600.totalHeight, 0, 500, 8);
+  assert(winTop.startIdx === 0 && winTop.topSpacerPx === 0, 'top window starts at 0 with 0 top spacer');
+  assert(winTop.endIdx - winTop.startIdx + 1 <= 30, `600-cue top window mounts <= 30 rows (got ${winTop.endIdx - winTop.startIdx + 1})`);
+  const mountedHeightTop =
+    (m600.offsets[winTop.endIdx]! + m600.heights[winTop.endIdx]!) - m600.offsets[winTop.startIdx]!;
+  assert(
+    Math.abs(winTop.topSpacerPx + mountedHeightTop + winTop.bottomSpacerPx - m600.totalHeight) < 1e-6,
+    'top virtual spacers + mounted height sum to totalHeight',
+  );
+
+  const midScroll = m600.offsets[300]!;
+  const winMid = computeVirtualWindow(m600.offsets, m600.heights, m600.totalHeight, midScroll, 500, 8);
+  assert(winMid.startIdx > 0 && winMid.endIdx < 599, 'mid window excludes head and tail');
+  assert(winMid.endIdx - winMid.startIdx + 1 <= 30, `600-cue mid window mounts <= 30 rows (got ${winMid.endIdx - winMid.startIdx + 1})`);
+  const mountedHeightMid =
+    (m600.offsets[winMid.endIdx]! + m600.heights[winMid.endIdx]!) - m600.offsets[winMid.startIdx]!;
+  assert(
+    Math.abs(winMid.topSpacerPx + mountedHeightMid + winMid.bottomSpacerPx - m600.totalHeight) < 1e-6,
+    'mid virtual spacers + mounted height sum to totalHeight',
+  );
+
+  const winBot = computeVirtualWindow(
+    m600.offsets,
+    m600.heights,
+    m600.totalHeight,
+    m600.totalHeight - 500,
+    500,
+    8,
+  );
+  assert(winBot.endIdx === 599 && winBot.bottomSpacerPx === 0, 'bottom window ends at last cue with 0 bottom spacer');
+  assert(winBot.endIdx - winBot.startIdx + 1 <= 30, `600-cue bottom window mounts <= 30 rows (got ${winBot.endIdx - winBot.startIdx + 1})`);
+
+  assert(
+    computeVirtualCenteredScrollTop(120, 3000, 68, 500, 40000) === 2904,
+    'computeVirtualCenteredScrollTop centers row in container',
+  );
+  assert(
+    computeVirtualCenteredScrollTop(120, 0, 68, 500, 40000) === 0,
+    'computeVirtualCenteredScrollTop clamps to 0 at top',
+  );
+  assert(
+    computeVirtualCenteredScrollTop(120, 40000, 68, 500, 39000) === 39000,
+    'computeVirtualCenteredScrollTop clamps to maxScrollTop at bottom',
   );
 
   assert(countCueVisibleChars('你好\n世界 ') === 4, 'countCueVisibleChars strips newlines & trims');
@@ -751,7 +829,368 @@ function runPerformanceCheck(): void {
   console.log(`600-cue filter + binary lookup + batch replace completed in ${elapsedMs.toFixed(2)}ms`);
 }
 
+function runCaptionBoxResizeTests(): void {
+  console.log('=== [4/4] PPT-style caption text box resize & geometry tests ===');
+
+  const baseLayout = {
+    anchor: 'bottom-center' as const,
+    offsetXRatio: 0,
+    offsetYRatio: 0,
+    widthRatio: 0.5,
+    scale: 1,
+    scaleX: 1,
+    scaleY: 1,
+    rotation: 0,
+    opacity: 1,
+  };
+
+  // 1. Symmetric resize via right handle ('e') and corner handle ('se'): widens box without changing scaleX/scaleY
+  const widenedE = computeCaptionBoxResizeLayout({
+    handle: 'e',
+    startLayout: baseLayout,
+    startWidthRatio: 0.5,
+    startOffsetXRatio: 0,
+    startOffsetYRatio: 0,
+    startScaleX: 1,
+    startRotationDeg: 0,
+    verticalAnchor: 'bottom',
+    startCenter: { x: 960, y: 900 },
+    startComp: { x: 1440, y: 900 },
+    currentComp: { x: 1536, y: 900 }, // +96px outward on right -> +192px total = +0.10 widthRatio
+    timelineWidth: 1920,
+    timelineHeight: 1080,
+  });
+  assert(
+    Math.abs((widenedE.widthRatio ?? 0) - 0.6) < 1e-4,
+    `symmetric 'e' drag widens widthRatio 0.5 -> 0.6 (got ${widenedE.widthRatio})`,
+  );
+  assert(
+    widenedE.scale === 1 && widenedE.scaleX === 1 && widenedE.scaleY === 1 && widenedE.offsetXRatio === 0,
+    'symmetric resize preserves scale/scaleX/scaleY and centered offsetXRatio',
+  );
+
+  const widenedSE = computeCaptionBoxResizeLayout({
+    handle: 'se',
+    startLayout: baseLayout,
+    startWidthRatio: 0.5,
+    startOffsetXRatio: 0,
+    startOffsetYRatio: 0,
+    startScaleX: 1,
+    startRotationDeg: 0,
+    verticalAnchor: 'bottom',
+    startCenter: { x: 960, y: 900 },
+    startComp: { x: 1440, y: 940 },
+    currentComp: { x: 1536, y: 990 }, // vertical drag on corner must NOT scale font
+    timelineWidth: 1920,
+    timelineHeight: 1080,
+  });
+  assert(
+    Math.abs((widenedSE.widthRatio ?? 0) - 0.6) < 1e-4 &&
+      widenedSE.scaleX === 1 &&
+      widenedSE.scaleY === 1,
+    'corner drag only widens widthRatio and never stretches scaleX/scaleY',
+  );
+
+  // 2. Narrowing via left handle ('w') clamps cleanly to [0.2, 0.98]
+  const narrowedW = computeCaptionBoxResizeLayout({
+    handle: 'w',
+    startLayout: baseLayout,
+    startWidthRatio: 0.5,
+    startOffsetXRatio: 0,
+    startOffsetYRatio: 0,
+    startScaleX: 1,
+    startRotationDeg: 0,
+    verticalAnchor: 'bottom',
+    startCenter: { x: 960, y: 900 },
+    startComp: { x: 480, y: 900 },
+    currentComp: { x: 920, y: 900 }, // dragged inward past min
+    timelineWidth: 1920,
+    timelineHeight: 1080,
+  });
+  assert(narrowedW.widthRatio === 0.2, `left handle clamps to min 0.2 (got ${narrowedW.widthRatio})`);
+
+  const maxClamped = computeCaptionBoxResizeLayout({
+    handle: 'e',
+    startLayout: baseLayout,
+    startWidthRatio: 0.8,
+    startOffsetXRatio: 0,
+    startOffsetYRatio: 0,
+    startScaleX: 1,
+    startRotationDeg: 0,
+    verticalAnchor: 'bottom',
+    startCenter: { x: 960, y: 900 },
+    startComp: { x: 1728, y: 900 },
+    currentComp: { x: 2200, y: 900 },
+    timelineWidth: 1920,
+    timelineHeight: 1080,
+  });
+  assert(maxClamped.widthRatio === 0.98, `right handle clamps to max 0.98 (got ${maxClamped.widthRatio})`);
+
+  // 3. Opposite-edge anchored resize keeps opposite edge pinned by shifting center offsetXRatio
+  const anchoredRight = computeCaptionBoxResizeLayout({
+    handle: 'e',
+    startLayout: baseLayout,
+    startWidthRatio: 0.5,
+    startOffsetXRatio: 0,
+    startOffsetYRatio: 0,
+    startScaleX: 1,
+    startRotationDeg: 0,
+    verticalAnchor: 'bottom',
+    startCenter: { x: 960, y: 900 },
+    startComp: { x: 1440, y: 900 },
+    currentComp: { x: 1632, y: 900 }, // +192px outward on right -> +0.10 widthRatio, +0.05 center shift
+    timelineWidth: 1920,
+    timelineHeight: 1080,
+    anchorOppositeEdge: true,
+  });
+  assert(
+    Math.abs((anchoredRight.widthRatio ?? 0) - 0.6) < 1e-4 &&
+      Math.abs((anchoredRight.offsetXRatio ?? 0) - 0.05) < 1e-4 &&
+      anchoredRight.scaleX === 1 &&
+      anchoredRight.scaleY === 1,
+    `anchored opposite edge widens 0.5->0.6 and shifts offsetXRatio +0.05 (got width=${anchoredRight.widthRatio}, x=${anchoredRight.offsetXRatio})`,
+  );
+
+  // 4. Geometry measurement: short cue shows full wrapping box width while keeping tight hitCorners;
+  //    long cue reduces wrapped height (fewer lines) when widthRatio increases, without changing scaleX/scaleY.
+  const proj = createEmptyProjectDoc({ id: 'cap-box-test', name: 'cap-box-test', fps: 30, width: 1920, height: 1080 });
+  let tl = createDefaultTimelineDoc({ id: 'main', name: 'main', fps: 30, width: 1920, height: 1080 });
+  tl = applyCaptionsAction(tl, {
+    action: 'import_srt',
+    captionTrackId: 'C1',
+    json: {
+      mode: 'replace',
+      srt: [
+        '1',
+        '00:00:00,000 --> 00:00:01,000',
+        '短字幕',
+        '',
+        '2',
+        '00:00:01,500 --> 00:00:04,000',
+        '这是一句非常非常长的中文测试字幕用来验证拉宽文本框后行数会减少而字号不变',
+      ].join('\n'),
+    },
+  }).timeline;
+  tl.tracks.C1!.captions!.template = 'plain';
+  tl.tracks.C1!.captions!.layout = { widthRatio: 0.6 };
+  proj.timelines.main = tl;
+
+  const shortPlan = planFrame(proj, 'main', 10);
+  const shortOverlay = shortPlan.captionOverlays?.[0] ?? shortPlan.captions;
+  assert(Boolean(shortOverlay), 'short caption overlay planned');
+  const shortGeom = measureCaptionOverlayGeometry(shortOverlay!, 1920, 1080);
+  assert(shortGeom !== null, 'short caption geometry measured');
+  assert(
+    Math.abs(shortGeom!.rect.width - 1920 * 0.6) < 2,
+    `short caption box rect.width reflects widthRatio*width=${1920 * 0.6} (got ${shortGeom!.rect.width})`,
+  );
+  const tightWidth = shortGeom!.hitCorners[1].x - shortGeom!.hitCorners[0].x;
+  assert(
+    tightWidth < shortGeom!.rect.width * 0.5,
+    `short caption hitCorners stays tight around glyphs (${tightWidth.toFixed(1)} < box ${shortGeom!.rect.width.toFixed(1)})`,
+  );
+
+  tl.tracks.C1!.captions!.layout = { widthRatio: 0.3 };
+  const narrowPlan = planFrame(proj, 'main', 60);
+  const narrowOverlay = narrowPlan.captionOverlays?.[0] ?? narrowPlan.captions;
+  const narrowGeom = measureCaptionOverlayGeometry(narrowOverlay!, 1920, 1080);
+
+  tl.tracks.C1!.captions!.layout = { widthRatio: 0.9 };
+  const widePlan = planFrame(proj, 'main', 60);
+  const wideOverlay = widePlan.captionOverlays?.[0] ?? widePlan.captions;
+  const wideGeom = measureCaptionOverlayGeometry(wideOverlay!, 1920, 1080);
+
+  assert(narrowGeom !== null && wideGeom !== null, 'long caption geometries measured');
+  assert(
+    wideGeom!.rect.width > narrowGeom!.rect.width && wideGeom!.rect.height < narrowGeom!.rect.height,
+    `widening widthRatio 0.3->0.9 increases box width (${narrowGeom!.rect.width.toFixed(0)}->${wideGeom!.rect.width.toFixed(0)}) and reduces wrapped height (${narrowGeom!.rect.height.toFixed(0)}->${wideGeom!.rect.height.toFixed(0)})`,
+  );
+  assert(
+    wideGeom!.scaleX === 1 && wideGeom!.scaleY === 1 && narrowGeom!.scaleX === 1 && narrowGeom!.scaleY === 1,
+    'text box reflow keeps scaleX=1 and scaleY=1',
+  );
+}
+
+function runTextBoxResizeTests(): void {
+  console.log('=== [5/5] PPT-style regular text item box resize & reflow tests ===');
+
+  assert(resolveTextStyle({ text: '测试', maxWidth: 640 }).maxWidth === 640, 'resolveTextStyle parses maxWidth');
+  assert(resolveTextStyle({ text: '测试' }).maxWidth === undefined, 'resolveTextStyle keeps default undefined maxWidth');
+
+  const baseTransform = { x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0 };
+
+  // 1. Centered symmetric resize ('e' and 'se') widens maxWidth without shiftTransform
+  const centerSymE = computeTextBoxResizeUpdate({
+    handle: 'e',
+    boxEdgeMode: 'center',
+    startMaxWidth: 600,
+    maxAllowedWidth: 1920,
+    startTransform: baseTransform,
+    fitScale: 1,
+    startCenter: { x: 960, y: 540 },
+    startComp: { x: 1260, y: 540 },
+    currentComp: { x: 1360, y: 540 }, // +100px right -> +200px total
+  });
+  assert(
+    centerSymE.maxWidth === 800 && centerSymE.shiftTransform === undefined,
+    `centered symmetric 'e' widens 600->800 with no shift (got maxWidth=${centerSymE.maxWidth})`,
+  );
+
+  const centerSymSE = computeTextBoxResizeUpdate({
+    handle: 'se',
+    boxEdgeMode: 'center',
+    startMaxWidth: 600,
+    maxAllowedWidth: 1920,
+    startTransform: baseTransform,
+    fitScale: 1,
+    startCenter: { x: 960, y: 540 },
+    startComp: { x: 1260, y: 600 },
+    currentComp: { x: 1210, y: 680 }, // -50px inward -> -100px total
+  });
+  assert(
+    centerSymSE.maxWidth === 500 && centerSymSE.shiftTransform === undefined,
+    `centered symmetric 'se' narrows 600->500 ignoring vertical delta (got maxWidth=${centerSymSE.maxWidth})`,
+  );
+
+  // 2. Centered opposite-edge anchored (Alt): shifts x by +delta/2
+  const centerAnchored = computeTextBoxResizeUpdate({
+    handle: 'e',
+    boxEdgeMode: 'center',
+    startMaxWidth: 600,
+    maxAllowedWidth: 1920,
+    startTransform: baseTransform,
+    fitScale: 1,
+    startCenter: { x: 960, y: 540 },
+    startComp: { x: 1260, y: 540 },
+    currentComp: { x: 1460, y: 540 }, // +200px -> maxWidth=800, shift x=+100
+    anchorOppositeEdge: true,
+  });
+  assert(
+    centerAnchored.maxWidth === 800 &&
+      centerAnchored.shiftTransform?.x === 100 &&
+      centerAnchored.shiftTransform?.y === 0,
+    `centered anchored opposite edge shifts x=+100 (got maxWidth=${centerAnchored.maxWidth}, x=${centerAnchored.shiftTransform?.x})`,
+  );
+
+  // 3. Left-aligned: 'e' keeps left edge pinned (no shift); 'w' shifts x by -delta to keep right edge pinned
+  const leftDragE = computeTextBoxResizeUpdate({
+    handle: 'e',
+    boxEdgeMode: 'left',
+    startMaxWidth: 600,
+    maxAllowedWidth: 1920,
+    startTransform: baseTransform,
+    fitScale: 1,
+    startCenter: { x: 396, y: 540 },
+    startComp: { x: 696, y: 540 },
+    currentComp: { x: 896, y: 540 },
+  });
+  assert(
+    leftDragE.maxWidth === 800 && leftDragE.shiftTransform === undefined,
+    `left-aligned 'e' widens with no shift (got maxWidth=${leftDragE.maxWidth})`,
+  );
+
+  const leftDragW = computeTextBoxResizeUpdate({
+    handle: 'w',
+    boxEdgeMode: 'left',
+    startMaxWidth: 600,
+    maxAllowedWidth: 1920,
+    startTransform: baseTransform,
+    fitScale: 1,
+    startCenter: { x: 396, y: 540 },
+    startComp: { x: 96, y: 540 },
+    currentComp: { x: -4, y: 540 }, // -100px outward -> +100px width, shift x=-100
+  });
+  assert(
+    leftDragW.maxWidth === 700 && leftDragW.shiftTransform?.x === -100,
+    `left-aligned 'w' widens 600->700 and shifts x=-100 (got maxWidth=${leftDragW.maxWidth}, x=${leftDragW.shiftTransform?.x})`,
+  );
+
+  // 4. Right-aligned: 'w' keeps right edge pinned (no shift); 'e' shifts x by +delta to keep left edge pinned
+  const rightDragW = computeTextBoxResizeUpdate({
+    handle: 'w',
+    boxEdgeMode: 'right',
+    startMaxWidth: 600,
+    maxAllowedWidth: 1920,
+    startTransform: baseTransform,
+    fitScale: 1,
+    startCenter: { x: 1524, y: 540 },
+    startComp: { x: 1224, y: 540 },
+    currentComp: { x: 1024, y: 540 },
+  });
+  assert(
+    rightDragW.maxWidth === 800 && rightDragW.shiftTransform === undefined,
+    `right-aligned 'w' widens with no shift (got maxWidth=${rightDragW.maxWidth})`,
+  );
+
+  const rightDragE = computeTextBoxResizeUpdate({
+    handle: 'e',
+    boxEdgeMode: 'right',
+    startMaxWidth: 600,
+    maxAllowedWidth: 1920,
+    startTransform: baseTransform,
+    fitScale: 1,
+    startCenter: { x: 1524, y: 540 },
+    startComp: { x: 1824, y: 540 },
+    currentComp: { x: 1924, y: 540 },
+  });
+  assert(
+    rightDragE.maxWidth === 700 && rightDragE.shiftTransform?.x === 100,
+    `right-aligned 'e' widens 600->700 and shifts x=+100 (got maxWidth=${rightDragE.maxWidth}, x=${rightDragE.shiftTransform?.x})`,
+  );
+
+  // 5. measureItemBaseRect for text items respects maxWidth & reflows long Chinese text without changing fontSize
+  const proj = createEmptyProjectDoc({ id: 'text-box-test', name: 'text-box-test', fps: 30, width: 1920, height: 1080 });
+  const tl = createDefaultTimelineDoc({ id: 'main', name: 'main', fps: 30, width: 1920, height: 1080 });
+  proj.timelines.main = tl;
+
+  const shortTextItem: TimelineItem = {
+    id: 'txt-short',
+    name: '短文字',
+    kind: 'text',
+    track: 'T1',
+    startFrame: 0,
+    durationInFrames: 90,
+    width: 1920,
+    height: 1080,
+    props: { text: '短文字', fontSize: 64, maxWidth: 800 },
+  };
+  const shortRect = measureItemBaseRect(proj, tl, shortTextItem, 0);
+  assert(
+    Math.abs(shortRect.width - 800) < 1,
+    `short text item with maxWidth=800 measures rect.width=800 (got ${shortRect.width})`,
+  );
+
+  const longText = '这是一段用于测试普通文字框拉宽后会自动重新换行减少行数且字号完全保持不变的示例文案';
+  const narrowTextItem: TimelineItem = {
+    id: 'txt-long',
+    name: '长文字',
+    kind: 'text',
+    track: 'T1',
+    startFrame: 0,
+    durationInFrames: 90,
+    width: 1920,
+    height: 1080,
+    props: { text: longText, fontSize: 64, maxWidth: 320 },
+  };
+  const wideTextItem: TimelineItem = {
+    ...narrowTextItem,
+    props: { ...narrowTextItem.props, maxWidth: 1200 },
+  };
+  const narrowRect = measureItemBaseRect(proj, tl, narrowTextItem, 0);
+  const wideRect = measureItemBaseRect(proj, tl, wideTextItem, 0);
+  assert(
+    wideRect.width > narrowRect.width && wideRect.height < narrowRect.height,
+    `widening text box 320->1200 increases rect.width (${narrowRect.width.toFixed(0)}->${wideRect.width.toFixed(0)}) and reduces wrapped height (${narrowRect.height.toFixed(0)}->${wideRect.height.toFixed(0)})`,
+  );
+  assert(
+    resolveTextStyle(narrowTextItem.props).fontSize === resolveTextStyle(wideTextItem.props).fontSize,
+    'text box reflow keeps fontSize unchanged',
+  );
+}
+
 runPureUtilTests();
 runCaptionsIntegrationTests();
 runPerformanceCheck();
+runCaptionBoxResizeTests();
+runTextBoxResizeTests();
 console.log('ALL SUBTITLE LIST TESTS PASSED');

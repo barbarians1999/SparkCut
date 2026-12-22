@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Bot, Check, Copy, Plug, RefreshCw, ShieldAlert, Terminal, X } from 'lucide-react';
+import { Bot, Check, Copy, KeyRound, Plug, RefreshCw, ShieldAlert, Terminal, X } from 'lucide-react';
 import { useT } from '../i18n/locale';
 
 type ClientId = 'claude' | 'codex' | 'cursor' | 'antigravity';
@@ -18,6 +18,8 @@ interface McpConfigInfo {
   cliCommand?: string;
   cliAvailable?: boolean;
   clients?: McpClientEntry[];
+  preferredPort?: number;
+  usedFallbackPort?: boolean;
 }
 
 interface StaleSessionItem {
@@ -79,6 +81,8 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
   const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
   const [staleSessions, setStaleSessions] = useState<StaleSessionItem[]>([]);
   const [releasingStale, setReleasingStale] = useState(false);
+  const [confirmResetToken, setConfirmResetToken] = useState(false);
+  const [resettingToken, setResettingToken] = useState(false);
 
   const loadStaleSessions = useCallback(async () => {
     const api = window.zrjdApi as Record<string, any> | undefined;
@@ -139,6 +143,53 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
       setLoading(false);
     }
   }, [loadStaleSessions]);
+
+  const handleResetToken = async () => {
+    if (resettingToken) return;
+    const api = window.zrjdApi as Record<string, any> | undefined;
+    if (typeof api?.resetMcpToken !== 'function') {
+      setNotice({
+        ok: false,
+        text: tt('密钥重置接口当前不可用。', 'Token reset is unavailable in this environment.'),
+      });
+      setConfirmResetToken(false);
+      return;
+    }
+    setResettingToken(true);
+    setNotice(null);
+    try {
+      const res = (await api.resetMcpToken()) as {
+        ok?: boolean;
+        updatedClients?: ClientId[];
+        error?: string;
+      };
+      if (res?.ok) {
+        const count = Array.isArray(res.updatedClients) ? res.updatedClients.length : 0;
+        const msg =
+          count > 0
+            ? tt('已重置连接密钥，并同步更新 {n} 个已配置的助手。', 'Token rotated and synced to {n} configured client(s).', {
+                n: count,
+              })
+            : tt('已重置连接密钥。', 'Connection token rotated.');
+        setNotice({ ok: true, text: msg });
+        onToast?.(msg);
+        await loadInfo();
+      } else {
+        setNotice({
+          ok: false,
+          text: res?.error || tt('重置密钥失败。', 'Failed to rotate token.'),
+        });
+      }
+    } catch (err) {
+      setNotice({
+        ok: false,
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setResettingToken(false);
+      setConfirmResetToken(false);
+    }
+  };
 
   const handleForceReleaseStale = async () => {
     if (releasingStale) return;
@@ -334,17 +385,51 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
           gap: 8,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-          <strong style={{ fontSize: 12.5 }}>{tt('本机动态连接地址', 'Local Assistant Endpoint')}</strong>
-          <button
-            type="button"
-            className="zrjd-btn zrjd-btn-sm"
-            onClick={() => void loadInfo()}
-            disabled={loading}
-          >
-            <RefreshCw size={12} />
-            {tt('刷新状态', 'Refresh')}
-          </button>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+          <strong style={{ fontSize: 12.5 }}>{tt('本机固定连接地址', 'Local Assistant Endpoint')}</strong>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {!confirmResetToken ? (
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-sm"
+                data-reset-mcp-token="true"
+                onClick={() => setConfirmResetToken(true)}
+                disabled={resettingToken || loading}
+                title={tt('重新生成长期密钥并同步已配置的助手', 'Rotate persistent token and sync configured clients')}
+              >
+                <KeyRound size={12} />
+                {tt('重置密钥', 'Reset Token')}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm zrjd-btn-danger"
+                  onClick={() => void handleResetToken()}
+                  disabled={resettingToken}
+                >
+                  {resettingToken ? tt('重置中…', 'Resetting…') : tt('确认重置', 'Confirm')}
+                </button>
+                <button
+                  type="button"
+                  className="zrjd-btn zrjd-btn-sm"
+                  onClick={() => setConfirmResetToken(false)}
+                  disabled={resettingToken}
+                >
+                  {tt('取消', 'Cancel')}
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm"
+              onClick={() => void loadInfo()}
+              disabled={loading}
+            >
+              <RefreshCw size={12} />
+              {tt('刷新状态', 'Refresh')}
+            </button>
+          </div>
         </div>
 
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
@@ -373,6 +458,16 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
             {tt('复制地址', 'Copy URL')}
           </button>
         </div>
+
+        {info?.usedFallbackPort && (
+          <div className="zrjd-warn-hint" role="status" style={{ fontSize: 11.5 }}>
+            {tt(
+              '默认端口 {preferred} 已被占用，当前临时改用上方地址。',
+              'Default port {preferred} is in use; temporarily listening on the address above.',
+              { preferred: info.preferredPort ?? 47890 },
+            )}
+          </div>
+        )}
 
         <div style={{ fontSize: 11, color: 'var(--text-muted)', wordBreak: 'break-all' }}>
           {tt('自动发现文件路径：{path}', 'Discovery file: {path}', {

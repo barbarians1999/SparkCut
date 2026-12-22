@@ -67,7 +67,10 @@ import {
 } from '../src/platform/githubUpdater';
 import { getSharedImportedFontStore, type ImportedFontRecord } from '../src/server/ImportedFontStore';
 import {
+  DEFAULT_MCP_PORT,
   getDiscoveryPath,
+  readOrCreatePersistentMcpToken,
+  rotatePersistentMcpToken,
   startHttpMcpServer,
   type DiscoveryInfo,
   type HttpMcpServerHandle,
@@ -234,7 +237,7 @@ function resolvePaths() {
       ? path.join(resourcesPath, 'public')
       : path.join(appRoot, 'public');
 
-  let appVersion = '0.2.4';
+  let appVersion = '0.2.6';
   const pkgPath = path.join(appRoot, 'package.json');
   if (existsSync(pkgPath)) {
     try {
@@ -978,13 +981,36 @@ async function runDesktopApp(): Promise<void> {
 
   await syncImportedFontsToRegistry();
 
+  const isDefaultDesktopMcp = !isSmokeMode && !isHeadlessExport && !isAutomatedCdpMode;
+  const persistentMcpToken = isDefaultDesktopMcp
+    ? await readOrCreatePersistentMcpToken(dataDir)
+    : undefined;
+
   httpMcp = await startHttpMcpServer(sessionEngine, {
     appVersion: dirs.appVersion,
     writeDiscovery: true,
     owner: 'mcp',
     role: 'desktop-primary',
     editorBaseUrl,
+    ...(isDefaultDesktopMcp
+      ? { preferredPort: DEFAULT_MCP_PORT, token: persistentMcpToken }
+      : {}),
   });
+
+  if (isDefaultDesktopMcp && !httpMcp.usedFallbackPort) {
+    const clientIds: McpClientId[] = ['claude', 'codex', 'cursor', 'antigravity'];
+    const migrated: McpClientId[] = [];
+    for (const c of clientIds) {
+      const info = await inspectMcpClientStatus(c, httpMcp.endpoint, httpMcp.token);
+      if (info.status === 'outdated') {
+        const res = await writeMcpClientConfig(c, httpMcp.endpoint, httpMcp.token);
+        if (res.ok) migrated.push(c);
+      }
+    }
+    if (migrated.length > 0) {
+      console.log(`[mcp] migrated existing client config(s) to persistent endpoint: ${migrated.join(', ')}`);
+    }
+  }
 
   unsubExportProgress = sessionEngine.exportRunner.onProgress((ev) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1785,7 +1811,33 @@ async function runDesktopApp(): Promise<void> {
       cliCommand: 'scut',
       cliAvailable,
       clients,
+      preferredPort: httpMcp?.preferredPort,
+      usedFallbackPort: httpMcp?.usedFallbackPort ?? false,
     };
+  });
+
+  ipcMain.handle('zrjd:reset-mcp-token', async () => {
+    if (!httpMcp) {
+      return { ok: false, error: 'MCP server unavailable' };
+    }
+    try {
+      const nextToken = await rotatePersistentMcpToken(dataDir);
+      await httpMcp.setToken(nextToken);
+      const updatedClients: McpClientId[] = [];
+      if (!httpMcp.usedFallbackPort) {
+        const clientIds: McpClientId[] = ['claude', 'codex', 'cursor', 'antigravity'];
+        for (const c of clientIds) {
+          const st = await inspectMcpClientStatus(c, httpMcp.endpoint, nextToken);
+          if (st.status === 'outdated') {
+            const res = await writeMcpClientConfig(c, httpMcp.endpoint, nextToken);
+            if (res.ok) updatedClients.push(c);
+          }
+        }
+      }
+      return { ok: true, token: nextToken, updatedClients };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
   });
 
   ipcMain.handle('zrjd:install-mcp-client-config', async (_ev, client: McpClientId) => {

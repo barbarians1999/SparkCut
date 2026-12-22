@@ -1151,7 +1151,7 @@ async function testAudioShuttlePerformanceAndStartup(): Promise<void> {
 async function testSourceWiringGuards(): Promise<void> {
   console.log('--- [5/5] Verifying App.tsx, PreviewCanvas.tsx, SubtitleListPanel.tsx & Timeline wiring ---');
   const rootDir = path.resolve(import.meta.dirname ?? process.cwd(), '..');
-  const [appSrc, previewSrc, subtitleListSrc, timelinePanelSrc, viewportCanvasSrc, captionLaneSrc] =
+  const [appSrc, previewSrc, subtitleListSrc, timelinePanelSrc, viewportCanvasSrc, captionLaneSrc, inspectorSrc] =
     await Promise.all([
       readFile(path.join(rootDir, 'src/app/App.tsx'), 'utf8'),
       readFile(path.join(rootDir, 'src/app/components/PreviewCanvas.tsx'), 'utf8'),
@@ -1159,6 +1159,7 @@ async function testSourceWiringGuards(): Promise<void> {
       readFile(path.join(rootDir, 'src/app/components/TimelinePanel.tsx'), 'utf8'),
       readFile(path.join(rootDir, 'src/app/components/timeline/ViewportTrackCanvas.tsx'), 'utf8'),
       readFile(path.join(rootDir, 'src/app/components/timeline/CaptionTrackLane.tsx'), 'utf8'),
+      readFile(path.join(rootDir, 'src/app/components/InspectorPanel.tsx'), 'utf8'),
     ]);
 
   assert(
@@ -1247,6 +1248,24 @@ async function testSourceWiringGuards(): Promise<void> {
     previewSrc.includes('pumpRender(liveProjectRef.current, liveTimelineIdRef.current, nextFrame)') &&
       previewSrc.includes('if (nextFrame !== lastTickFrame)'),
     'PreviewCanvas.tsx 1x tick() must start pumpRender immediately on frame change and skip duplicate RAF ticks',
+  );
+
+  // Subtitle list virtualization & memo stability guards
+  assert(
+    subtitleListSrc.includes('computeVirtualWindow(') &&
+      subtitleListSrc.includes('computeVirtualRowMetrics(') &&
+      subtitleListSrc.includes("scrollToCueId(activeCueId, 'auto')"),
+    'SubtitleListPanel must virtualize long lists and use instant auto scroll during playback auto-follow',
+  );
+  assert(
+    !appSrc.includes('onImportMedia={async') &&
+      !appSrc.includes('onUpdateItem={async') &&
+      appSrc.includes('setSelectedIds((prev) => (prev.length === 0 ? prev : []))'),
+    'App.tsx must pass memoized callbacks to LibraryPanel/InspectorPanel and avoid fresh [] allocation on handleSelectCue',
+  );
+  assert(
+    inspectorSrc.includes('const hasSelectedCue = Boolean(selectedCueId);'),
+    'InspectorPanel must gate captionTrackCues memo on hasSelectedCue instead of raw selectedCueId',
   );
 }
 

@@ -9,14 +9,23 @@ import type {
 import type { ProjectSummary } from '../core/projectStore';
 import { createDefaultTimelineDoc, timelineDurationFrames } from '../core/schema';
 import type {
+  ClipEffectValue,
   MediaAsset,
   ProjectDoc,
   TimelineDoc,
   TimelineItem,
   TimelineLinkGroup,
   TrackId,
+  ZoomShape,
 } from '../core/types';
 import { findActiveCueIndex } from './utils/subtitleListUtils';
+import {
+  clampRestoredPlayheadFrame,
+  clearProjectPlayheadState,
+  loadProjectPlayheadState,
+  resolveRestoredProjectPlayhead,
+  saveProjectPlayheadState,
+} from './utils/projectPlayheadMemory';
 import { AudioPlaybackEngine } from './audio/AudioPlaybackEngine';
 import { sharedFontRegistry } from '../layers/FontRegistry';
 import type { HwPolicy } from '../platform/types';
@@ -486,6 +495,88 @@ export function App() {
   const spacePanUsedRef = useRef(false);
   const enqueuedProxiesRef = useRef<Map<string, string>>(new Map());
   const proxyContextKeyRef = useRef<string>('');
+  const lastPlayheadPersistAtRef = useRef(0);
+  const playheadPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const persistCurrentPlayhead = useCallback(
+    (projectId?: string | null, timelineId?: string | null, frame?: number) => {
+      if (runtimeConfigRef.current?.smokeMode) return;
+      const pid = projectId ?? activeProjectIdRef.current;
+      const tid = timelineId ?? activeTimelineIdRef.current;
+      const fr = frame ?? playheadFrameRef.current;
+      if (!pid || !tid) return;
+      saveProjectPlayheadState(pid, tid, fr);
+      lastPlayheadPersistAtRef.current = Date.now();
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const pid = activeProject?.id;
+    const tid = activeTimelineId;
+    if (!pid || !tid || runtimeConfig?.smokeMode) {
+      if (playheadPersistTimerRef.current !== null) {
+        clearTimeout(playheadPersistTimerRef.current);
+        playheadPersistTimerRef.current = null;
+      }
+      return;
+    }
+
+    if (!effectivePlaying) {
+      if (playheadPersistTimerRef.current !== null) {
+        clearTimeout(playheadPersistTimerRef.current);
+        playheadPersistTimerRef.current = null;
+      }
+      persistCurrentPlayhead(pid, tid, playheadFrame);
+      return;
+    }
+
+    const elapsed = Date.now() - lastPlayheadPersistAtRef.current;
+    if (elapsed >= 1000) {
+      if (playheadPersistTimerRef.current !== null) {
+        clearTimeout(playheadPersistTimerRef.current);
+        playheadPersistTimerRef.current = null;
+      }
+      persistCurrentPlayhead(pid, tid, playheadFrame);
+      return;
+    }
+
+    if (playheadPersistTimerRef.current === null) {
+      const waitMs = Math.max(50, 1000 - elapsed);
+      playheadPersistTimerRef.current = setTimeout(() => {
+        playheadPersistTimerRef.current = null;
+        persistCurrentPlayhead();
+      }, waitMs);
+    }
+  }, [activeProject?.id, activeTimelineId, playheadFrame, effectivePlaying, runtimeConfig?.smokeMode, persistCurrentPlayhead]);
+
+  useEffect(() => {
+    return () => {
+      if (playheadPersistTimerRef.current !== null) {
+        clearTimeout(playheadPersistTimerRef.current);
+        playheadPersistTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const flush = () => {
+      persistCurrentPlayhead();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        persistCurrentPlayhead();
+      }
+    };
+    window.addEventListener('beforeunload', flush);
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('beforeunload', flush);
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [persistCurrentPlayhead]);
 
   const beginRendererBusy = useCallback(() => {
     const prev = rendererBusyCountRef.current;
@@ -518,9 +609,9 @@ export function App() {
         if (!opts?.fromPlaybackFollow) {
           setSelectedCueSeq((s) => s + 1);
         }
-        setSelectedIds([]);
-        setSelectedItemId(null);
-        setSelectedSubTarget(null);
+        setSelectedIds((prev) => (prev.length === 0 ? prev : []));
+        setSelectedItemId((prev) => (prev === null ? prev : null));
+        setSelectedSubTarget((prev) => (prev === null ? prev : null));
         if (isNarrowViewport && !opts?.fromPlaybackFollow) {
           setInspectorDrawerOpen(true);
         }
@@ -754,14 +845,28 @@ export function App() {
         }
         enqueueProjectProxies(doc);
         if (!preserveEditorState) {
-          setActiveTimelineId(doc.activeTimelineId);
+          const restored = runtimeConfigRef.current?.smokeMode
+            ? { timelineId: doc.activeTimelineId, frame: 0 }
+            : resolveRestoredProjectPlayhead(
+                loadProjectPlayheadState(doc.id),
+                doc.activeTimelineId,
+                Object.keys(doc.timelines),
+                (tid) => {
+                  const tl = doc.timelines[tid];
+                  return tl ? Math.max(0, timelineDurationFrames(tl) - 1) : 0;
+                },
+              );
+          playheadFrameRef.current = restored.frame;
+          setActiveTimelineId(restored.timelineId);
           setTimelineNavStack([]);
-          setPlayheadFrame(0);
+          setPlayheadFrame(restored.frame);
           setSelectedIds([]);
           setSelectedItemId(null);
           setSelectedCueId(null);
           setSelectedLibraryAssetId(null);
-          setSelectedTrackId(doc.timelines[doc.activeTimelineId]?.interaction?.selectedTrackId ?? null);
+          setSelectedTrackId(
+            doc.timelines[restored.timelineId]?.interaction?.selectedTrackId ?? null,
+          );
           setIsPlaying(false);
           setShuttleSpeed(0);
           setSaveState('saved');
@@ -989,6 +1094,15 @@ export function App() {
   shuttleSpeedRef.current = shuttleSpeed;
   const isPlayingRef = useRef(isPlaying);
   isPlayingRef.current = isPlaying;
+
+  const handlePausePlayback = useCallback(() => {
+    if (!isPlayingRef.current && shuttleSpeedRef.current === 0) return;
+    isPlayingRef.current = false;
+    shuttleSpeedRef.current = 0;
+    AudioPlaybackEngine.getActiveInstance()?.pause();
+    setShuttleSpeed(0);
+    setIsPlaying(false);
+  }, []);
   const activeTimelineRef = useRef(activeTimeline);
   activeTimelineRef.current = activeTimeline;
   const seekSeqRef = useRef(0);
@@ -2908,6 +3022,599 @@ export function App() {
       ? captionPlayheadFrame
       : inspectorPlayheadRef.current;
 
+  const activeProjectRef = useRef(activeProject);
+  activeProjectRef.current = activeProject;
+  const selectedItemRef = useRef(selectedItem);
+  selectedItemRef.current = selectedItem;
+  const isNarrowViewportRef = useRef(isNarrowViewport);
+  isNarrowViewportRef.current = isNarrowViewport;
+  const runUiToolRef = useRef(runUiTool);
+  runUiToolRef.current = runUiTool;
+  const runUiToolWithResultRef = useRef(runUiToolWithResult);
+  runUiToolWithResultRef.current = runUiToolWithResult;
+  const openProjectByIdRef = useRef(openProjectById);
+  openProjectByIdRef.current = openProjectById;
+  const triggerAutoAsrForAssetsRef = useRef(triggerAutoAsrForAssets);
+  triggerAutoAsrForAssetsRef.current = triggerAutoAsrForAssets;
+  const ttRef = useRef(tt);
+  ttRef.current = tt;
+
+  const switchActiveTimeline = useCallback(
+    (tid: string) => {
+      const proj = activeProjectRef.current;
+      if (!proj) return;
+      persistCurrentPlayhead();
+      const targetTl = proj.timelines[tid];
+      const maxFrame = targetTl ? Math.max(0, timelineDurationFrames(targetTl) - 1) : 0;
+      const saved = runtimeConfigRef.current?.smokeMode
+        ? null
+        : loadProjectPlayheadState(proj.id);
+      const restoredFrame = clampRestoredPlayheadFrame(saved?.frames?.[tid] ?? 0, maxFrame);
+      playheadFrameRef.current = restoredFrame;
+      setIsPlaying(false);
+      setShuttleSpeed(0);
+      setActiveTimelineId(tid);
+      setSelectedTrackId(targetTl?.interaction?.selectedTrackId ?? null);
+      setPlayheadFrame(restoredFrame);
+      setSelectedCueId(null);
+      handleSelectItemIds([]);
+    },
+    [handleSelectItemIds, persistCurrentPlayhead],
+  );
+
+  const handleSelectLibraryAsset = useCallback((asset: MediaAsset) => {
+    setSelectedLibraryAssetId(asset.id);
+  }, []);
+
+  const handlePreviewLibraryAsset = useCallback((asset: MediaAsset) => {
+    setIsPlaying(false);
+    setSourcePreviewAssetId(asset.id);
+  }, []);
+
+  const handleLibraryImportMedia = useCallback(async () => {
+    const projId = activeProjectIdRef.current;
+    if (!projId || isImportingMediaRef.current) return;
+    isImportingMediaRef.current = true;
+    setIsImportingMedia(true);
+    beginRendererBusy();
+    try {
+      const res = await window.zrjdApi.importFilesDialog(projId);
+      if (!res.canceled) {
+        if (activeProjectIdRef.current !== projId) return;
+        await openProjectByIdRef.current(projId, true);
+        if (activeProjectIdRef.current !== projId) return;
+        const importedList = Array.isArray(res.imported) ? res.imported : [];
+        triggerAutoAsrForAssetsRef.current(
+          projId,
+          importedList as Array<{ id?: string; kind?: string; src?: string; name?: string }>,
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      isImportingMediaRef.current = false;
+      setIsImportingMedia(false);
+      endRendererBusy();
+    }
+  }, [beginRendererBusy, endRendererBusy, showToast]);
+
+  const handleLibraryImportFolder = useCallback(async () => {
+    const projId = activeProjectIdRef.current;
+    if (!projId || isImportingMediaRef.current) return;
+    isImportingMediaRef.current = true;
+    setIsImportingMedia(true);
+    beginRendererBusy();
+    try {
+      const res = await window.zrjdApi.importFolderDialog?.(projId);
+      if (res && !res.canceled) {
+        if (activeProjectIdRef.current !== projId) return;
+        await openProjectByIdRef.current(projId, true);
+        if (activeProjectIdRef.current !== projId) return;
+        const importedList = Array.isArray(res.imported) ? res.imported : [];
+        showToast(ttRef.current('已从文件夹导入素材', 'Imported media from folder'));
+        triggerAutoAsrForAssetsRef.current(
+          projId,
+          importedList as Array<{ id?: string; kind?: string; src?: string; name?: string }>,
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      isImportingMediaRef.current = false;
+      setIsImportingMedia(false);
+      endRendererBusy();
+    }
+  }, [beginRendererBusy, endRendererBusy, showToast]);
+
+  const handleLibraryImportDroppedPaths = useCallback(
+    async (paths: string[]) => {
+      const projId = activeProjectIdRef.current;
+      if (!projId || isImportingMediaRef.current || paths.length === 0) return;
+      isImportingMediaRef.current = true;
+      setIsImportingMedia(true);
+      beginRendererBusy();
+      try {
+        const res = await window.zrjdApi.importAssetPaths?.(projId, paths);
+        if (!res) return;
+        if (activeProjectIdRef.current !== projId) return;
+        await openProjectByIdRef.current(projId, true);
+        if (activeProjectIdRef.current !== projId) return;
+        const importedList = Array.isArray(res.imported)
+          ? (res.imported as Array<{ id?: string; kind?: string; src?: string; name?: string }>)
+          : [];
+        const skippedCount = typeof res.skippedCount === 'number' ? res.skippedCount : 0;
+        if (importedList.length > 0) {
+          showToast(
+            skippedCount > 0
+              ? ttRef.current(
+                  '已拖入导入 {n} 个素材（跳过 {s} 个不支持的文件）',
+                  'Imported {n} dropped asset(s) ({s} unsupported skipped)',
+                  { n: importedList.length, s: skippedCount },
+                )
+              : ttRef.current('已拖入导入 {n} 个素材', 'Imported {n} dropped asset(s)', {
+                  n: importedList.length,
+                }),
+          );
+          triggerAutoAsrForAssetsRef.current(projId, importedList);
+        } else if (skippedCount > 0) {
+          showToast(
+            ttRef.current(
+              '未检测到可导入的音视频或图片文件',
+              'No supported video, audio, or image files found',
+            ),
+          );
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        isImportingMediaRef.current = false;
+        setIsImportingMedia(false);
+        endRendererBusy();
+      }
+    },
+    [beginRendererBusy, endRendererBusy, showToast],
+  );
+
+  const handleLibraryAddAssetToTimeline = useCallback(
+    async (asset: MediaAsset, explicitTrackId?: TrackId) => {
+      const tl = activeTimelineRef.current;
+      if (!tl) return;
+      const targetTrack =
+        explicitTrackId && tl.tracks[explicitTrackId] ? explicitTrackId : undefined;
+      if (targetTrack && tl.tracks[targetTrack]?.locked) {
+        showToast(
+          ttRef.current(
+            '目标轨道已锁定，请先解锁或切换到其他轨道',
+            'Target track is locked; unlock or pick another track',
+          ),
+        );
+        return;
+      }
+      const itemType = asset.kind === 'audio' ? 'audio' : asset.kind;
+      await runUiToolRef.current('edit_item', {
+        adds: [
+          {
+            type: itemType,
+            assetId: asset.id,
+            startFrame: playheadFrameRef.current,
+            ...(targetTrack ? { track: targetTrack } : {}),
+          },
+        ],
+      });
+    },
+    [showToast],
+  );
+
+  const handleLibrarySetDefaultImportTrack = useCallback(
+    async (trackId: TrackId, kind: 'video' | 'audio') => {
+      await runUiToolRef.current('edit_track', {
+        action: 'set_default_import',
+        trackId,
+        defaultFor: kind,
+      });
+    },
+    [],
+  );
+
+  const handleLibraryCreateAndSelectTrack = useCallback(async (kind: 'video' | 'audio') => {
+    const res = (await runUiToolWithResultRef.current('edit_track', {
+      action: 'create',
+      kind,
+    })) as { created?: string[] } | null;
+    const newId = Array.isArray(res?.created) ? res.created[0] : undefined;
+    if (newId) {
+      await runUiToolRef.current('edit_track', {
+        action: 'set_default_import',
+        trackId: newId,
+        defaultFor: kind,
+      });
+    }
+    return newId ?? null;
+  }, []);
+
+  const handleLibraryForceProxy = useCallback(
+    async (asset: MediaAsset) => {
+      await window.zrjdApi.requestProxyForAsset?.(asset.id, asset.src, { force: true });
+      showToast(
+        ttRef.current('已加入流畅代理后台生成队列：{name}', 'Queued smooth proxy for {name}', {
+          name: asset.name,
+        }),
+      );
+    },
+    [showToast],
+  );
+
+  const handleLibraryRefreshProject = useCallback(async () => {
+    const projId = activeProjectIdRef.current;
+    if (!projId) return;
+    await openProjectByIdRef.current(projId, true);
+  }, []);
+
+  const handleLibraryApplyEffect = useCallback(
+    async (assetId: string, explicitItemId?: string) => {
+      const tl = activeTimelineRef.current;
+      if (!tl) return;
+      const curSelected = selectedItemRef.current;
+      const targetId = explicitItemId ?? curSelected?.id;
+      if (!targetId) {
+        showToast(
+          ttRef.current(
+            '请先选中一个画面片段，或将特效直接拖放到画布/片段上',
+            'Select a visual clip or drop the effect onto a clip/canvas',
+          ),
+        );
+        return;
+      }
+      const targetItem = tl.items[targetId];
+      if (targetItem?.kind === 'audio') {
+        showToast(
+          ttRef.current(
+            '音频片段不支持画面特效，请选中视频或图片片段',
+            'Audio clips do not support visual effects; select a video or image clip',
+          ),
+        );
+        return;
+      }
+      const res = (await runUiToolWithResultRef.current('manage_effects', {
+        action: 'add',
+        targetItemId: targetId,
+        assetId,
+      })) as { effect?: { id?: string } } | null;
+      const fxId = res?.effect?.id;
+      if (explicitItemId && explicitItemId !== curSelected?.id) {
+        handleSelectItemIds([explicitItemId]);
+      }
+      if (typeof fxId === 'string') {
+        setSelectedSubTarget({ kind: 'effect', itemId: targetId, effectId: fxId });
+        if (isNarrowViewportRef.current) setInspectorDrawerOpen(true);
+      }
+    },
+    [handleSelectItemIds, showToast],
+  );
+
+  const handleLibraryApplyTransition = useCallback(
+    async (transitionType: string) => {
+      const tl = activeTimelineRef.current;
+      const curSelected = selectedItemRef.current;
+      if (!tl || !curSelected) {
+        showToast(
+          ttRef.current(
+            '请先在时间轴选中一个片段，再添加转场',
+            'Select a clip on the timeline first to add a transition',
+          ),
+        );
+        return;
+      }
+      const isAudioTr = transitionType === 'audio-cross-fade';
+      if (isAudioTr && curSelected.kind !== 'audio') {
+        showToast(
+          ttRef.current('「声音淡入淡出」仅适用于音频片段', 'Audio Crossfade only applies to audio clips'),
+        );
+        return;
+      }
+      if (!isAudioTr && curSelected.kind === 'audio') {
+        showToast(
+          ttRef.current(
+            '音频片段仅支持「声音淡入淡出」过渡',
+            'Audio clips only support Audio Crossfade transitions',
+          ),
+        );
+        return;
+      }
+      const trackOrder = tl.itemOrderByTrack[curSelected.track] ?? [];
+      const idx = trackOrder.indexOf(curSelected.id);
+      const nextId = idx >= 0 && idx + 1 < trackOrder.length ? trackOrder[idx + 1] : undefined;
+      const nextItem = nextId ? tl.items[nextId] : undefined;
+      if (!nextItem) {
+        showToast(
+          ttRef.current(
+            '当前片段右侧没有紧挨着的片段，暂时无法添加转场。',
+            'No adjacent clip to the right on this track to add a transition.',
+          ),
+        );
+        return;
+      }
+      const gap = Math.abs(
+        curSelected.startFrame + curSelected.durationInFrames - nextItem.startFrame,
+      );
+      if (gap > 2) {
+        showToast(
+          ttRef.current(
+            '当前片段与右侧片段之间有空隙，请先紧贴后再添加转场。',
+            'Close the gap between this clip and the next clip before adding a transition.',
+          ),
+        );
+        return;
+      }
+      await runUiToolRef.current('edit_item', {
+        adds: [
+          {
+            type: 'transition',
+            transitionType,
+            outgoingItemId: curSelected.id,
+            incomingItemId: nextItem.id,
+            durationInFrames: 15,
+          },
+        ],
+      });
+    },
+    [showToast],
+  );
+
+  const handleLibraryAddAuthoredItem = useCallback(
+    async (entry: Record<string, unknown>) => {
+      const tl = activeTimelineRef.current;
+      if (typeof entry.track === 'string' && tl?.tracks[entry.track]?.locked) {
+        showToast(
+          ttRef.current(
+            '目标轨道已锁定，请先解锁或切换到其他轨道',
+            'Target track is locked; unlock or pick another track',
+          ),
+        );
+        return;
+      }
+      setSourcePreviewAssetId(null);
+      await runUiToolRef.current('edit_item', { adds: [entry] });
+    },
+    [showToast],
+  );
+
+  const handleLibraryUpdateTextProps = useCallback(
+    async (itemId: string, propsPatch: Record<string, unknown>) => {
+      await runUiToolRef.current('update_item_props', { itemId, props: propsPatch });
+    },
+    [],
+  );
+
+  const handleInspectorUpdateItem = useCallback(
+    async (itemId: string, patch: Record<string, unknown>) => {
+      const update = { itemId, ...patch };
+      const coalesceKey = deriveInspectorItemCoalesceKey([update]);
+      await runUiToolRef.current('edit_item', {
+        updates: [update],
+        ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
+      });
+    },
+    [],
+  );
+
+  const handleInspectorUpdateItemsBatch = useCallback(
+    async (updates: Array<Record<string, unknown>>) => {
+      const coalesceKey = deriveInspectorItemCoalesceKey(updates);
+      await runUiToolRef.current('edit_item', {
+        updates,
+        ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
+      });
+    },
+    [],
+  );
+
+  const handleInspectorUpdateItemProps = useCallback(
+    async (itemId: string, propsPatch: Record<string, unknown>) => {
+      const propKeys = Object.keys(propsPatch).sort();
+      const isAllBool = propKeys.every((k) => typeof propsPatch[k] === 'boolean');
+      const coalesceKey =
+        propKeys.length > 0 && !isAllBool
+          ? `ui:props:${itemId}:${propKeys.join(',')}`
+          : undefined;
+      await runUiToolRef.current('update_item_props', {
+        itemId,
+        props: propsPatch,
+        ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
+      });
+    },
+    [],
+  );
+
+  const handleInspectorUpdateEffect = useCallback(
+    async (itemId: string, effectId: string, overrides: Record<string, ClipEffectValue>) => {
+      const fxKeys = Object.keys(overrides).sort();
+      const coalesceKey =
+        fxKeys.length > 0 ? `ui:fx:${itemId}:${effectId}:${fxKeys.join(',')}` : undefined;
+      await runUiToolRef.current('manage_effects', {
+        action: 'update',
+        targetItemId: itemId,
+        effectId,
+        propertyOverrides: overrides,
+        ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
+      });
+    },
+    [],
+  );
+
+  const handleInspectorRemoveEffect = useCallback(async (itemId: string, effectId: string) => {
+    await runUiToolRef.current('manage_effects', {
+      action: 'remove',
+      targetItemId: itemId,
+      effectId,
+    });
+  }, []);
+
+  const handleInspectorApplyQuickEffect = useCallback(
+    async (itemId: string, assetId: string) => {
+      const res = (await runUiToolWithResultRef.current('manage_effects', {
+        action: 'add',
+        targetItemId: itemId,
+        assetId,
+      })) as { effect?: { id?: string } } | null;
+      const fxId = res?.effect?.id;
+      if (typeof fxId === 'string') {
+        setSelectedSubTarget({ kind: 'effect', itemId, effectId: fxId });
+        if (isNarrowViewportRef.current) setInspectorDrawerOpen(true);
+      }
+    },
+    [],
+  );
+
+  const handleInspectorSetZoom = useCallback(
+    async (itemId: string, zoom: { shape: ZoomShape; magnification: number } | null) => {
+      if (!zoom) {
+        await runUiToolRef.current('edit_item', {
+          deletes: [{ type: 'effect', assetId: 'builtin:zoom', targetItemId: itemId }],
+        });
+      } else {
+        await runUiToolRef.current('edit_item', {
+          adds: [
+            {
+              type: 'zoom',
+              targetItemId: itemId,
+              shape: zoom.shape,
+              magnification: zoom.magnification,
+            },
+          ],
+        });
+      }
+    },
+    [],
+  );
+
+  const handleInspectorApplyTransition = useCallback(
+    async (
+      outgoingItemId: string,
+      incomingItemId: string,
+      transitionType: string,
+      durationInFrames?: number,
+    ) => {
+      const tl = activeTimelineRef.current;
+      if (!tl) return;
+      const outItem = tl.items[outgoingItemId];
+      const inItem = tl.items[incomingItemId];
+      if (!outItem || !inItem) return;
+      const isAudioTr = transitionType === 'audio-cross-fade';
+      if (isAudioTr && (outItem.kind !== 'audio' || inItem.kind !== 'audio')) {
+        showToast(
+          ttRef.current('「声音淡入淡出」仅适用于音频片段', 'Audio Crossfade only applies to audio clips'),
+        );
+        return;
+      }
+      if (!isAudioTr && (outItem.kind === 'audio' || inItem.kind === 'audio')) {
+        showToast(
+          ttRef.current(
+            '音频片段仅支持「声音淡入淡出」过渡',
+            'Audio clips only support Audio Crossfade transitions',
+          ),
+        );
+        return;
+      }
+      if (
+        outItem.track !== inItem.track ||
+        Math.abs(outItem.startFrame + outItem.durationInFrames - inItem.startFrame) > 2
+      ) {
+        showToast(
+          ttRef.current(
+            '只有同一轨道上紧邻的片段之间才能添加转场',
+            'Transitions can only be added between adjacent clips on the same track',
+          ),
+        );
+        return;
+      }
+      await runUiToolRef.current('edit_item', {
+        adds: [
+          {
+            type: 'transition',
+            transitionType,
+            outgoingItemId,
+            incomingItemId,
+            durationInFrames: durationInFrames ?? 15,
+          },
+        ],
+      });
+    },
+    [showToast],
+  );
+
+  const handleInspectorUpdateTransition = useCallback(
+    async (transitionId: string, patch: { transitionType?: string; durationInFrames?: number }) => {
+      await runUiToolRef.current('edit_item', {
+        updates: [
+          {
+            type: 'transition',
+            id: transitionId,
+            ...patch,
+          },
+        ],
+      });
+    },
+    [],
+  );
+
+  const handleInspectorRemoveTransition = useCallback(async (transitionId: string) => {
+    await runUiToolRef.current('edit_item', {
+      deletes: [{ type: 'transition', id: transitionId }],
+    });
+  }, []);
+
+  const handleInspectorSetAspectRatio = useCallback(
+    async (ratio: string, fit: 'contain' | 'cover') => {
+      await runUiToolRef.current('set_aspect_ratio', { ratio, fit });
+    },
+    [],
+  );
+
+  const handleInspectorUpdateWatermark = useCallback(async (patch: Record<string, unknown>) => {
+    const wmKeys = Object.keys(patch).sort();
+    const isAllBool = wmKeys.every((k) => typeof patch[k] === 'boolean');
+    const coalesceKey =
+      wmKeys.length > 0 && !isAllBool ? `ui:wm:${wmKeys.join(',')}` : undefined;
+    await runUiToolRef.current('update_watermark', {
+      ...patch,
+      ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
+    });
+  }, []);
+
+  const handleInspectorApplyTrackBackgroundFill = useCallback(
+    async (
+      trackId: string,
+      patch: {
+        backgroundFill?: boolean;
+        backgroundFillMode?: 'blur' | 'solid';
+        backgroundFillColor?: string;
+        backgroundFillStrength?: number;
+      },
+    ) => {
+      const tl = activeTimelineRef.current;
+      if (!tl) return;
+      const targets = Object.values(tl.items).filter(
+        (it) => it.track === trackId && (it.kind === 'video' || it.kind === 'image'),
+      );
+      if (targets.length === 0) return;
+      await runUiToolRef.current('edit_item', {
+        updates: targets.map((it) => ({ itemId: it.id, ...patch })),
+      });
+      showToast(
+        ttRef.current(
+          '已将背景补齐设置应用到本轨 {n} 个片段',
+          'Applied background fill to {n} clips on track',
+          { n: targets.length },
+        ),
+      );
+    },
+    [showToast],
+  );
+
+  const handleOpenEffectsLibrary = useCallback(() => setLibraryTab('fx'), []);
+  const handleCloseInspectorDrawer = useCallback(() => setInspectorDrawerOpen(false), []);
+
   if (!activeProject || !activeTimeline) {
     return (
       <>
@@ -2938,6 +3645,9 @@ export function App() {
           onDeleteProject={async (id, permanent) => {
             try {
               await window.zrjdApi.deleteProject(id, { permanent });
+              if (permanent) {
+                clearProjectPlayheadState(id);
+              }
               await refreshProjects();
               showToast(
                 permanent
@@ -3077,6 +3787,7 @@ export function App() {
         }}
         onRefreshProject={handleRefreshActiveProject}
         onBackToDashboard={() => {
+          persistCurrentPlayhead();
           setIsPlaying(false);
           setShuttleSpeed(0);
           setTimelineNavStack([]);
@@ -3088,15 +3799,7 @@ export function App() {
           setActiveProject(null);
           void refreshProjects();
         }}
-        onSwitchTimeline={(tid) => {
-          setIsPlaying(false);
-          setShuttleSpeed(0);
-          setActiveTimelineId(tid);
-          setSelectedTrackId(activeProject.timelines[tid]?.interaction?.selectedTrackId ?? null);
-          setPlayheadFrame(0);
-          setSelectedCueId(null);
-          handleSelectItemIds([]);
-        }}
+        onSwitchTimeline={switchActiveTimeline}
         canUndo={historyStats.undoDepth > 0}
         canRedo={historyStats.redoDepth > 0}
         onUndo={() => {
@@ -3147,6 +3850,7 @@ export function App() {
             await runUiTool('recover_edit_session', { force: true });
           }}
           onBackToList={() => {
+            persistCurrentPlayhead();
             setIsPlaying(false);
             setShuttleSpeed(0);
             setTimelineNavStack([]);
@@ -3232,283 +3936,21 @@ export function App() {
           decodeBaseUrl={runtimeConfig?.decodeBaseUrl}
           decodeToken={runtimeConfig?.decodeToken}
           selectedAssetId={selectedLibraryAssetId}
-          onSelectAsset={(asset) => setSelectedLibraryAssetId(asset.id)}
-          onPreviewAsset={(asset) => {
-            setIsPlaying(false);
-            setSourcePreviewAssetId(asset.id);
-          }}
-          onImportMedia={async () => {
-            if (isImportingMediaRef.current) return;
-            const projId = activeProject.id;
-            isImportingMediaRef.current = true;
-            setIsImportingMedia(true);
-            beginRendererBusy();
-            try {
-              const res = await window.zrjdApi.importFilesDialog(projId);
-              if (!res.canceled) {
-                if (activeProjectIdRef.current !== projId) return;
-                await openProjectById(projId, true);
-                if (activeProjectIdRef.current !== projId) return;
-                const importedList = Array.isArray(res.imported) ? res.imported : [];
-                triggerAutoAsrForAssets(
-                  projId,
-                  importedList as Array<{ id?: string; kind?: string; src?: string; name?: string }>,
-                );
-              }
-            } catch (err) {
-              showToast(err instanceof Error ? err.message : String(err));
-            } finally {
-              isImportingMediaRef.current = false;
-              setIsImportingMedia(false);
-              endRendererBusy();
-            }
-          }}
-          onImportFolder={async () => {
-            if (isImportingMediaRef.current) return;
-            const projId = activeProject.id;
-            isImportingMediaRef.current = true;
-            setIsImportingMedia(true);
-            beginRendererBusy();
-            try {
-              const res = await window.zrjdApi.importFolderDialog?.(projId);
-              if (res && !res.canceled) {
-                if (activeProjectIdRef.current !== projId) return;
-                await openProjectById(projId, true);
-                if (activeProjectIdRef.current !== projId) return;
-                const importedList = Array.isArray(res.imported) ? res.imported : [];
-                showToast(tt('已从文件夹导入素材', 'Imported media from folder'));
-                triggerAutoAsrForAssets(
-                  projId,
-                  importedList as Array<{ id?: string; kind?: string; src?: string; name?: string }>,
-                );
-              }
-            } catch (err) {
-              showToast(err instanceof Error ? err.message : String(err));
-            } finally {
-              isImportingMediaRef.current = false;
-              setIsImportingMedia(false);
-              endRendererBusy();
-            }
-          }}
-          onImportDroppedPaths={async (paths: string[]) => {
-            if (isImportingMediaRef.current || paths.length === 0) return;
-            const projId = activeProject.id;
-            isImportingMediaRef.current = true;
-            setIsImportingMedia(true);
-            beginRendererBusy();
-            try {
-              const res = await window.zrjdApi.importAssetPaths?.(projId, paths);
-              if (!res) return;
-              if (activeProjectIdRef.current !== projId) return;
-              await openProjectById(projId, true);
-              if (activeProjectIdRef.current !== projId) return;
-              const importedList = Array.isArray(res.imported)
-                ? (res.imported as Array<{ id?: string; kind?: string; src?: string; name?: string }>)
-                : [];
-              const skippedCount = typeof res.skippedCount === 'number' ? res.skippedCount : 0;
-              if (importedList.length > 0) {
-                showToast(
-                  skippedCount > 0
-                    ? tt('已拖入导入 {n} 个素材（跳过 {s} 个不支持的文件）', 'Imported {n} dropped asset(s) ({s} unsupported skipped)', {
-                        n: importedList.length,
-                        s: skippedCount,
-                      })
-                    : tt('已拖入导入 {n} 个素材', 'Imported {n} dropped asset(s)', {
-                        n: importedList.length,
-                      }),
-                );
-                triggerAutoAsrForAssets(projId, importedList);
-              } else if (skippedCount > 0) {
-                showToast(tt('未检测到可导入的音视频或图片文件', 'No supported video, audio, or image files found'));
-              }
-            } catch (err) {
-              showToast(err instanceof Error ? err.message : String(err));
-            } finally {
-              isImportingMediaRef.current = false;
-              setIsImportingMedia(false);
-              endRendererBusy();
-            }
-          }}
-          onAddAssetToTimeline={async (asset: MediaAsset, explicitTrackId?: TrackId) => {
-            const targetTrack =
-              explicitTrackId && activeTimeline.tracks[explicitTrackId]
-                ? explicitTrackId
-                : undefined;
-            if (targetTrack && activeTimeline.tracks[targetTrack]?.locked) {
-              showToast(
-                tt(
-                  '目标轨道已锁定，请先解锁或切换到其他轨道',
-                  'Target track is locked; unlock or pick another track',
-                ),
-              );
-              return;
-            }
-            const itemType = asset.kind === 'audio' ? 'audio' : asset.kind;
-            await runUiTool('edit_item', {
-              adds: [
-                {
-                  type: itemType,
-                  assetId: asset.id,
-                  startFrame: playheadFrame,
-                  ...(targetTrack ? { track: targetTrack } : {}),
-                },
-              ],
-            });
-          }}
-          onSetDefaultImportTrack={async (trackId: TrackId, kind: 'video' | 'audio') => {
-            await runUiTool('edit_track', {
-              action: 'set_default_import',
-              trackId,
-              defaultFor: kind,
-            });
-          }}
-          onCreateAndSelectTrack={async (kind: 'video' | 'audio') => {
-            const res = (await runUiToolWithResult('edit_track', {
-              action: 'create',
-              kind,
-            })) as { created?: string[] } | null;
-            const newId = Array.isArray(res?.created) ? res.created[0] : undefined;
-            if (newId) {
-              await runUiTool('edit_track', {
-                action: 'set_default_import',
-                trackId: newId,
-                defaultFor: kind,
-              });
-            }
-            return newId ?? null;
-          }}
-          onForceProxy={async (asset: MediaAsset) => {
-            await window.zrjdApi.requestProxyForAsset?.(asset.id, asset.src, { force: true });
-            showToast(
-              tt('已加入流畅代理后台生成队列：{name}', 'Queued smooth proxy for {name}', {
-                name: asset.name,
-              }),
-            );
-          }}
-          onRefreshProject={async () => {
-            await openProjectById(activeProject.id, true);
-          }}
+          onSelectAsset={handleSelectLibraryAsset}
+          onPreviewAsset={handlePreviewLibraryAsset}
+          onImportMedia={handleLibraryImportMedia}
+          onImportFolder={handleLibraryImportFolder}
+          onImportDroppedPaths={handleLibraryImportDroppedPaths}
+          onAddAssetToTimeline={handleLibraryAddAssetToTimeline}
+          onSetDefaultImportTrack={handleLibrarySetDefaultImportTrack}
+          onCreateAndSelectTrack={handleLibraryCreateAndSelectTrack}
+          onForceProxy={handleLibraryForceProxy}
+          onRefreshProject={handleLibraryRefreshProject}
           onToast={showToast}
-          onApplyEffect={async (assetId: string, explicitItemId?: string) => {
-            const targetId = explicitItemId ?? selectedItem?.id;
-            if (!targetId) {
-              showToast(
-                tt(
-                  '请先选中一个画面片段，或将特效直接拖放到画布/片段上',
-                  'Select a visual clip or drop the effect onto a clip/canvas',
-                ),
-              );
-              return;
-            }
-            const targetItem = activeTimeline.items[targetId];
-            if (targetItem?.kind === 'audio') {
-              showToast(
-                tt(
-                  '音频片段不支持画面特效，请选中视频或图片片段',
-                  'Audio clips do not support visual effects; select a video or image clip',
-                ),
-              );
-              return;
-            }
-            const res = (await runUiToolWithResult('manage_effects', {
-              action: 'add',
-              targetItemId: targetId,
-              assetId,
-            })) as { effect?: { id?: string } } | null;
-            const fxId = res?.effect?.id;
-            if (explicitItemId && explicitItemId !== selectedItem?.id) {
-              handleSelectItemIds([explicitItemId]);
-            }
-            if (typeof fxId === 'string') {
-              setSelectedSubTarget({ kind: 'effect', itemId: targetId, effectId: fxId });
-              if (isNarrowViewport) setInspectorDrawerOpen(true);
-            }
-          }}
-          onApplyTransition={async (transitionType: string) => {
-            if (!selectedItem) {
-              showToast(
-                tt(
-                  '请先在时间轴选中一个片段，再添加转场',
-                  'Select a clip on the timeline first to add a transition',
-                ),
-              );
-              return;
-            }
-            const isAudioTr = transitionType === 'audio-cross-fade';
-            if (isAudioTr && selectedItem.kind !== 'audio') {
-              showToast(
-                tt(
-                  '「声音淡入淡出」仅适用于音频片段',
-                  'Audio Crossfade only applies to audio clips',
-                ),
-              );
-              return;
-            }
-            if (!isAudioTr && selectedItem.kind === 'audio') {
-              showToast(
-                tt(
-                  '音频片段仅支持「声音淡入淡出」过渡',
-                  'Audio clips only support Audio Crossfade transitions',
-                ),
-              );
-              return;
-            }
-            const trackOrder = activeTimeline.itemOrderByTrack[selectedItem.track] ?? [];
-            const idx = trackOrder.indexOf(selectedItem.id);
-            const nextId = idx >= 0 && idx + 1 < trackOrder.length ? trackOrder[idx + 1] : undefined;
-            const nextItem = nextId ? activeTimeline.items[nextId] : undefined;
-            if (!nextItem) {
-              showToast(
-                tt(
-                  '当前片段右侧没有紧挨着的片段，暂时无法添加转场。',
-                  'No adjacent clip to the right on this track to add a transition.',
-                ),
-              );
-              return;
-            }
-            const gap = Math.abs(
-              selectedItem.startFrame + selectedItem.durationInFrames - nextItem.startFrame,
-            );
-            if (gap > 2) {
-              showToast(
-                tt(
-                  '当前片段与右侧片段之间有空隙，请先紧贴后再添加转场。',
-                  'Close the gap between this clip and the next clip before adding a transition.',
-                ),
-              );
-              return;
-            }
-            await runUiTool('edit_item', {
-              adds: [
-                {
-                  type: 'transition',
-                  transitionType,
-                  outgoingItemId: selectedItem.id,
-                  incomingItemId: nextItem.id,
-                  durationInFrames: 15,
-                },
-              ],
-            });
-          }}
-          onAddAuthoredItem={async (entry) => {
-            if (
-              typeof entry.track === 'string' &&
-              activeTimeline.tracks[entry.track]?.locked
-            ) {
-              showToast(
-                tt(
-                  '目标轨道已锁定，请先解锁或切换到其他轨道',
-                  'Target track is locked; unlock or pick another track',
-                ),
-              );
-              return;
-            }
-            setSourcePreviewAssetId(null);
-            await runUiTool('edit_item', { adds: [entry] });
-          }}
-          onUpdateTextProps={async (itemId, propsPatch) => {
-            await runUiTool('update_item_props', { itemId, props: propsPatch });
-          }}
+          onApplyEffect={handleLibraryApplyEffect}
+          onApplyTransition={handleLibraryApplyTransition}
+          onAddAuthoredItem={handleLibraryAddAuthoredItem}
+          onUpdateTextProps={handleLibraryUpdateTextProps}
           onUpdateCaptions={handleUpdateCaptions}
           onOpenTranscriptWorkspace={handleOpenTranscriptWorkspace}
           onSeekFrame={seekToFrame}
@@ -3704,65 +4146,12 @@ export function App() {
           decodeBaseUrl={runtimeConfig?.decodeBaseUrl}
           decodeToken={runtimeConfig?.decodeToken}
           onSeekFrame={seekToFrame}
-          onUpdateItem={async (itemId, patch) => {
-            const update = { itemId, ...patch };
-            const coalesceKey = deriveInspectorItemCoalesceKey([update]);
-            await runUiTool('edit_item', {
-              updates: [update],
-              ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
-            });
-          }}
-          onUpdateItemsBatch={async (updates) => {
-            const coalesceKey = deriveInspectorItemCoalesceKey(updates);
-            await runUiTool('edit_item', {
-              updates,
-              ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
-            });
-          }}
-          onUpdateItemProps={async (itemId, propsPatch) => {
-            const propKeys = Object.keys(propsPatch).sort();
-            const isAllBool = propKeys.every((k) => typeof propsPatch[k] === 'boolean');
-            const coalesceKey =
-              propKeys.length > 0 && !isAllBool
-                ? `ui:props:${itemId}:${propKeys.join(',')}`
-                : undefined;
-            await runUiTool('update_item_props', {
-              itemId,
-              props: propsPatch,
-              ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
-            });
-          }}
-          onUpdateEffect={async (itemId, effectId, overrides) => {
-            const fxKeys = Object.keys(overrides).sort();
-            const coalesceKey =
-              fxKeys.length > 0 ? `ui:fx:${itemId}:${effectId}:${fxKeys.join(',')}` : undefined;
-            await runUiTool('manage_effects', {
-              action: 'update',
-              targetItemId: itemId,
-              effectId,
-              propertyOverrides: overrides,
-              ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
-            });
-          }}
-          onRemoveEffect={async (itemId, effectId) => {
-            await runUiTool('manage_effects', {
-              action: 'remove',
-              targetItemId: itemId,
-              effectId,
-            });
-          }}
-          onApplyQuickEffect={async (itemId, assetId) => {
-            const res = (await runUiToolWithResult('manage_effects', {
-              action: 'add',
-              targetItemId: itemId,
-              assetId,
-            })) as { effect?: { id?: string } } | null;
-            const fxId = res?.effect?.id;
-            if (typeof fxId === 'string') {
-              setSelectedSubTarget({ kind: 'effect', itemId, effectId: fxId });
-              if (isNarrowViewport) setInspectorDrawerOpen(true);
-            }
-          }}
+          onUpdateItem={handleInspectorUpdateItem}
+          onUpdateItemsBatch={handleInspectorUpdateItemsBatch}
+          onUpdateItemProps={handleInspectorUpdateItemProps}
+          onUpdateEffect={handleInspectorUpdateEffect}
+          onRemoveEffect={handleInspectorRemoveEffect}
+          onApplyQuickEffect={handleInspectorApplyQuickEffect}
           selectedSubTarget={selectedSubTarget}
           onSelectSubTarget={setSelectedSubTarget}
           selectedCueId={selectedCueId}
@@ -3771,111 +4160,18 @@ export function App() {
           isPlaying={effectivePlaying}
           onUpdateCaptions={handleUpdateCaptions}
           onOpenTranscriptWorkspace={handleOpenTranscriptWorkspace}
-          onSetZoom={async (itemId, zoom) => {
-            if (!zoom) {
-              await runUiTool('edit_item', {
-                deletes: [{ type: 'effect', assetId: 'builtin:zoom', targetItemId: itemId }],
-              });
-            } else {
-              await runUiTool('edit_item', {
-                adds: [
-                  {
-                    type: 'zoom',
-                    targetItemId: itemId,
-                    shape: zoom.shape,
-                    magnification: zoom.magnification,
-                  },
-                ],
-              });
-            }
-          }}
-          onApplyTransition={async (outgoingItemId, incomingItemId, transitionType, durationInFrames) => {
-            const outItem = activeTimeline.items[outgoingItemId];
-            const inItem = activeTimeline.items[incomingItemId];
-            if (!outItem || !inItem) return;
-            const isAudioTr = transitionType === 'audio-cross-fade';
-            if (isAudioTr && (outItem.kind !== 'audio' || inItem.kind !== 'audio')) {
-              showToast(tt('「声音淡入淡出」仅适用于音频片段', 'Audio Crossfade only applies to audio clips'));
-              return;
-            }
-            if (!isAudioTr && (outItem.kind === 'audio' || inItem.kind === 'audio')) {
-              showToast(tt('音频片段仅支持「声音淡入淡出」过渡', 'Audio clips only support Audio Crossfade transitions'));
-              return;
-            }
-            if (
-              outItem.track !== inItem.track ||
-              Math.abs(outItem.startFrame + outItem.durationInFrames - inItem.startFrame) > 2
-            ) {
-              showToast(
-                tt(
-                  '只有同一轨道上紧邻的片段之间才能添加转场',
-                  'Transitions can only be added between adjacent clips on the same track',
-                ),
-              );
-              return;
-            }
-            await runUiTool('edit_item', {
-              adds: [
-                {
-                  type: 'transition',
-                  transitionType,
-                  outgoingItemId,
-                  incomingItemId,
-                  durationInFrames: durationInFrames ?? 15,
-                },
-              ],
-            });
-          }}
-          onUpdateTransition={async (transitionId, patch) => {
-            await runUiTool('edit_item', {
-              updates: [
-                {
-                  type: 'transition',
-                  id: transitionId,
-                  ...patch,
-                },
-              ],
-            });
-          }}
-          onRemoveTransition={async (transitionId) => {
-            await runUiTool('edit_item', {
-              deletes: [{ type: 'transition', id: transitionId }],
-            });
-          }}
-          onSetAspectRatio={async (ratio, fit) => {
-            await runUiTool('set_aspect_ratio', { ratio, fit });
-          }}
-          onUpdateWatermark={async (patch) => {
-            const wmKeys = Object.keys(patch).sort();
-            const isAllBool = wmKeys.every((k) => typeof patch[k] === 'boolean');
-            const coalesceKey =
-              wmKeys.length > 0 && !isAllBool ? `ui:wm:${wmKeys.join(',')}` : undefined;
-            await runUiTool('update_watermark', {
-              ...patch,
-              ...(coalesceKey ? { historyCoalesceKey: coalesceKey } : {}),
-            });
-          }}
-          onApplyTrackBackgroundFill={async (trackId, patch) => {
-            const targets = Object.values(activeTimeline.items).filter(
-              (it) => it.track === trackId && (it.kind === 'video' || it.kind === 'image'),
-            );
-            if (targets.length === 0) return;
-            await runUiTool('edit_item', {
-              updates: targets.map((it) => ({ itemId: it.id, ...patch })),
-            });
-            showToast(
-              tt(
-                '已将背景补齐设置应用到本轨 {n} 个片段',
-                'Applied background fill to {n} clips on track',
-                { n: targets.length },
-              ),
-            );
-          }}
+          onSetZoom={handleInspectorSetZoom}
+          onApplyTransition={handleInspectorApplyTransition}
+          onUpdateTransition={handleInspectorUpdateTransition}
+          onRemoveTransition={handleInspectorRemoveTransition}
+          onSetAspectRatio={handleInspectorSetAspectRatio}
+          onUpdateWatermark={handleInspectorUpdateWatermark}
+          onApplyTrackBackgroundFill={handleInspectorApplyTrackBackgroundFill}
           onToast={showToast}
-          onOpenEffectsLibrary={() => setLibraryTab('fx')}
+          onOpenEffectsLibrary={handleOpenEffectsLibrary}
           drawerMode={isNarrowViewport}
           drawerOpen={!isNarrowViewport || inspectorDrawerOpen}
-          onCloseDrawer={() => setInspectorDrawerOpen(false)}
+          onCloseDrawer={handleCloseInspectorDrawer}
         />
         {isNarrowViewport && inspectorDrawerOpen && (
           <div
@@ -3947,6 +4243,7 @@ export function App() {
         isPlaying={effectivePlaying}
         totalFrames={totalFrames}
         selectedItemId={selectedItemId}
+        onPausePlayback={handlePausePlayback}
         onApplyEffect={async (assetId: string, explicitItemId?: string) => {
           const targetId = explicitItemId ?? selectedItem?.id;
           if (!targetId) return;
@@ -4025,40 +4322,20 @@ export function App() {
         activeTool={activeTool}
         onActiveToolChange={setActiveTool}
         onRunTool={runUiTool}
-        onSwitchTimeline={(tid) => {
-          setIsPlaying(false);
-          setShuttleSpeed(0);
-          setActiveTimelineId(tid);
-          setSelectedTrackId(activeProject.timelines[tid]?.interaction?.selectedTrackId ?? null);
-          setPlayheadFrame(0);
-          setSelectedCueId(null);
-          handleSelectItemIds([]);
-        }}
+        onSwitchTimeline={switchActiveTimeline}
         timelineNavStack={timelineNavStack}
         onEnterSubdraft={(tid) => {
           if (!activeProject.timelines[tid]) return;
           setTimelineNavStack((prev) => [...prev, activeTimeline.id]);
-          setIsPlaying(false);
-          setShuttleSpeed(0);
-          setActiveTimelineId(tid);
-          setPlayheadFrame(0);
-          setSelectedCueId(null);
-          handleSelectItemIds([]);
+          switchActiveTimeline(tid);
         }}
         onExitSubdraft={() => {
-          setTimelineNavStack((prev) => {
-            if (prev.length === 0) return prev;
-            const parentId = prev[prev.length - 1]!;
-            if (activeProject.timelines[parentId]) {
-              setIsPlaying(false);
-              setShuttleSpeed(0);
-              setActiveTimelineId(parentId);
-              setPlayheadFrame(0);
-              setSelectedCueId(null);
-              handleSelectItemIds([]);
-            }
-            return prev.slice(0, -1);
-          });
+          if (timelineNavStack.length === 0) return;
+          const parentId = timelineNavStack[timelineNavStack.length - 1]!;
+          setTimelineNavStack((prev) => prev.slice(0, -1));
+          if (activeProject.timelines[parentId]) {
+            switchActiveTimeline(parentId);
+          }
         }}
         onAddAssetToTrack={async (assetId, trackId, startFrame, opts) => {
           if (externalLocked) return;

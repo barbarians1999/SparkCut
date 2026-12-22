@@ -41,6 +41,7 @@ import type {
 } from '../../core/contracts';
 import { isNv12Surface } from '../../core/contracts';
 import { resolveMaskAt } from '../../core/keyframes';
+import { getClipDisplayName } from '../../core/schema';
 import type {
   CaptionLayout,
   MediaAsset,
@@ -1612,8 +1613,8 @@ export function PreviewCanvas({
                   }}
                 >
                   <span className="zrjd-overlap-track-tag">{entry.trackName}</span>
-                  <span className="zrjd-overlap-item-name" title={entry.item.name}>
-                    {entry.item.name}
+                  <span className="zrjd-overlap-item-name" title={getClipDisplayName(entry.item)}>
+                    {getClipDisplayName(entry.item)}
                   </span>
                   {!entry.isOpaqueAtPoint && (
                     <span className="zrjd-overlap-alpha-tag">
@@ -1738,6 +1739,12 @@ export function PreviewCanvas({
             onPointerDown={(e) => {
               if (e.button !== 0 || !scrubTrackRef.current) return;
               e.preventDefault();
+              if (isPlayingRef.current || shuttleSpeedRef.current !== 0) {
+                isPlayingRef.current = false;
+                shuttleSpeedRef.current = 0;
+                audioRef.current?.pause();
+                onPlayingChange(false);
+              }
               const el = scrubTrackRef.current;
               el.setPointerCapture(e.pointerId);
               setPlaybackActivity({ scrubbing: true });

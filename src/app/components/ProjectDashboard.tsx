@@ -498,6 +498,8 @@ export function ProjectDashboard({
                 <span>{tt('作品名称', 'Project Name')}</span>
                 <input
                   type="text"
+                  className="zrjd-input"
+                  style={{ height: 38, padding: '0 14px', fontSize: 13 }}
                   value={newName}
                   onChange={(e) => setNewName(e.target.value)}
                   onKeyDown={(e) => {

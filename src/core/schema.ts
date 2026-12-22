@@ -1000,6 +1000,28 @@ export function isTransitionPairValid(
   return outgoing.kind !== 'audio' && incoming.kind !== 'audio';
 }
 
+/** Normalize text clip content into a concise single-line timeline clip name. */
+export function formatTextClipName(text: unknown, fallback = '标题文字'): string {
+  const normalized = String(text ?? '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (normalized || fallback).slice(0, 24);
+}
+
+/** Resolve the display name of a timeline clip; text clips track their live `props.text`. */
+export function getClipDisplayName(
+  item: Pick<TimelineItem, 'kind' | 'name' | 'props'>,
+): string {
+  if (item.kind === 'text') {
+    const liveText = item.props?.text;
+    if (typeof liveText === 'string') {
+      const normalized = liveText.replace(/\s+/g, ' ').trim();
+      if (normalized) return normalized.slice(0, 24);
+    }
+  }
+  return item.name;
+}
+
 /** Rebuild itemOrderByTrack deterministically from items sorted by (startFrame, id) and prune orphaned transitions. */
 export function normalizeTimelineDoc(timeline: TimelineDoc): TimelineDoc {
   const trackIds = timelineTrackIds(timeline);

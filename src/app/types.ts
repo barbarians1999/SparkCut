@@ -161,6 +161,8 @@ export interface McpConfigInfo {
   cliCommand: string;
   cliAvailable: boolean;
   clients: McpClientInfoEntry[];
+  preferredPort?: number;
+  usedFallbackPort?: boolean;
 }
 
 export interface ClosePromptRequest {
@@ -297,6 +299,7 @@ export interface ZrjdApi {
   listBundledAudio: () => Promise<BundledAudioItem[]>;
   getMcpConfigInfo: () => Promise<McpConfigInfo>;
   installMcpClientConfig: (client: McpClientId) => Promise<{ ok: boolean; path?: string; error?: string }>;
+  resetMcpToken?: () => Promise<{ ok: boolean; token?: string; updatedClients?: McpClientId[]; error?: string }>;
   revealInExplorer: (targetPath: string) => Promise<{ ok: boolean }>;
 
   // Phase 3 Window Close Confirmation

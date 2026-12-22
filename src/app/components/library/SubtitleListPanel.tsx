@@ -32,9 +32,14 @@ import type { TimelineDoc, TrackId } from '../../../core/types';
 import { useT } from '../../i18n/locale';
 import {
   DEFAULT_SUBTITLE_WARN_CHARS,
+  SUBTITLE_ROW_ESTIMATED_HEIGHT,
+  SUBTITLE_VIRTUALIZE_THRESHOLD,
   buildReplaceUpdates,
   buildTimeShiftUpdates,
   computeCenteredScrollTop,
+  computeVirtualCenteredScrollTop,
+  computeVirtualRowMetrics,
+  computeVirtualWindow,
   countCueVisibleChars,
   filterCuesByQuery,
   findActiveCueIndex,
@@ -48,6 +53,7 @@ import {
   resolveCueSeekFrame,
   resolveSubtitleScrollBehavior,
   splitTextByHighlightQuery,
+  type VirtualRowMetrics,
 } from '../../utils/subtitleListUtils';
 import { extractEditableCuesForTrack } from '../timeline/timelineUtils';
 
@@ -108,15 +114,15 @@ function resolveClickCaretOffset(
   return fallbackLength;
 }
 
-function findScrollableContainer(el: HTMLElement): HTMLElement | null {
+function findScrollableAncestor(el: HTMLElement | null): HTMLElement | null {
+  if (!el) return null;
+  const known = el.closest<HTMLElement>('.zrjd-library-scroll, .zrjd-inspector-scroll');
+  if (known) return known;
   let cur: HTMLElement | null = el.parentElement;
   while (cur) {
     const style = typeof window !== 'undefined' ? window.getComputedStyle(cur) : null;
     const overflowY = style?.overflowY ?? '';
-    if (
-      (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') &&
-      cur.scrollHeight > cur.clientHeight + 1
-    ) {
+    if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') {
       return cur;
     }
     cur = cur.parentElement;
@@ -124,12 +130,20 @@ function findScrollableContainer(el: HTMLElement): HTMLElement | null {
   return null;
 }
 
+function measureListOffsetTop(listEl: HTMLElement | null, container: HTMLElement | null): number {
+  if (!listEl || !container) return 0;
+  const listRect = listEl.getBoundingClientRect();
+  const containerRect = container.getBoundingClientRect();
+  return Math.max(0, Math.round(listRect.top - containerRect.top + container.scrollTop));
+}
+
 function scrollSubtitleRowToCenter(
   rowEl: HTMLElement | null | undefined,
   preferred: 'auto' | 'smooth' = 'smooth',
+  knownContainer?: HTMLElement | null,
 ): void {
   if (!rowEl) return;
-  const container = findScrollableContainer(rowEl);
+  const container = knownContainer ?? findScrollableAncestor(rowEl);
   if (container && container.clientHeight > 0) {
     const containerRect = container.getBoundingClientRect();
     const rowRect = rowEl.getBoundingClientRect();
@@ -845,7 +859,27 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
   const [caretRequest, setCaretRequest] = useState<CaretRequest | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const listItemsRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = useRef<HTMLElement | null>(null);
   const rowElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const rowElToCueIdRef = useRef<WeakMap<HTMLElement, string>>(new WeakMap());
+  const measuredHeightsRef = useRef<Map<string, number>>(new Map());
+  const rowResizeObserverRef = useRef<ResizeObserver | null>(null);
+  const heightBatchRafRef = useRef<number | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const [heightVersion, setHeightVersion] = useState(0);
+  const [viewport, setViewport] = useState<{
+    scrollTop: number;
+    viewportHeight: number;
+    listOffsetTop: number;
+  }>({
+    scrollTop: 0,
+    viewportHeight: 600,
+    listOffsetTop: 0,
+  });
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+
   const prevExternalSelectRef = useRef<{ cueId: string | null; seq: number }>({
     cueId: null,
     seq: -1,
@@ -871,6 +905,8 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
   const searchQueryRef = useRef(searchQuery);
   const prevSearchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
+  const editingTextIdRef = useRef<string | null>(null);
+  editingTextIdRef.current = editingTextId;
   const prevPlaybackSyncRef = useRef<{ isPlaying: boolean; activeCueId: string | null }>({
     isPlaying: false,
     activeCueId: null,
@@ -879,9 +915,61 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
   const mutatingRef = useRef(false);
   const flushActiveTextEditRef = useRef<(() => void) | null>(null);
 
+  const filteredIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    filteredCues.forEach((c, idx) => map.set(c.id, idx));
+    return map;
+  }, [filteredCues]);
+  const filteredIndexByIdRef = useRef(filteredIndexById);
+  filteredIndexByIdRef.current = filteredIndexById;
+
+  const isVirtualized = filteredCues.length > SUBTITLE_VIRTUALIZE_THRESHOLD;
+  const isVirtualizedRef = useRef(isVirtualized);
+  isVirtualizedRef.current = isVirtualized;
+
+  const cueIds = useMemo(() => filteredCues.map((c) => c.id), [filteredCues]);
+  const virtualMetrics = useMemo<VirtualRowMetrics | null>(
+    () => (isVirtualized ? computeVirtualRowMetrics(cueIds, measuredHeightsRef.current) : null),
+    [isVirtualized, cueIds, heightVersion],
+  );
+  const virtualMetricsRef = useRef<VirtualRowMetrics | null>(virtualMetrics);
+  virtualMetricsRef.current = virtualMetrics;
+
+  const virtualWindow = useMemo(() => {
+    if (!isVirtualized || !virtualMetrics) {
+      return {
+        startIdx: 0,
+        endIdx: filteredCues.length - 1,
+        topSpacerPx: 0,
+        bottomSpacerPx: 0,
+      };
+    }
+    return computeVirtualWindow(
+      virtualMetrics.offsets,
+      virtualMetrics.heights,
+      virtualMetrics.totalHeight,
+      viewport.scrollTop - viewport.listOffsetTop,
+      viewport.viewportHeight,
+    );
+  }, [
+    isVirtualized,
+    virtualMetrics,
+    filteredCues.length,
+    viewport.scrollTop,
+    viewport.listOffsetTop,
+    viewport.viewportHeight,
+  ]);
+
   const registerRowEl = useCallback((cueId: string, el: HTMLDivElement | null) => {
+    const prevEl = rowElsRef.current.get(cueId);
+    if (prevEl && prevEl !== el) {
+      rowResizeObserverRef.current?.unobserve(prevEl);
+      rowElToCueIdRef.current.delete(prevEl);
+    }
     if (el) {
       rowElsRef.current.set(cueId, el);
+      rowElToCueIdRef.current.set(el, cueId);
+      rowResizeObserverRef.current?.observe(el);
     } else {
       rowElsRef.current.delete(cueId);
     }
@@ -894,6 +982,204 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
       flushActiveTextEditRef.current = null;
     }
   }, []);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      let anyChanged = false;
+      let scrollDelta = 0;
+      const container = scrollContainerRef.current;
+      const curMetrics = virtualMetricsRef.current;
+      const curIdxMap = filteredIndexByIdRef.current;
+      const curViewport = viewportRef.current;
+      const scrollTopInList = curViewport.scrollTop - curViewport.listOffsetTop;
+
+      for (const entry of entries) {
+        const target = entry.target as HTMLElement;
+        const cueId = rowElToCueIdRef.current.get(target);
+        if (!cueId) continue;
+        const rawH =
+          entry.borderBoxSize?.[0]?.blockSize ?? target.getBoundingClientRect().height;
+        const h = Math.round(rawH);
+        if (!(h > 0)) continue;
+        const prev = measuredHeightsRef.current.get(cueId);
+        if (prev !== undefined && Math.abs(h - prev) < 1) continue;
+        const prevEst = prev ?? SUBTITLE_ROW_ESTIMATED_HEIGHT;
+        measuredHeightsRef.current.set(cueId, h);
+        anyChanged = true;
+
+        if (!isPlayingRef.current && isVirtualizedRef.current && curMetrics) {
+          const idx = curIdxMap.get(cueId);
+          if (idx !== undefined && idx < curMetrics.offsets.length) {
+            const rowBottom = curMetrics.offsets[idx]! + curMetrics.heights[idx]!;
+            if (rowBottom <= scrollTopInList) {
+              scrollDelta += h - prevEst;
+            }
+          }
+        }
+      }
+
+      if (scrollDelta !== 0 && container) {
+        container.scrollTop = Math.max(0, container.scrollTop + scrollDelta);
+      }
+
+      if (anyChanged && heightBatchRafRef.current === null) {
+        heightBatchRafRef.current = requestAnimationFrame(() => {
+          heightBatchRafRef.current = null;
+          setHeightVersion((v) => v + 1);
+        });
+      }
+    });
+
+    rowResizeObserverRef.current = ro;
+    for (const [cueId, el] of rowElsRef.current.entries()) {
+      rowElToCueIdRef.current.set(el, cueId);
+      ro.observe(el);
+    }
+
+    return () => {
+      ro.disconnect();
+      rowResizeObserverRef.current = null;
+      if (heightBatchRafRef.current !== null) {
+        cancelAnimationFrame(heightBatchRafRef.current);
+        heightBatchRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const hasVisibleRows = filteredCues.length > 0;
+  useEffect(() => {
+    if (!hasVisibleRows) {
+      scrollContainerRef.current = null;
+      return;
+    }
+    const listEl = listItemsRef.current;
+    const container = findScrollableAncestor(listEl);
+    scrollContainerRef.current = container;
+    if (!container) return;
+
+    const syncViewport = () => {
+      const nextScrollTop = container.scrollTop;
+      const nextViewportHeight = container.clientHeight || 600;
+      const nextListOffsetTop = measureListOffsetTop(listItemsRef.current, container);
+      setViewport((prev) => {
+        if (
+          Math.abs(prev.scrollTop - nextScrollTop) < 1 &&
+          prev.viewportHeight === nextViewportHeight &&
+          prev.listOffsetTop === nextListOffsetTop
+        ) {
+          return prev;
+        }
+        return {
+          scrollTop: nextScrollTop,
+          viewportHeight: nextViewportHeight,
+          listOffsetTop: nextListOffsetTop,
+        };
+      });
+    };
+
+    syncViewport();
+
+    const onScroll = () => {
+      if (scrollRafRef.current !== null) return;
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        syncViewport();
+      });
+    };
+
+    container.addEventListener('scroll', onScroll, { passive: true });
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncViewport) : null;
+    ro?.observe(container);
+
+    return () => {
+      container.removeEventListener('scroll', onScroll);
+      ro?.disconnect();
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+    };
+  }, [hasVisibleRows]);
+
+  useLayoutEffect(() => {
+    if (!hasVisibleRows) return;
+    const container = scrollContainerRef.current ?? findScrollableAncestor(listItemsRef.current);
+    if (!container) return;
+    scrollContainerRef.current = container;
+    const nextListOffsetTop = measureListOffsetTop(listItemsRef.current, container);
+    const nextViewportHeight = container.clientHeight || 600;
+    setViewport((prev) =>
+      prev.listOffsetTop === nextListOffsetTop && prev.viewportHeight === nextViewportHeight
+        ? prev
+        : { ...prev, listOffsetTop: nextListOffsetTop, viewportHeight: nextViewportHeight },
+    );
+  }, [
+    hasVisibleRows,
+    replaceOpen,
+    shiftOpen,
+    locked,
+    isReadOnlyEntrySource,
+    captionTracks.length,
+    cues.length,
+  ]);
+
+  const scrollToCueId = useCallback(
+    (cueId: string | null | undefined, preferred: 'auto' | 'smooth' = 'smooth') => {
+      if (!cueId) return;
+      const idx = filteredIndexByIdRef.current.get(cueId);
+      if (idx === undefined) return;
+      const container = scrollContainerRef.current ?? findScrollableAncestor(listItemsRef.current);
+      if (container) scrollContainerRef.current = container;
+
+      if (!isVirtualizedRef.current) {
+        const el = rowElsRef.current.get(cueId);
+        scrollSubtitleRowToCenter(el, preferred, container);
+        return;
+      }
+
+      const metrics = virtualMetricsRef.current;
+      if (!container || !metrics || idx >= metrics.offsets.length) return;
+      const listOffsetTop = listItemsRef.current
+        ? measureListOffsetTop(listItemsRef.current, container)
+        : viewportRef.current.listOffsetTop;
+      const rowOffset = metrics.offsets[idx]!;
+      const rowHeight = metrics.heights[idx]!;
+      const maxScrollTop = Math.max(
+        0,
+        Math.max(container.scrollHeight, listOffsetTop + metrics.totalHeight) - container.clientHeight,
+      );
+      const targetTop = computeVirtualCenteredScrollTop(
+        listOffsetTop,
+        rowOffset,
+        rowHeight,
+        container.clientHeight,
+        maxScrollTop,
+      );
+      const behavior = resolveSubtitleScrollBehavior(
+        container.scrollTop,
+        targetTop,
+        container.clientHeight,
+        preferred,
+      );
+      if (behavior === 'auto') {
+        container.scrollTop = targetTop;
+        const nextViewportHeight = container.clientHeight || viewportRef.current.viewportHeight;
+        setViewport((prev) =>
+          Math.abs(prev.scrollTop - targetTop) < 1 &&
+          prev.listOffsetTop === listOffsetTop &&
+          prev.viewportHeight === nextViewportHeight
+            ? prev
+            : { scrollTop: targetTop, viewportHeight: nextViewportHeight, listOffsetTop },
+        );
+      } else if (typeof container.scrollTo === 'function') {
+        container.scrollTo({ top: targetTop, behavior: 'smooth' });
+      } else {
+        container.scrollTop = targetTop;
+      }
+    },
+    [],
+  );
 
   // Reset inline editing when switching caption tracks
   useEffect(() => {
@@ -925,9 +1211,8 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
     if (!seqChanged && isPlayingRef.current && selectedCueId === activeCueIdRef.current) {
       return;
     }
-    const el = rowElsRef.current.get(selectedCueId);
-    scrollSubtitleRowToCenter(el, wasInitial ? 'auto' : 'smooth');
-  }, [selectedCueId, selectedCueSeq, activeTrackId]);
+    scrollToCueId(selectedCueId, wasInitial ? 'auto' : 'smooth');
+  }, [selectedCueId, selectedCueSeq, activeTrackId, scrollToCueId]);
 
   // Restore scroll position to selected cue when clearing search filter
   useEffect(() => {
@@ -936,10 +1221,10 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
     prevSearchQueryRef.current = searchQuery;
     if (!prevTrimmed || curTrimmed || !selectedCueId) return;
     const rafId = requestAnimationFrame(() => {
-      scrollSubtitleRowToCenter(rowElsRef.current.get(selectedCueId), 'auto');
+      scrollToCueId(selectedCueId, 'auto');
     });
     return () => cancelAnimationFrame(rafId);
-  }, [searchQuery, selectedCueId]);
+  }, [searchQuery, selectedCueId, scrollToCueId]);
 
   // Auto-follow active cue during playback when not editing or filtering
   useEffect(() => {
@@ -956,9 +1241,8 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
     }
     if (prevAutoScrollActiveRef.current === activeCueId) return;
     prevAutoScrollActiveRef.current = activeCueId;
-    const el = rowElsRef.current.get(activeCueId);
-    scrollSubtitleRowToCenter(el, 'smooth');
-  }, [followPlayhead, isPlaying, activeCueId, editingTextId, editingTimeId, searchQuery]);
+    scrollToCueId(activeCueId, 'auto');
+  }, [followPlayhead, isPlaying, activeCueId, editingTextId, editingTimeId, searchQuery, scrollToCueId]);
 
   // Sync selected cue with the active cue during playback so there aren't two separate highlights
   useEffect(() => {
@@ -1056,13 +1340,13 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
 
   const handleSwitchEditText = useCallback(
     (cueId: string, startMs: number, endMs: number, caretOffset: number) => {
-      if (editingTextId && editingTextId !== cueId) {
+      if (editingTextIdRef.current && editingTextIdRef.current !== cueId) {
         flushActiveTextEditRef.current?.();
       }
       handleSelectAndSeek(cueId, startMs, endMs);
       requestEditWithCaret(cueId, caretOffset);
     },
-    [editingTextId, handleSelectAndSeek, requestEditWithCaret],
+    [handleSelectAndSeek, requestEditWithCaret],
   );
 
   const handleSplitAtCaret = useCallback(
@@ -1101,7 +1385,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
           }
           requestEditWithCaret(nextId, 0);
           requestAnimationFrame(() => {
-            scrollSubtitleRowToCenter(rowElsRef.current.get(nextId), 'auto');
+            scrollToCueId(nextId, 'auto');
           });
         } else {
           setEditingTextId(null);
@@ -1112,7 +1396,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
         mutatingRef.current = false;
       }
     },
-    [activeTrackId, disabled, fps, onSeekFrame, readOnly, requestEditWithCaret],
+    [activeTrackId, disabled, fps, onSeekFrame, readOnly, requestEditWithCaret, scrollToCueId],
   );
 
   const handleMergeWithNeighborFromEdit = useCallback(
@@ -1178,14 +1462,14 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
         }
         requestEditWithCaret(targetId, caretOffset);
         requestAnimationFrame(() => {
-          scrollSubtitleRowToCenter(rowElsRef.current.get(targetId), 'auto');
+          scrollToCueId(targetId, 'auto');
         });
         return true;
       } finally {
         mutatingRef.current = false;
       }
     },
-    [activeTrackId, disabled, fps, getLivePlayheadMs, onSeekFrame, readOnly, requestEditWithCaret, tt],
+    [activeTrackId, disabled, fps, getLivePlayheadMs, onSeekFrame, readOnly, requestEditWithCaret, scrollToCueId, tt],
   );
 
   const handleNavigateAdjacentEdit = useCallback(
@@ -1196,10 +1480,10 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
       handleSelectAndSeek(targetCue.id, targetCue.startMs, targetCue.endMs);
       requestEditWithCaret(targetCue.id, caretOffset);
       requestAnimationFrame(() => {
-        scrollSubtitleRowToCenter(rowElsRef.current.get(targetCue.id), 'auto');
+        scrollToCueId(targetCue.id, 'auto');
       });
     },
-    [handleSelectAndSeek, requestEditWithCaret],
+    [handleSelectAndSeek, requestEditWithCaret, scrollToCueId],
   );
 
   const handleStartEditTime = useCallback((cueId: string) => {
@@ -1454,8 +1738,78 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
     );
   };
 
+  const visibleCues = isVirtualized
+    ? filteredCues.slice(virtualWindow.startIdx, virtualWindow.endIdx + 1)
+    : filteredCues;
+
+  const activeEditingCueId = editingTextId ?? editingTimeId;
+  const pinnedEditingEntry = useMemo(() => {
+    if (!isVirtualized || !virtualMetrics || !activeEditingCueId) return null;
+    const idx = filteredIndexById.get(activeEditingCueId);
+    if (idx === undefined) return null;
+    if (idx >= virtualWindow.startIdx && idx <= virtualWindow.endIdx) return null;
+    const cue = filteredCues[idx];
+    if (!cue) return null;
+    return {
+      cue,
+      topPx: virtualMetrics.offsets[idx] ?? 0,
+    };
+  }, [
+    isVirtualized,
+    virtualMetrics,
+    activeEditingCueId,
+    filteredIndexById,
+    virtualWindow.startIdx,
+    virtualWindow.endIdx,
+    filteredCues,
+  ]);
+
+  const trimmedSearchQuery = searchQuery.trim();
+  const renderCueRow = (cue: (typeof filteredCues)[number]) => (
+    <SubtitleCueRow
+      key={cue.id}
+      cueId={cue.id}
+      cueIndex={cue.index}
+      rowNum={rowNumberById.get(cue.id) ?? cue.index + 1}
+      text={cue.text}
+      highlightQuery={trimmedSearchQuery}
+      startMs={cue.startMs}
+      endMs={cue.endMs}
+      prevCueId={prevCueById.get(cue.id) ?? null}
+      nextCueId={nextCueById.get(cue.id) ?? null}
+      isSelected={selectedCueId === cue.id}
+      isActive={activeCueId === cue.id}
+      isEditingText={editingTextId === cue.id}
+      isAnyEditingText={editingTextId !== null}
+      isEditingTime={editingTimeId === cue.id}
+      readOnly={readOnly}
+      disabled={disabled}
+      canSplit={cue.endMs - cue.startMs >= minHalfMs * 2}
+      minHalfMs={minHalfMs}
+      caretRequest={caretRequest?.cueId === cue.id ? caretRequest : null}
+      registerRowEl={registerRowEl}
+      registerFlushTextEdit={registerFlushTextEdit}
+      onSelectAndSeek={handleSelectAndSeek}
+      onStartEditText={handleStartEditText}
+      onSwitchEditText={handleSwitchEditText}
+      onCommitEditText={handleCommitEditText}
+      onCancelEditText={handleCancelEditText}
+      onSplitAtCaret={handleSplitAtCaret}
+      onMergeWithNeighborFromEdit={handleMergeWithNeighborFromEdit}
+      onNavigateAdjacentEdit={handleNavigateAdjacentEdit}
+      onStartEditTime={handleStartEditTime}
+      onCommitEditTime={handleCommitEditTime}
+      onCancelEditTime={handleCancelEditTime}
+      onSplit={handleSplitCue}
+      onMergeNext={handleMergeNext}
+      onInsertAfter={handleInsertAfter}
+      onDelete={handleDeleteCue}
+      onToast={onToast}
+    />
+  );
+
   return (
-    <div className="zrjd-sublist-root">
+    <div className={`zrjd-sublist-root${isPlaying ? ' is-playing' : ''}`}>
       <input
         ref={fileInputRef}
         type="file"
@@ -1760,49 +2114,24 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
           </p>
         </div>
       ) : (
-        <div className="zrjd-sublist-items">
-          {filteredCues.map((cue) => (
-            <SubtitleCueRow
-              key={cue.id}
-              cueId={cue.id}
-              cueIndex={cue.index}
-              rowNum={rowNumberById.get(cue.id) ?? cue.index + 1}
-              text={cue.text}
-              highlightQuery={searchQuery.trim()}
-              startMs={cue.startMs}
-              endMs={cue.endMs}
-              nextCueId={nextCueById.get(cue.id) ?? null}
-              prevCueId={prevCueById.get(cue.id) ?? null}
-              isSelected={selectedCueId === cue.id}
-              isActive={activeCueId === cue.id}
-              isEditingText={editingTextId === cue.id}
-              isAnyEditingText={editingTextId !== null}
-              isEditingTime={editingTimeId === cue.id}
-              readOnly={readOnly}
-              disabled={disabled}
-              canSplit={cue.endMs - cue.startMs >= minHalfMs * 2}
-              minHalfMs={minHalfMs}
-              caretRequest={caretRequest?.cueId === cue.id ? caretRequest : null}
-              registerRowEl={registerRowEl}
-              registerFlushTextEdit={registerFlushTextEdit}
-              onSelectAndSeek={handleSelectAndSeek}
-              onStartEditText={handleStartEditText}
-              onSwitchEditText={handleSwitchEditText}
-              onCommitEditText={handleCommitEditText}
-              onCancelEditText={handleCancelEditText}
-              onSplitAtCaret={handleSplitAtCaret}
-              onMergeWithNeighborFromEdit={handleMergeWithNeighborFromEdit}
-              onNavigateAdjacentEdit={handleNavigateAdjacentEdit}
-              onStartEditTime={handleStartEditTime}
-              onCommitEditTime={handleCommitEditTime}
-              onCancelEditTime={handleCancelEditTime}
-              onSplit={handleSplitCue}
-              onMergeNext={handleMergeNext}
-              onInsertAfter={handleInsertAfter}
-              onDelete={handleDeleteCue}
-              onToast={onToast}
-            />
-          ))}
+        <div
+          ref={listItemsRef}
+          className="zrjd-sublist-items"
+          style={
+            isVirtualized
+              ? {
+                  paddingTop: virtualWindow.topSpacerPx,
+                  paddingBottom: virtualWindow.bottomSpacerPx,
+                }
+              : undefined
+          }
+        >
+          {pinnedEditingEntry && (
+            <div style={{ position: 'absolute', left: 0, right: 0, top: pinnedEditingEntry.topPx }}>
+              {renderCueRow(pinnedEditingEntry.cue)}
+            </div>
+          )}
+          {visibleCues.map(renderCueRow)}
         </div>
       )}
     </div>

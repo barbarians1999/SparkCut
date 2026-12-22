@@ -188,6 +188,7 @@ export interface TimelinePanelProps {
   selectedTransitionId?: string | null;
   onSelectTransition?: (transitionId: string | null, incomingItemId?: string) => void;
   hasSubSelection?: boolean;
+  onPausePlayback?: () => void;
   onApplyEffect?: (assetId: string, targetItemId?: string) => Promise<void>;
   heightPx?: number;
   zoomActionsRef?: {
@@ -1146,6 +1147,7 @@ export function TimelinePanel({
   selectedTransitionId: controlledSelectedTransitionId,
   onSelectTransition: controlledOnSelectTransition,
   hasSubSelection = false,
+  onPausePlayback,
   onApplyEffect,
   heightPx,
   zoomActionsRef,
@@ -1654,6 +1656,38 @@ export function TimelinePanel({
   const prevPlayheadForScrollRef = useRef(playheadFrame);
   const lanesClientWidthRef = useRef(0);
 
+  // Align horizontal scroll to restored playhead when opening a project or switching timelines
+  useLayoutEffect(() => {
+    const frame = playheadFrameRef.current;
+    const curPxPerFrame = pxPerFrameRef.current;
+    const alignScroll = (): boolean => {
+      const el = lanesRef.current;
+      if (!el) return false;
+      const viewW = el.clientWidth || lanesClientWidthRef.current;
+      if (!(viewW > 0)) return false;
+      lastProgramScrollAtRef.current = performance.now();
+      if (frame > 0) {
+        const playheadPx = frame * curPxPerFrame;
+        const maxScrollLeft = Math.max(0, el.scrollWidth - viewW);
+        const target = Math.max(0, Math.min(maxScrollLeft, Math.round(playheadPx - viewW * 0.35)));
+        el.scrollLeft = target;
+      } else {
+        el.scrollLeft = 0;
+      }
+      lastKnownScrollLeftRef.current = el.scrollLeft;
+      prevPlayheadForScrollRef.current = frame;
+      playheadAnchorSessionRef.current = null;
+      userScrolledDuringPlayRef.current = false;
+      return true;
+    };
+
+    if (alignScroll()) return;
+    const rafId = requestAnimationFrame(() => {
+      alignScroll();
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [project?.id, timeline.id]);
+
   useEffect(() => {
     const el = lanesRef.current;
     if (!el) return;
@@ -1945,6 +1979,7 @@ export function TimelinePanel({
   const handleRulerMouseDownImpl = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('.zrjd-marker-pin, .zrjd-marker-range-bar')) return;
+    onPausePlayback?.();
     isScrubbingRulerRef.current = true;
     emitPreviewAxisFrame(null);
     setPlaybackActivity({ scrubbing: true });

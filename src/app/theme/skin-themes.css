@@ -2379,6 +2379,7 @@ html[data-skin='prism'] :is(.zrjd-input, .zrjd-select, .zrjd-pill-select, .zrjd-
 html[data-skin='prism'] .zrjd-pill-select.is-open {
   background: var(--cc-panel-alt);
   box-shadow: 0 0 0 2px rgba(var(--cc-accent-rgb), 0.42);
+  outline: none;
 }
 
 html[data-skin='prism'] .zrjd-canvas-hud-bar {
@@ -3266,4 +3267,8 @@ html[data-skin] .zrjd-seg-tabs-container.has-indicator.is-moving > :is(button, [
   html[data-skin] .zrjd-media-card:hover .zrjd-media-thumb > :is(img, .zrjd-media-sprite, .zrjd-media-wave-bars) {
     transform: none !important;
   }
+}
+
+html[data-skin='prism'] .zrjd-sublist-root.is-playing .zrjd-sublist-row {
+  transition: none !important;
 }

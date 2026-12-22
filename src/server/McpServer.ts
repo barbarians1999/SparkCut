@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { unlink } from 'node:fs/promises';
+import { chmod, unlink } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -28,6 +28,7 @@ export interface DiscoveryInfo {
 
 export interface HttpMcpServerOptions {
   readonly port?: number;
+  readonly preferredPort?: number;
   readonly host?: string;
   readonly token?: string;
   readonly writeDiscovery?: boolean;
@@ -40,16 +41,22 @@ export interface HttpMcpServerOptions {
 export interface HttpMcpServerHandle {
   readonly endpoint: string;
   readonly port: number;
+  readonly preferredPort?: number;
+  readonly usedFallbackPort: boolean;
   readonly token: string;
   readonly discoveryPath: string;
   readonly role: 'desktop-primary' | 'headless';
   readonly wroteDiscovery: boolean;
+  setToken(nextToken: string): Promise<void>;
   close(): Promise<void>;
 }
+
+export const DEFAULT_MCP_PORT = 47890;
 
 const MAX_POST_BYTES = 4 * 1024 * 1024;
 const SESSION_IDLE_MS = 60 * 60 * 1000;
 const SESSION_LIMIT = 64;
+const MIN_PERSISTENT_TOKEN_LEN = 16;
 
 function readPackageVersion(): string {
   const candidates = [
@@ -66,7 +73,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.2.4';
+  return '0.2.6';
 }
 
 function toStructuredObject(value: unknown): Record<string, unknown> {
@@ -169,6 +176,48 @@ export function getDiscoveryPath(dataDir: string): string {
   return path.join(dataDir, 'discovery.json');
 }
 
+export function getMcpAuthPath(dataDir: string): string {
+  return path.join(dataDir, 'mcp-auth.json');
+}
+
+interface PersistedMcpAuth {
+  readonly token: string;
+  readonly updatedAt: string;
+}
+
+async function writePersistentMcpToken(authPath: string, token: string): Promise<void> {
+  const payload: PersistedMcpAuth = {
+    token,
+    updatedAt: new Date().toISOString(),
+  };
+  await atomicWriteFile(authPath, `${JSON.stringify(payload, null, 2)}\n`);
+  await chmod(authPath, 0o600).catch(() => {});
+}
+
+export async function readOrCreatePersistentMcpToken(dataDir: string): Promise<string> {
+  const authPath = getMcpAuthPath(dataDir);
+  if (existsSync(authPath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(authPath, 'utf8')) as Partial<PersistedMcpAuth>;
+      if (typeof parsed.token === 'string' && parsed.token.trim().length >= MIN_PERSISTENT_TOKEN_LEN) {
+        return parsed.token.trim();
+      }
+    } catch {
+      // Corrupt mcp-auth.json -> regenerate cleanly
+    }
+  }
+  const freshToken = randomBytes(24).toString('hex');
+  await writePersistentMcpToken(authPath, freshToken);
+  return freshToken;
+}
+
+export async function rotatePersistentMcpToken(dataDir: string): Promise<string> {
+  const authPath = getMcpAuthPath(dataDir);
+  const freshToken = randomBytes(24).toString('hex');
+  await writePersistentMcpToken(authPath, freshToken);
+  return freshToken;
+}
+
 async function isDiscoveryEndpointHealthy(endpoint: string, timeoutMs = 500): Promise<boolean> {
   try {
     const healthUrl = new URL('/health', endpoint).toString();
@@ -194,7 +243,7 @@ export async function startHttpMcpServer(
   options: HttpMcpServerOptions = {},
 ): Promise<HttpMcpServerHandle> {
   const host = options.host ?? '127.0.0.1';
-  const token = options.token?.trim() || randomBytes(24).toString('hex');
+  let activeToken = options.token?.trim() || randomBytes(24).toString('hex');
   const appVersion = options.appVersion ?? readPackageVersion();
   const owner = options.owner ?? 'mcp';
   const discoveryPath = getDiscoveryPath(engine.dataDir);
@@ -225,7 +274,7 @@ export async function startHttpMcpServer(
     if (!auth) return false;
     const prefix = 'Bearer ';
     if (!auth.startsWith(prefix)) return false;
-    return auth.slice(prefix.length).trim() === token;
+    return auth.slice(prefix.length).trim() === activeToken;
   };
 
   const httpServer = createServer(async (req, res) => {
@@ -287,19 +336,41 @@ export async function startHttpMcpServer(
       if (sid) {
         pruneSessions();
         const existing = sessions.get(sid);
-        if (!existing) {
-          sendJson(res, 404, {
-            jsonrpc: '2.0',
-            error: { code: -32001, message: 'MCP session not found or expired' },
-            id: null,
-          });
+        if (existing) {
+          existing.lastUsed = Date.now();
+          await existing.transport.handleRequest(req, res, parsedBody);
+          if (req.method === 'DELETE') {
+            sessions.delete(sid);
+          }
           return;
         }
-        existing.lastUsed = Date.now();
-        await existing.transport.handleRequest(req, res, parsedBody);
         if (req.method === 'DELETE') {
-          sessions.delete(sid);
+          sendJson(res, 200, { ok: true });
+          return;
         }
+        if (req.method === 'POST') {
+          // Seamless recovery for clients holding a stale mcp-session-id after app restart/update
+          const server = createMcpProtocolServer(engine, owner);
+          const statelessTransport = new StreamableHTTPServerTransport({
+            sessionIdGenerator: undefined,
+          });
+          let cleaned = false;
+          const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
+            void statelessTransport.close().catch(() => {});
+            void server.close().catch(() => {});
+          };
+          res.once('close', cleanup);
+          await server.connect(statelessTransport);
+          await statelessTransport.handleRequest(req, res, parsedBody);
+          return;
+        }
+        sendJson(res, 404, {
+          jsonrpc: '2.0',
+          error: { code: -32001, message: 'MCP session not found or expired' },
+          id: null,
+        });
         return;
       }
 
@@ -346,13 +417,41 @@ export async function startHttpMcpServer(
     }
   });
 
-  await new Promise<void>((resolve, reject) => {
-    httpServer.once('error', reject);
-    httpServer.listen(options.port ?? 0, host, () => {
-      httpServer.removeListener('error', reject);
-      resolve();
+  const listenOnPort = (targetPort: number): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const onError = (err: Error) => {
+        httpServer.removeListener('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        httpServer.removeListener('error', onError);
+        resolve();
+      };
+      httpServer.once('error', onError);
+      httpServer.once('listening', onListening);
+      httpServer.listen(targetPort, host);
     });
-  });
+
+  const preferredPort =
+    options.port === undefined && typeof options.preferredPort === 'number' && options.preferredPort > 0
+      ? options.preferredPort
+      : undefined;
+  let usedFallbackPort = false;
+  if (preferredPort !== undefined) {
+    try {
+      await listenOnPort(preferredPort);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EADDRINUSE' || code === 'EACCES') {
+        usedFallbackPort = true;
+        await listenOnPort(0);
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    await listenOnPort(options.port ?? 0);
+  }
 
   const addr = httpServer.address();
   const port = typeof addr === 'object' && addr ? addr.port : options.port ?? 0;
@@ -360,6 +459,20 @@ export async function startHttpMcpServer(
   const role: 'desktop-primary' | 'headless' =
     options.role ??
     (process.versions.electron && !process.env.ELECTRON_RUN_AS_NODE ? 'desktop-primary' : 'headless');
+
+  const writeDiscoveryFile = async () => {
+    const discovery: DiscoveryInfo = {
+      app: 'zuoren-jiandao-2',
+      appVersion,
+      pid: process.pid,
+      role,
+      endpoint,
+      token: activeToken,
+      startedAt: new Date().toISOString(),
+      ...(options.editorBaseUrl ? { editorBaseUrl: options.editorBaseUrl } : {}),
+    };
+    await atomicWriteFile(discoveryPath, JSON.stringify(discovery, null, 2));
+  };
 
   let wroteDiscovery = false;
   if (options.writeDiscovery !== false) {
@@ -391,17 +504,7 @@ export async function startHttpMcpServer(
     }
 
     if (shouldWriteDiscovery) {
-      const discovery: DiscoveryInfo = {
-        app: 'zuoren-jiandao-2',
-        appVersion,
-        pid: process.pid,
-        role,
-        endpoint,
-        token,
-        startedAt: new Date().toISOString(),
-        ...(options.editorBaseUrl ? { editorBaseUrl: options.editorBaseUrl } : {}),
-      };
-      await atomicWriteFile(discoveryPath, JSON.stringify(discovery, null, 2));
+      await writeDiscoveryFile();
       wroteDiscovery = true;
     }
   }
@@ -409,10 +512,27 @@ export async function startHttpMcpServer(
   return {
     endpoint,
     port,
-    token,
+    preferredPort,
+    usedFallbackPort,
+    get token() {
+      return activeToken;
+    },
     discoveryPath,
     role,
     wroteDiscovery,
+    setToken: async (nextToken: string) => {
+      const trimmed = nextToken.trim();
+      if (!trimmed) throw new Error('MCP token cannot be empty');
+      activeToken = trimmed;
+      const oldSessions = [...sessions.values()];
+      sessions.clear();
+      for (const sess of oldSessions) {
+        await sess.server.close().catch(() => {});
+      }
+      if (wroteDiscovery) {
+        await writeDiscoveryFile();
+      }
+    },
     close: async () => {
       clearInterval(pruneTimer);
       for (const sess of sessions.values()) {

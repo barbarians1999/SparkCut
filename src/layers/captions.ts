@@ -1494,6 +1494,7 @@ export interface MeasuredCaptionPoint {
 export interface MeasuredCaptionGeometry {
   rect: { x: number; y: number; width: number; height: number };
   corners: [MeasuredCaptionPoint, MeasuredCaptionPoint, MeasuredCaptionPoint, MeasuredCaptionPoint];
+  hitCorners: [MeasuredCaptionPoint, MeasuredCaptionPoint, MeasuredCaptionPoint, MeasuredCaptionPoint];
   handles: Record<'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w', MeasuredCaptionPoint>;
   center: MeasuredCaptionPoint;
   rotationDeg: number;
@@ -1545,10 +1546,15 @@ export function measureCaptionOverlayGeometry(
 
   const padX = Math.max(10 * resScale, strokeW + borderW + fontPx * 0.16);
   const padY = Math.max(6 * resScale, strokeW + borderW + fontPx * 0.08);
-  const lx0 = minLeft - padX;
+  const tx0 = minLeft - padX;
+  const tx1 = maxRight + padX;
   const ly0 = blockTopY - padY;
-  const lx1 = maxRight + padX;
   const ly1 = blockTopY + totalBlockH + padY;
+
+  const boxLeft = placement.xCenter - placement.maxWidth / 2;
+  const boxRight = placement.xCenter + placement.maxWidth / 2;
+  const lx0 = Math.min(boxLeft, tx0);
+  const lx1 = Math.max(boxRight, tx1);
   const lmx = (lx0 + lx1) / 2;
   const lmy = (ly0 + ly1) / 2;
 
@@ -1566,6 +1572,13 @@ export function measureCaptionOverlayGeometry(
       y: pivotY + dx * sin + dy * cos,
     };
   };
+
+  const hitCorners: [MeasuredCaptionPoint, MeasuredCaptionPoint, MeasuredCaptionPoint, MeasuredCaptionPoint] = [
+    xf(tx0, ly0),
+    xf(tx1, ly0),
+    xf(tx1, ly1),
+    xf(tx0, ly1),
+  ];
 
   const nw = xf(lx0, ly0);
   const n = xf(lmx, ly0);
@@ -1592,6 +1605,7 @@ export function measureCaptionOverlayGeometry(
       height: Math.max(1, maxY - minY),
     },
     corners: [nw, ne, se, sw],
+    hitCorners,
     handles: { nw, n, ne, e, se, s, sw, w },
     center,
     rotationDeg: placement.rotationDeg,

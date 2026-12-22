@@ -142,6 +142,7 @@ contextBridge.exposeInMainWorld('zrjdApi', {
   getMcpConfigInfo: () => ipcRenderer.invoke('zrjd:get-mcp-config-info'),
   installMcpClientConfig: (client: string) =>
     ipcRenderer.invoke('zrjd:install-mcp-client-config', client),
+  resetMcpToken: () => ipcRenderer.invoke('zrjd:reset-mcp-token'),
   revealInExplorer: (targetPath: string) =>
     ipcRenderer.invoke('zrjd:reveal-in-explorer', targetPath),
 

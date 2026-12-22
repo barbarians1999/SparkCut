@@ -33,7 +33,7 @@ import type {
   WatermarkPosition,
   ZoomShape,
 } from '../../core/types';
-import { timelineTrackIds } from '../../core/schema';
+import { getClipDisplayName, timelineTrackIds } from '../../core/schema';
 import {
   TORN_PAPER_MASK_DATA_URL,
   TV_WINDOW_MASK_DATA_URL,
@@ -372,18 +372,29 @@ export const InspectorPanel = memo(function InspectorPanel({
     setCaptionTrackOverride(null);
   }, [selectedCueId]);
 
+  const cueTrackLookup = useMemo(() => {
+    const map = new Map<string, TrackId>();
+    for (const tid of captionTracks) {
+      const cues = extractEditableCuesForTrack(timeline, tid);
+      for (const cue of cues) {
+        if (!map.has(cue.id)) {
+          map.set(cue.id, tid);
+        }
+      }
+    }
+    return map;
+  }, [captionTracks, timeline]);
+
   const activeCaptionTrackId = useMemo(() => {
     if (captionTrackOverride && captionTracks.includes(captionTrackOverride)) {
       return captionTrackOverride;
     }
     if (selectedCueId) {
-      for (const tid of captionTracks) {
-        const cues = extractEditableCuesForTrack(timeline, tid);
-        if (cues.some((c) => c.id === selectedCueId)) return tid;
-      }
+      const matchedTrack = cueTrackLookup.get(selectedCueId);
+      if (matchedTrack) return matchedTrack;
     }
     return captionTracks[0] ?? 'C1';
-  }, [captionTrackOverride, captionTracks, selectedCueId, timeline]);
+  }, [captionTrackOverride, captionTracks, cueTrackLookup, selectedCueId]);
 
   const activeItems: TimelineItem[] =
     selectedItems && selectedItems.length > 0
@@ -402,12 +413,13 @@ export const InspectorPanel = memo(function InspectorPanel({
   const captionSearchInputRef = useRef<HTMLInputElement | null>(null);
   const captionReplaceInputRef = useRef<HTMLInputElement | null>(null);
   const captionScrollRef = useRef<HTMLDivElement | null>(null);
+  const hasSelectedCue = Boolean(selectedCueId);
   const captionTrackCues = useMemo(
     () =>
-      !primaryItem && selectedCueId && onUpdateCaptions
+      !primaryItem && hasSelectedCue && onUpdateCaptions
         ? extractEditableCuesForTrack(timeline, activeCaptionTrackId)
         : [],
-    [primaryItem, selectedCueId, onUpdateCaptions, timeline, activeCaptionTrackId],
+    [primaryItem, hasSelectedCue, onUpdateCaptions, timeline, activeCaptionTrackId],
   );
   const matchedCaptionCues = useMemo(
     () => filterCuesByQuery(captionTrackCues, captionSearch),
@@ -417,6 +429,14 @@ export const InspectorPanel = memo(function InspectorPanel({
     () => buildReplaceUpdates(captionTrackCues, captionSearch, captionReplace),
     [captionTrackCues, captionSearch, captionReplace],
   );
+  const firstReplaceMatch = useMemo(() => {
+    if (!captionReplaceOpen || !captionSearch.trim()) return null;
+    for (const cue of captionTrackCues) {
+      const res = buildSingleCueReplaceUpdate(cue, captionSearch, captionReplace);
+      if (res) return { cue, ...res };
+    }
+    return null;
+  }, [captionReplaceOpen, captionTrackCues, captionSearch, captionReplace]);
   useEffect(() => {
     if (captionInspectorTab === 'list' && captionSearch.trim() && captionScrollRef.current) {
       captionScrollRef.current.scrollTop = 0;
@@ -722,16 +742,10 @@ export const InspectorPanel = memo(function InspectorPanel({
     const captionReplaceDisabled =
       disabled || captionTrackReadOnly || captionTrackCues.length === 0;
     const selectedCaptionCue = captionTrackCues.find((c) => c.id === selectedCueId) ?? null;
-    const selectedReplaceMatch = selectedCaptionCue
-      ? buildSingleCueReplaceUpdate(selectedCaptionCue, captionSearch, captionReplace)
-      : null;
-    const firstReplaceMatch = (() => {
-      for (const cue of captionTrackCues) {
-        const res = buildSingleCueReplaceUpdate(cue, captionSearch, captionReplace);
-        if (res) return { cue, ...res };
-      }
-      return null;
-    })();
+    const selectedReplaceMatch =
+      captionReplaceOpen && selectedCaptionCue && captionSearch.trim()
+        ? buildSingleCueReplaceUpdate(selectedCaptionCue, captionSearch, captionReplace)
+        : null;
     const currentReplaceTarget =
       selectedCaptionCue && selectedReplaceMatch
         ? { cue: selectedCaptionCue, ...selectedReplaceMatch }
@@ -1200,7 +1214,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                 </InspectorSection>
 
                 <InspectorSection
-                  title={tt('位置与拉伸', 'Position & Scale')}
+                  title={tt('位置与文本框', 'Position & Box')}
                   resetLabel={tt('重置', 'Reset')}
                   resetDisabled={capControlsDisabled || !hasCapLayoutChange}
                   onReset={() =>
@@ -1235,6 +1249,33 @@ export const InspectorPanel = memo(function InspectorPanel({
                     { defaultValue: 0, formatVal: (v) => `${v.toFixed(1)}%` },
                   )}
                   {captionScalarRow(
+                    tt('文本框宽度 (%)', 'Text Box Width (%)'),
+                    capWidthPct,
+                    20,
+                    98,
+                    1,
+                    (v) => commitCaptionLayout({ widthRatio: Number((v / 100).toFixed(4)) }),
+                    { defaultValue: 80, formatVal: (v) => `${Math.round(v)}%` },
+                  )}
+                  {captionScalarRow(
+                    tt('旋转 (°)', 'Rotation (°)'),
+                    capRotation,
+                    -180,
+                    180,
+                    0.5,
+                    (v) => commitCaptionLayout({ rotation: v }),
+                    { defaultValue: 0, formatVal: (v) => `${v.toFixed(1)}°` },
+                  )}
+                  {captionScalarRow(
+                    tt('不透明度 (%)', 'Opacity (%)'),
+                    capOpacityPct,
+                    0,
+                    100,
+                    1,
+                    (v) => commitCaptionLayout({ opacity: Number((v / 100).toFixed(4)) }),
+                    { defaultValue: 100, formatVal: (v) => `${Math.round(v)}%` },
+                  )}
+                  {captionScalarRow(
                     tt('水平拉伸 (%)', 'Width Scale (%)'),
                     Math.round(capScaleX * 100),
                     20,
@@ -1250,33 +1291,6 @@ export const InspectorPanel = memo(function InspectorPanel({
                     400,
                     1,
                     (v) => commitCaptionLayout({ scaleY: Number((v / 100).toFixed(4)) }),
-                    { defaultValue: 100, formatVal: (v) => `${Math.round(v)}%` },
-                  )}
-                  {captionScalarRow(
-                    tt('旋转 (°)', 'Rotation (°)'),
-                    capRotation,
-                    -180,
-                    180,
-                    0.5,
-                    (v) => commitCaptionLayout({ rotation: v }),
-                    { defaultValue: 0, formatVal: (v) => `${v.toFixed(1)}°` },
-                  )}
-                  {captionScalarRow(
-                    tt('最大行宽 (%)', 'Max Width (%)'),
-                    capWidthPct,
-                    20,
-                    98,
-                    1,
-                    (v) => commitCaptionLayout({ widthRatio: Number((v / 100).toFixed(4)) }),
-                    { defaultValue: 80, formatVal: (v) => `${Math.round(v)}%` },
-                  )}
-                  {captionScalarRow(
-                    tt('不透明度 (%)', 'Opacity (%)'),
-                    capOpacityPct,
-                    0,
-                    100,
-                    1,
-                    (v) => commitCaptionLayout({ opacity: Number((v / 100).toFixed(4)) }),
                     { defaultValue: 100, formatVal: (v) => `${Math.round(v)}%` },
                   )}
                 </InspectorSection>
@@ -2282,6 +2296,26 @@ export const InspectorPanel = memo(function InspectorPanel({
           (v) => void commitPropsPatch({ lineHeight: v }),
           { defaultValue: 1.2, formatVal: (v) => v.toFixed(2) },
         )}
+        {(() => {
+          const designW = primaryItem.width && primaryItem.width > 0 ? primaryItem.width : 1920;
+          const defaultAutoW = Math.max(120, designW - 192);
+          const curMaxW =
+            typeof props.maxWidth === 'number' &&
+            Number.isFinite(props.maxWidth) &&
+            props.maxWidth > 0
+              ? props.maxWidth
+              : defaultAutoW;
+          const defaultPct = Math.round((defaultAutoW / designW) * 100);
+          return scalarRow(
+            tt('文本框宽度 (%)', 'Text Box Width (%)'),
+            Math.round((curMaxW / designW) * 100),
+            10,
+            100,
+            1,
+            (pct) => void commitPropsPatch({ maxWidth: Math.round((pct / 100) * designW) }),
+            { defaultValue: defaultPct, formatVal: (v) => `${Math.round(v)}%` },
+          );
+        })()}
 
         <details
           className="zrjd-insp-subdetails"
@@ -4161,10 +4195,10 @@ export const InspectorPanel = memo(function InspectorPanel({
               )}
             </div>
           </div>
-          <div className="zrjd-inspector-subname" title={primaryItem.name}>
+          <div className="zrjd-inspector-subname" title={getClipDisplayName(primaryItem)}>
             {isMulti
               ? tt('已选 {n} 个片段（统一调节）', '{n} clips selected', { n: activeItems.length })
-              : primaryItem.name}
+              : getClipDisplayName(primaryItem)}
           </div>
         </div>
 

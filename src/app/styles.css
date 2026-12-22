@@ -3248,6 +3248,7 @@ input[type='range']::-moz-range-thumb {
   height: 30px;
 }
 .zrjd-sublist-items {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -3261,7 +3262,12 @@ input[type='range']::-moz-range-thumb {
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
   cursor: pointer;
+  contain: layout style;
   transition: border-color 0.12s, background 0.12s;
+}
+.zrjd-sublist-root.is-playing .zrjd-sublist-row,
+.zrjd-sublist-root.is-playing .zrjd-sublist-row-actions {
+  transition: none !important;
 }
 .zrjd-sublist-row:hover {
   border-color: var(--border-strong);
@@ -3601,6 +3607,7 @@ input[type='range']::-moz-range-thumb {
 .zrjd-font-popover-row {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 8px;
   padding: 7px 10px;
   border-radius: 10px;
@@ -3609,7 +3616,7 @@ input[type='range']::-moz-range-thumb {
   border: 1px solid transparent;
   transition: background 0.1s, border-color 0.1s;
   content-visibility: auto;
-  contain-intrinsic-size: auto 48px;
+  contain-intrinsic-size: auto 52px;
 }
 .zrjd-font-popover-row:hover {
   background: var(--bg-hover);
@@ -4758,6 +4765,7 @@ input[type='range']::-moz-range-thumb {
 .zrjd-font-modal-card {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 12px;
   padding: 11px 13px;
   border-radius: 12px;

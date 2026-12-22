@@ -427,3 +427,116 @@ export function resolveSubtitleScrollBehavior(
   }
   return 'smooth';
 }
+
+export const SUBTITLE_VIRTUALIZE_THRESHOLD = 40;
+export const SUBTITLE_ROW_ESTIMATED_HEIGHT = 68;
+export const SUBTITLE_ROW_GAP = 6;
+export const SUBTITLE_VIRTUAL_OVERSCAN = 8;
+
+export interface VirtualRowMetrics {
+  offsets: Float64Array;
+  heights: Float64Array;
+  totalHeight: number;
+}
+
+export interface VirtualWindowRange {
+  startIdx: number;
+  endIdx: number;
+  topSpacerPx: number;
+  bottomSpacerPx: number;
+}
+
+export function computeVirtualRowMetrics(
+  cueIds: readonly string[],
+  measuredHeights: ReadonlyMap<string, number>,
+  estimatedHeight = SUBTITLE_ROW_ESTIMATED_HEIGHT,
+  gap = SUBTITLE_ROW_GAP,
+): VirtualRowMetrics {
+  const n = cueIds.length;
+  const offsets = new Float64Array(n);
+  const heights = new Float64Array(n);
+  const safeEst = Number.isFinite(estimatedHeight) && estimatedHeight > 0
+    ? estimatedHeight
+    : SUBTITLE_ROW_ESTIMATED_HEIGHT;
+  const safeGap = Number.isFinite(gap) && gap >= 0 ? gap : SUBTITLE_ROW_GAP;
+
+  for (let i = 0; i < n; i += 1) {
+    const measured = measuredHeights.get(cueIds[i]!);
+    const h = typeof measured === 'number' && Number.isFinite(measured) && measured > 0
+      ? measured
+      : safeEst;
+    heights[i] = h;
+    offsets[i] = i === 0 ? 0 : offsets[i - 1]! + heights[i - 1]! + safeGap;
+  }
+
+  const totalHeight = n === 0 ? 0 : offsets[n - 1]! + heights[n - 1]!;
+  return { offsets, heights, totalHeight };
+}
+
+export function computeVirtualWindow(
+  offsets: Float64Array,
+  heights: Float64Array,
+  totalHeight: number,
+  scrollTopInList: number,
+  viewportHeight: number,
+  overscan = SUBTITLE_VIRTUAL_OVERSCAN,
+): VirtualWindowRange {
+  const n = offsets.length;
+  if (n === 0) {
+    return { startIdx: 0, endIdx: -1, topSpacerPx: 0, bottomSpacerPx: 0 };
+  }
+
+  const viewTop = Math.max(0, Number.isFinite(scrollTopInList) ? scrollTopInList : 0);
+  const viewBottom = viewTop + Math.max(1, Number.isFinite(viewportHeight) ? viewportHeight : 600);
+  const safeOverscan = Math.max(0, Math.round(overscan));
+
+  let lo = 0;
+  let hi = n - 1;
+  let firstVisible = n - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (offsets[mid]! + heights[mid]! >= viewTop) {
+      firstVisible = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  lo = firstVisible;
+  hi = n - 1;
+  let lastVisible = firstVisible;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (offsets[mid]! <= viewBottom) {
+      lastVisible = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  const startIdx = Math.max(0, firstVisible - safeOverscan);
+  const endIdx = Math.min(n - 1, lastVisible + safeOverscan);
+  const topSpacerPx = startIdx > 0 ? offsets[startIdx]! : 0;
+  const bottomSpacerPx =
+    endIdx + 1 < n ? Math.max(0, totalHeight - (offsets[endIdx]! + heights[endIdx]!)) : 0;
+
+  return { startIdx, endIdx, topSpacerPx, bottomSpacerPx };
+}
+
+export function computeVirtualCenteredScrollTop(
+  listOffsetTop: number,
+  rowOffsetInList: number,
+  rowHeight: number,
+  containerHeight: number,
+  maxScrollTop: number,
+): number {
+  if (!(containerHeight > 0)) return 0;
+  const safeListOffset = Number.isFinite(listOffsetTop) ? listOffsetTop : 0;
+  const safeRowOffset = Number.isFinite(rowOffsetInList) ? rowOffsetInList : 0;
+  const safeRowHeight = Number.isFinite(rowHeight) ? rowHeight : 0;
+  const safeMax = Math.max(0, Number.isFinite(maxScrollTop) ? maxScrollTop : 0);
+  const desired = safeListOffset + safeRowOffset + safeRowHeight / 2 - containerHeight / 2;
+  return Math.max(0, Math.min(safeMax, Math.round(desired)));
+}

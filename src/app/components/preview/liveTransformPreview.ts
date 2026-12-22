@@ -294,10 +294,15 @@ export function measureItemBaseRect(
         letterSpacing: style.letterSpacing,
       });
     }
-    const maxTextW = Math.max(120, dw - TEXT_ANCHOR_MARGIN_X * 2);
+    const maxTextW =
+      style.maxWidth !== undefined
+        ? Math.max(80, style.maxWidth)
+        : Math.max(120, dw - TEXT_ANCHOR_MARGIN_X * 2);
     const lineWidths = wrapLinesWidth(ctx, style.text, maxTextW, style.fontSize, style.letterSpacing);
     const lineAdvance = style.fontSize * style.lineHeight;
-    const textBlockW = Math.max(style.fontSize * 0.5, ...lineWidths);
+    const measuredTextW = Math.max(style.fontSize * 0.5, ...lineWidths);
+    const textBlockW =
+      style.maxWidth !== undefined ? Math.max(maxTextW, measuredTextW) : measuredTextW;
     const textBlockH = Math.max(lineAdvance, lineWidths.length * lineAdvance);
     const accentLeft = style.accentBarPosition === 'left' ? style.accentBarWidth : 0;
     const accentTop = style.accentBarPosition === 'top' ? style.accentBarWidth : 0;
@@ -621,6 +626,7 @@ export interface ActiveCaptionHit {
   cueText: string;
   rect: PreviewRect;
   corners: [PreviewPoint, PreviewPoint, PreviewPoint, PreviewPoint];
+  hitCorners: [PreviewPoint, PreviewPoint, PreviewPoint, PreviewPoint];
   handles: Record<'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w', PreviewPoint>;
   center: PreviewPoint;
   rotationDeg: number;
@@ -775,8 +781,11 @@ export function findActiveCaptionAtFrame(
           { x: fallbackRect.x + fallbackRect.width, y: fallbackRect.y + fallbackRect.height },
           { x: fallbackRect.x, y: fallbackRect.y + fallbackRect.height },
         ];
+    const hitCorners: [PreviewPoint, PreviewPoint, PreviewPoint, PreviewPoint] = measured
+      ? measured.hitCorners
+      : corners;
 
-    if (point && !pointInQuad(point, corners)) {
+    if (point && !pointInQuad(point, hitCorners)) {
       continue;
     }
 
@@ -850,6 +859,7 @@ export function findActiveCaptionAtFrame(
       cueText: words[cueIndex]!.text,
       rect: fallbackRect,
       corners,
+      hitCorners,
       handles,
       center,
       rotationDeg: measured?.rotationDeg ?? captions.layout?.rotation ?? 0,
@@ -884,5 +894,177 @@ export function clientToCompositionPoint(
   return {
     x: u * timeline.width,
     y: v * timeline.height,
+  };
+}
+
+export interface CaptionBoxResizeParams {
+  handle: 'nw' | 'ne' | 'e' | 'se' | 'sw' | 'w';
+  startLayout: CaptionLayout;
+  startWidthRatio: number;
+  startOffsetXRatio: number;
+  startOffsetYRatio: number;
+  startScaleX: number;
+  startRotationDeg: number;
+  verticalAnchor: 'top' | 'middle' | 'bottom';
+  startCenter: PreviewPoint;
+  startComp: PreviewPoint;
+  currentComp: PreviewPoint;
+  timelineWidth: number;
+  timelineHeight: number;
+  /** When true, anchor the opposite edge instead of resizing symmetrically around center. */
+  anchorOppositeEdge?: boolean;
+}
+
+export function computeCaptionBoxResizeLayout(params: CaptionBoxResizeParams): CaptionLayout {
+  const {
+    handle,
+    startLayout,
+    startWidthRatio,
+    startOffsetXRatio,
+    startOffsetYRatio,
+    startScaleX,
+    startRotationDeg,
+    verticalAnchor,
+    startCenter,
+    startComp,
+    currentComp,
+    timelineWidth,
+    timelineHeight,
+    anchorOppositeEdge = false,
+  } = params;
+
+  const round4 = (n: number) => Math.round(n * 10000) / 10000;
+  const rad = (startRotationDeg * Math.PI) / 180;
+  const u = { x: Math.cos(rad), y: Math.sin(rad) };
+  const p0 = (startComp.x - startCenter.x) * u.x + (startComp.y - startCenter.y) * u.y;
+  const p1 = (currentComp.x - startCenter.x) * u.x + (currentComp.y - startCenter.y) * u.y;
+  const side = handle === 'e' || handle === 'ne' || handle === 'se' ? 1 : -1;
+  const deltaVisual = side * (p1 - p0);
+
+  const safeScaleX = Math.max(0.2, Number.isFinite(startScaleX) && startScaleX > 0 ? startScaleX : 1);
+  const safeW = Math.max(1, timelineWidth);
+  const safeH = Math.max(1, timelineHeight);
+  const clampedStartRatio = clamp(
+    Number.isFinite(startWidthRatio) ? startWidthRatio : 0.8,
+    0.2,
+    0.98,
+  );
+  const startVisualWidth = clampedStartRatio * safeW * safeScaleX;
+
+  if (!anchorOppositeEdge) {
+    const nextVisualWidth = startVisualWidth + 2 * deltaVisual;
+    const nextWidthRatio = round4(clamp(nextVisualWidth / (safeW * safeScaleX), 0.2, 0.98));
+    return {
+      ...startLayout,
+      widthRatio: nextWidthRatio,
+    };
+  }
+
+  const nextVisualWidth = startVisualWidth + deltaVisual;
+  const nextWidthRatio = round4(clamp(nextVisualWidth / (safeW * safeScaleX), 0.2, 0.98));
+  const actualDeltaVisual = (nextWidthRatio - clampedStartRatio) * safeW * safeScaleX;
+  const shift = (side * actualDeltaVisual) / 2;
+  const dxComp = shift * u.x;
+  const dyComp = shift * u.y;
+  const nextOffsetXRatio = round4(clamp(startOffsetXRatio + dxComp / safeW, -1, 1));
+  const signedDy = verticalAnchor === 'bottom' ? -dyComp : dyComp;
+  const nextOffsetYRatio = round4(clamp(startOffsetYRatio + signedDy / safeH, -1, 1));
+
+  return {
+    ...startLayout,
+    widthRatio: nextWidthRatio,
+    offsetXRatio: nextOffsetXRatio,
+    offsetYRatio: nextOffsetYRatio,
+  };
+}
+
+export interface TextBoxResizeParams {
+  handle: 'nw' | 'ne' | 'e' | 'se' | 'sw' | 'w';
+  boxEdgeMode: 'left' | 'center' | 'right';
+  startMaxWidth: number;
+  maxAllowedWidth: number;
+  startTransform: {
+    x: number;
+    y: number;
+    scaleX: number;
+    scaleY: number;
+    rotation: number;
+  };
+  fitScale: number;
+  startCenter: PreviewPoint;
+  startComp: PreviewPoint;
+  currentComp: PreviewPoint;
+  anchorOppositeEdge?: boolean;
+}
+
+export interface TextBoxResizeResult {
+  maxWidth: number;
+  shiftTransform?: { x: number; y: number };
+}
+
+export function computeTextBoxResizeUpdate(params: TextBoxResizeParams): TextBoxResizeResult {
+  const {
+    handle,
+    boxEdgeMode,
+    startMaxWidth,
+    maxAllowedWidth,
+    startTransform,
+    fitScale,
+    startCenter,
+    startComp,
+    currentComp,
+    anchorOppositeEdge = false,
+  } = params;
+
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const rad = (startTransform.rotation * Math.PI) / 180;
+  const u = { x: Math.cos(rad), y: Math.sin(rad) };
+  const p0 = (startComp.x - startCenter.x) * u.x + (startComp.y - startCenter.y) * u.y;
+  const p1 = (currentComp.x - startCenter.x) * u.x + (currentComp.y - startCenter.y) * u.y;
+  const side = handle === 'e' || handle === 'ne' || handle === 'se' ? 1 : -1;
+  const deltaComp = side * (p1 - p0);
+
+  const safeScaleX = Math.max(
+    0.05,
+    Number.isFinite(startTransform.scaleX) && startTransform.scaleX > 0
+      ? startTransform.scaleX
+      : 1,
+  );
+  const safeFit = Number.isFinite(fitScale) && fitScale > 0 ? fitScale : 1;
+  const scaleToComp = Math.max(1e-3, safeFit * safeScaleX);
+  const minW = 80;
+  const maxW = Math.max(minW, Math.round(maxAllowedWidth));
+  const clampedStart = clamp(
+    Number.isFinite(startMaxWidth) && startMaxWidth > 0 ? startMaxWidth : 400,
+    minW,
+    maxW,
+  );
+
+  if (boxEdgeMode === 'center' && !anchorOppositeEdge) {
+    const nextW = Math.round(clamp(clampedStart + (2 * deltaComp) / scaleToComp, minW, maxW));
+    return { maxWidth: nextW };
+  }
+
+  const nextW = Math.round(clamp(clampedStart + deltaComp / scaleToComp, minW, maxW));
+  const actualDeltaComp = (nextW - clampedStart) * scaleToComp;
+
+  let shift = 0;
+  if (boxEdgeMode === 'center') {
+    shift = (side * actualDeltaComp) / 2;
+  } else if (boxEdgeMode === 'left') {
+    shift = side === 1 ? 0 : -actualDeltaComp;
+  } else {
+    shift = side === -1 ? 0 : actualDeltaComp;
+  }
+
+  if (Math.abs(shift) < 1e-3) {
+    return { maxWidth: nextW };
+  }
+  return {
+    maxWidth: nextW,
+    shiftTransform: {
+      x: round2(startTransform.x + shift * u.x),
+      y: round2(startTransform.y + shift * u.y),
+    },
   };
 }

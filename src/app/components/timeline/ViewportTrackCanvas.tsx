@@ -10,6 +10,7 @@ import {
   type RefObject,
 } from 'react';
 import { TRANSITION_LABELS } from '../../../core/catalogs';
+import { getClipDisplayName } from '../../../core/schema';
 import type {
   TimelineDoc,
   TimelineItem,
@@ -1145,7 +1146,11 @@ const ClipNode = memo(function ClipNode({
       }}
       onDoubleClick={(e) => onClipDoubleClick(e, item)}
       onContextMenu={(e) => onClipContextMenu(e, item)}
-      title={trackMismatchLabel ? `${item.name} · ${kindText}（${trackMismatchLabel}）` : `${item.name} · ${kindText}`}
+      title={
+        trackMismatchLabel
+          ? `${getClipDisplayName(item)} · ${kindText}（${trackMismatchLabel}）`
+          : `${getClipDisplayName(item)} · ${kindText}`
+      }
     >
       <div className="zrjd-clip-surface">
         {(item.kind === 'video' || item.kind === 'audio') && !isNarrowClip && visibleWindow && (
@@ -1194,7 +1199,7 @@ const ClipNode = memo(function ClipNode({
                 {trackMismatchLabel}
               </span>
             )}
-            <span className="zrjd-clip-name">{item.name}</span>
+            <span className="zrjd-clip-name">{getClipDisplayName(item)}</span>
           </div>
         )}
         <ClipEffectBadges

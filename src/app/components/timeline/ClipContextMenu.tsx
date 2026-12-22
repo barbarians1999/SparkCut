@@ -23,6 +23,7 @@ import {
   Users,
   Volume2,
 } from 'lucide-react';
+import { getClipDisplayName } from '../../../core/schema';
 import type { TimelineDoc, TimelineItem } from '../../../core/types';
 import { useT } from '../../i18n/locale';
 import { formatShortcutForDisplay } from '../../shortcuts';
@@ -163,7 +164,7 @@ export function ClipContextMenu({
       <div className="zrjd-tl-menu-title">
         {batchCount > 1
           ? tt('已选 {n} 个片段', '{n} clips selected', { n: batchCount })
-          : item.name}
+          : getClipDisplayName(item)}
       </div>
       <div className="zrjd-tl-menu-sep" role="separator" />
 

@@ -88,6 +88,7 @@ export interface ResolvedTextStyle {
   fontWeight: number;
   color: string;
   text: string;
+  maxWidth?: number;
   align: 'left' | 'center' | 'right';
   anchor: TextAnchor;
   fontFamily: string;
@@ -213,6 +214,11 @@ export function resolveTextStyle(
 
   const underlineMode: TextUnderlineMode =
     merged.underlineMode === 'per-line-baseline' ? 'per-line-baseline' : 'none';
+  const rawMaxWidth = Number(merged.maxWidth);
+  const maxWidth =
+    Number.isFinite(rawMaxWidth) && rawMaxWidth > 0
+      ? clamp(Math.round(rawMaxWidth), 80, 3840)
+      : undefined;
 
   return {
     fontFamily,
@@ -263,6 +269,7 @@ export function resolveTextStyle(
     fontWeight: num(merged.fontWeight, 400, 100, 900),
     color: str(merged.color, '#ffffff'),
     text: String(merged.text ?? '文字'),
+    maxWidth,
     align,
     anchor,
   };
@@ -526,11 +533,16 @@ function measureTextLayout(
     letterSpacing: effectiveLetterSpacing,
   });
 
-  const maxTextW = Math.max(120, dw - TEXT_ANCHOR_MARGIN_X * 2);
+  const maxTextW =
+    style.maxWidth !== undefined
+      ? Math.max(80, style.maxWidth)
+      : Math.max(120, dw - TEXT_ANCHOR_MARGIN_X * 2);
   const lines = wrapTextLines(ctx, style.text, maxTextW, effectiveLetterSpacing);
   const lineAdvance = style.fontSize * style.lineHeight;
   const lineWidths = lines.map((l) => measureTextWithSpacing(ctx, l, effectiveLetterSpacing));
-  const textBlockW = Math.max(style.fontSize * 0.5, ...lineWidths);
+  const measuredTextW = Math.max(style.fontSize * 0.5, ...lineWidths);
+  const textBlockW =
+    style.maxWidth !== undefined ? Math.max(maxTextW, measuredTextW) : measuredTextW;
   const textBlockH = Math.max(lineAdvance, lines.length * lineAdvance);
 
   const accentLeft = style.accentBarPosition === 'left' ? style.accentBarWidth : 0;

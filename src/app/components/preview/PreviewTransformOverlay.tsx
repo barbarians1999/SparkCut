@@ -18,10 +18,13 @@ import type {
   TimelineDoc,
   TimelineItem,
 } from '../../../core/types';
+import { resolveTextStyle } from '../../../layers/textAndShapes';
 import { useT } from '../../i18n/locale';
 import {
   clientToCompositionPoint,
+  computeCaptionBoxResizeLayout,
   computeItemGeometry,
+  computeTextBoxResizeUpdate,
   findActiveCaptionAtFrame,
   hitTestCompositionItems,
   inverseMatrixPoint,
@@ -77,6 +80,13 @@ interface GestureState {
     uBottom: number;
   };
   startCorners: readonly [PreviewPoint, PreviewPoint, PreviewPoint, PreviewPoint];
+  startTextBox?: {
+    dw: number;
+    fitScale: number;
+    startMaxWidth: number;
+    maxAllowedWidth: number;
+    boxEdgeMode: 'left' | 'center' | 'right';
+  };
   otherLayerBoxes: PreviewRect[];
   moved: boolean;
   latestPatch: Record<string, unknown> | null;
@@ -95,9 +105,11 @@ interface CaptionGestureState {
   startLayout: CaptionLayout;
   startOffsetXRatio: number;
   startOffsetYRatio: number;
+  startWidthRatio: number;
   startScaleX: number;
   startScaleY: number;
   startRotation: number;
+  textAlign: 'left' | 'center' | 'right';
   otherLayerBoxes: PreviewRect[];
   moved: boolean;
   latestLayout: CaptionLayout | null;
@@ -151,6 +163,7 @@ const HANDLE_CURSORS: Record<ScaleHandleId, string> = {
 };
 
 const HANDLE_KEYS: readonly ScaleHandleId[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+const CAPTION_HANDLE_KEYS: readonly ScaleHandleId[] = ['nw', 'ne', 'e', 'se', 'sw', 'w'];
 const DRAG_THRESHOLD_PX = 3;
 const SNAP_THRESHOLD_CSS_PX = 8;
 const DOUBLE_CLICK_MS = 340;
@@ -568,7 +581,6 @@ export function PreviewTransformOverlay({
       const W = Math.max(1, timeline.width);
       const H = Math.max(1, timeline.height);
       const round4 = (n: number) => Math.round(n * 10000) / 10000;
-      const clampScale = (n: number) => Math.max(0.2, Math.min(4, round4(n)));
 
       if (cg.mode === 'move') {
         const rawDxComp = (cssDx / rect.width) * W;
@@ -617,51 +629,39 @@ export function PreviewTransformOverlay({
 
       if (cg.mode === 'scale' && cg.handle) {
         const handle = cg.handle;
-        const isCorner =
-          handle === 'nw' || handle === 'ne' || handle === 'se' || handle === 'sw';
-        if (isCorner) {
-          const d0 = Math.hypot(cg.startComp.x - cg.startCenter.x, cg.startComp.y - cg.startCenter.y);
-          const d1 = Math.hypot(currentComp.x - cg.startCenter.x, currentComp.y - cg.startCenter.y);
-          const factor = d0 > 1e-3 ? Math.max(0.1, d1 / d0) : 1;
-          const nextSX = clampScale(cg.startScaleX * factor);
-          const nextSY = clampScale(cg.startScaleY * factor);
-          const nextLayout: CaptionLayout = {
-            ...cg.startLayout,
-            scale: Math.abs(nextSX - nextSY) < 1e-3 ? nextSX : cg.startLayout.scale ?? nextSX,
-            scaleX: nextSX,
-            scaleY: nextSY,
-          };
-          cg.latestLayout = nextLayout;
-          setDragHud(`${Math.round(nextSX * 100)}%`);
-          onLiveCaptionLayoutChange?.(cg.trackId, nextLayout);
-        } else {
-          const rad = (cg.startRotation * Math.PI) / 180;
-          const isHoriz = handle === 'e' || handle === 'w';
-          const axis = isHoriz
-            ? { x: Math.cos(rad), y: Math.sin(rad) }
-            : { x: -Math.sin(rad), y: Math.cos(rad) };
-          const p0 =
-            (cg.startComp.x - cg.startCenter.x) * axis.x +
-            (cg.startComp.y - cg.startCenter.y) * axis.y;
-          const p1 =
-            (currentComp.x - cg.startCenter.x) * axis.x +
-            (currentComp.y - cg.startCenter.y) * axis.y;
-          const factor = Math.abs(p0) > 1e-3 ? Math.max(0.1, Math.abs(p1) / Math.abs(p0)) : 1;
-          const nextSX = isHoriz ? clampScale(cg.startScaleX * factor) : cg.startScaleX;
-          const nextSY = isHoriz ? cg.startScaleY : clampScale(cg.startScaleY * factor);
-          const nextLayout: CaptionLayout = {
-            ...cg.startLayout,
-            scaleX: nextSX,
-            scaleY: nextSY,
-          };
-          cg.latestLayout = nextLayout;
-          const pctVal = Math.round((isHoriz ? nextSX : nextSY) * 100);
-          setDragHud(isHoriz ? `W ${pctVal}%` : `H ${pctVal}%`);
-          onLiveCaptionLayoutChange?.(cg.trackId, nextLayout);
-        }
+        const isRightSide = handle === 'e' || handle === 'ne' || handle === 'se';
+        const isLeftSide = handle === 'w' || handle === 'nw' || handle === 'sw';
+        if (!isRightSide && !isLeftSide) return;
+        const anchorOppositeEdge =
+          event.altKey ||
+          (cg.textAlign === 'left' && isRightSide) ||
+          (cg.textAlign === 'right' && isLeftSide);
+        const nextLayout = computeCaptionBoxResizeLayout({
+          handle: handle as 'nw' | 'ne' | 'e' | 'se' | 'sw' | 'w',
+          startLayout: cg.startLayout,
+          startWidthRatio: cg.startWidthRatio,
+          startOffsetXRatio: cg.startOffsetXRatio,
+          startOffsetYRatio: cg.startOffsetYRatio,
+          startScaleX: cg.startScaleX,
+          startRotationDeg: cg.startRotation,
+          verticalAnchor: cg.verticalAnchor,
+          startCenter: cg.startCenter,
+          startComp: cg.startComp,
+          currentComp,
+          timelineWidth: W,
+          timelineHeight: H,
+          anchorOppositeEdge,
+        });
+        cg.latestLayout = nextLayout;
+        setDragHud(
+          tt('文本框宽 {pct}%', 'Box Width {pct}%', {
+            pct: Math.round((nextLayout.widthRatio ?? 0.8) * 100),
+          }),
+        );
+        onLiveCaptionLayoutChange?.(cg.trackId, nextLayout);
       }
     },
-    [computeSnap, onLiveCaptionLayoutChange, timeline],
+    [computeSnap, onLiveCaptionLayoutChange, timeline, tt],
   );
 
   const applyGestureMove = useCallback(
@@ -767,6 +767,39 @@ export function PreviewTransformOverlay({
 
       if (g.mode === 'scale' && g.handle) {
         const handle = g.handle;
+        if (g.item.kind === 'text' && g.startTextBox) {
+          const isRightSide = handle === 'e' || handle === 'ne' || handle === 'se';
+          const isLeftSide = handle === 'w' || handle === 'nw' || handle === 'sw';
+          if (!isRightSide && !isLeftSide) return;
+          const resized = computeTextBoxResizeUpdate({
+            handle: handle as 'nw' | 'ne' | 'e' | 'se' | 'sw' | 'w',
+            boxEdgeMode: g.startTextBox.boxEdgeMode,
+            startMaxWidth: g.startTextBox.startMaxWidth,
+            maxAllowedWidth: g.startTextBox.maxAllowedWidth,
+            startTransform: g.startTransform,
+            fitScale: g.startTextBox.fitScale,
+            startCenter: g.startCenter,
+            startComp: g.startComp,
+            currentComp,
+            anchorOppositeEdge: event.altKey,
+          });
+          const propsPatch: Record<string, unknown> = { maxWidth: resized.maxWidth };
+          if (resized.shiftTransform) {
+            const { override, commitPatch } = buildTransformOrKeyframeOverride(
+              g.item,
+              g.localFrame,
+              resized.shiftTransform,
+            );
+            g.latestPatch = { ...commitPatch, props: propsPatch };
+            onLiveOverrideChange(g.item.id, { ...override, props: propsPatch });
+          } else {
+            g.latestPatch = { props: propsPatch };
+            onLiveOverrideChange(g.item.id, { props: propsPatch });
+          }
+          const pctVal = Math.round((resized.maxWidth / Math.max(1, g.startTextBox.dw)) * 100);
+          setDragHud(tt('文本框宽 {pct}%', 'Box Width {pct}%', { pct: pctVal }));
+          return;
+        }
         const isCorner =
           handle === 'nw' || handle === 'ne' || handle === 'se' || handle === 'sw';
         const hasScaleKf = Boolean(g.item.keyframes?.scale?.length);
@@ -969,9 +1002,11 @@ export function PreviewTransformOverlay({
       startLayout,
       startOffsetXRatio: startLayout.offsetXRatio ?? 0,
       startOffsetYRatio: startLayout.offsetYRatio ?? 0,
+      startWidthRatio: startLayout.widthRatio ?? hit.widthRatio,
       startScaleX: startLayout.scaleX ?? startLayout.scale ?? 1,
       startScaleY: startLayout.scaleY ?? startLayout.scale ?? 1,
       startRotation: startLayout.rotation ?? 0,
+      textAlign: hit.textAlign,
       otherLayerBoxes: mode === 'move' ? collectSnapBoxes() : [],
       moved: false,
       latestLayout: null,
@@ -999,7 +1034,7 @@ export function PreviewTransformOverlay({
         beginCaptionGesture(event, compPt, selectedCaptionHit, 'rotate');
         return;
       }
-      if (HANDLE_KEYS.includes(captionHandleAttr as ScaleHandleId)) {
+      if (CAPTION_HANDLE_KEYS.includes(captionHandleAttr as ScaleHandleId)) {
         beginCaptionGesture(
           event,
           compPt,
@@ -1056,7 +1091,15 @@ export function PreviewTransformOverlay({
           h.item.kind === 'svg',
       );
       if (!hasForegroundOverlayHit) {
-        const captionHit = findActiveCaptionAtFrame(project, timeline, playheadFrame, compPt);
+        const directCaptionHit = findActiveCaptionAtFrame(project, timeline, playheadFrame, compPt);
+        const captionHit =
+          directCaptionHit ??
+          (selectedCaptionHit &&
+          !cropMode &&
+          !selectedGeom &&
+          pointInQuad(compPt, selectedCaptionHit.corners)
+            ? selectedCaptionHit
+            : null);
         if (captionHit && pointInQuad(compPt, captionHit.corners)) {
           const cueId =
             captionHit.captions.words?.[captionHit.cueIndex]?.id ??
@@ -1174,6 +1217,34 @@ export function PreviewTransformOverlay({
       otherLayerBoxes.push(box);
     }
 
+    let startTextBox: GestureState['startTextBox'];
+    if (mode === 'scale' && targetGeom.item.kind === 'text') {
+      const style = resolveTextStyle(targetGeom.item.props ?? {});
+      const dw = targetGeom.item.width && targetGeom.item.width > 0 ? targetGeom.item.width : 1920;
+      const dh = targetGeom.item.height && targetGeom.item.height > 0 ? targetGeom.item.height : 1080;
+      const fitScale = Math.min(Math.max(1, timeline.width) / dw, Math.max(1, timeline.height) / dh);
+      const accentLeft = style.accentBarPosition === 'left' ? style.accentBarWidth : 0;
+      const padXTotal = style.backgroundPaddingX * 2 + accentLeft;
+      const measuredW = Math.max(
+        80,
+        Math.round(targetGeom.baseRect.width / Math.max(1e-3, fitScale) - padXTotal),
+      );
+      const startMaxWidth = style.maxWidth ?? measuredW;
+      const boxEdgeMode: 'left' | 'center' | 'right' =
+        style.anchor === 'top-left' || style.anchor === 'middle-left' || style.align === 'left'
+          ? 'left'
+          : style.align === 'right'
+            ? 'right'
+            : 'center';
+      startTextBox = {
+        dw,
+        fitScale,
+        startMaxWidth,
+        maxAllowedWidth: Math.max(dw, startMaxWidth),
+        boxEdgeMode,
+      };
+    }
+
     gestureRef.current = {
       pointerId: event.pointerId,
       mode,
@@ -1187,6 +1258,7 @@ export function PreviewTransformOverlay({
       startTransform: { ...targetGeom.transform },
       startCrop: startCropState,
       startCorners: targetGeom.corners,
+      startTextBox,
       otherLayerBoxes,
       moved: false,
       latestPatch: null,
@@ -1420,31 +1492,46 @@ export function PreviewTransformOverlay({
         )}
       </svg>
 
-      {/* 8 Scale Grips & Top Rotation Handle (Transform Mode) */}
+      {/* Scale / Text-Box Width Grips & Top Rotation Handle (Transform Mode) */}
       {selectedGeom && rotateHandle && !cropMode && !disabled && !hasActiveSubTarget && (
         <>
-          {HANDLE_KEYS.map((key) => {
+          {(selectedGeom.item.kind === 'text' ? CAPTION_HANDLE_KEYS : HANDLE_KEYS).map((key) => {
             const pt = selectedGeom.handles[key];
+            const isTextItem = selectedGeom.item.kind === 'text';
             const isCorner = key.length === 2;
-            const size = (isCorner ? 10 : 8) * Math.min(1.6, Math.max(0.75, handleInvScale));
+            const scaleFactor = Math.min(1.6, Math.max(0.75, handleInvScale));
+            const width = (isTextItem ? (isCorner ? 10 : 6) : isCorner ? 10 : 8) * scaleFactor;
+            const height = (isTextItem ? (isCorner ? 10 : 18) : isCorner ? 10 : 8) * scaleFactor;
             return (
               <button
                 key={key}
                 type="button"
                 data-preview-handle={key}
-                aria-label={tt('缩放控制点 {handle}', 'Resize handle {handle}', { handle: key })}
+                aria-label={
+                  isTextItem
+                    ? tt('文本框宽度控制点 {handle}', 'Text box width handle {handle}', { handle: key })
+                    : tt('缩放控制点 {handle}', 'Resize handle {handle}', { handle: key })
+                }
+                title={
+                  isTextItem
+                    ? tt(
+                        '拖动调整文本框宽度（自动换行，不改变字号）',
+                        'Drag to resize text box width (reflows text without scaling font)',
+                      )
+                    : undefined
+                }
                 style={{
                   position: 'absolute',
                   ...pct(pt),
-                  width: size,
-                  height: size,
+                  width,
+                  height,
                   transform: 'translate(-50%, -50%)',
                   padding: 0,
                   borderRadius: isCorner ? 2 : 999,
                   background: '#ffffff',
                   border: '1.5px solid var(--cc-accent, #3b9eff)',
                   boxShadow: '0 1px 3px rgba(0,0,0,0.55)',
-                  cursor: HANDLE_CURSORS[key],
+                  cursor: isTextItem ? 'ew-resize' : HANDLE_CURSORS[key],
                 }}
               />
             );
@@ -1472,31 +1559,37 @@ export function PreviewTransformOverlay({
         </>
       )}
 
-      {/* 8 Scale Grips & Top Rotation Handle (Caption Selection) */}
+      {/* 6 Width Grips & Top Rotation Handle (Caption Text Box Selection) */}
       {selectedCaptionHit && captionRotateHandle && !cropMode && !disabled && !selectedGeom && (
         <>
-          {HANDLE_KEYS.map((key) => {
+          {CAPTION_HANDLE_KEYS.map((key) => {
             const pt = selectedCaptionHit.handles[key];
             const isCorner = key.length === 2;
-            const size = (isCorner ? 10 : 8) * Math.min(1.6, Math.max(0.75, handleInvScale));
+            const scaleFactor = Math.min(1.6, Math.max(0.75, handleInvScale));
+            const width = (isCorner ? 10 : 6) * scaleFactor;
+            const height = (isCorner ? 10 : 18) * scaleFactor;
             return (
               <button
                 key={`cap-${key}`}
                 type="button"
                 data-preview-caption-handle={key}
-                aria-label={tt('字幕缩放控制点 {handle}', 'Caption resize handle {handle}', { handle: key })}
+                aria-label={tt('字幕文本框宽度控制点 {handle}', 'Caption text box width handle {handle}', { handle: key })}
+                title={tt(
+                  '拖动调整字幕文本框宽度（自动换行，不改变字号）',
+                  'Drag to resize caption text box width (reflows text without scaling font)',
+                )}
                 style={{
                   position: 'absolute',
                   ...pct(pt),
-                  width: size,
-                  height: size,
+                  width,
+                  height,
                   transform: 'translate(-50%, -50%)',
                   padding: 0,
                   borderRadius: isCorner ? 2 : 999,
                   background: '#ffffff',
                   border: '1.5px solid var(--cc-track-caption, #bf5af2)',
                   boxShadow: '0 1px 3px rgba(0,0,0,0.55)',
-                  cursor: HANDLE_CURSORS[key],
+                  cursor: 'ew-resize',
                 }}
               />
             );
