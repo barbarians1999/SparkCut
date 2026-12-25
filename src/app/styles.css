@@ -262,7 +262,6 @@ select option:checked,
   padding: 0 11px;
   font-size: 12px;
 }
-.zrjd-input-lg,
 .zrjd-select-lg {
   height: 48px;
   padding: 0 16px;
@@ -420,10 +419,6 @@ input[type='range']::-moz-range-thumb {
 .zrjd-brand-title {
   font-size: 15px;
   font-weight: 700;
-}
-.zrjd-brand-sub {
-  font-size: 11px;
-  color: var(--text-secondary);
 }
 .zrjd-dash-meta {
   display: flex;
@@ -600,7 +595,6 @@ input[type='range']::-moz-range-thumb {
   white-space: nowrap;
   -webkit-app-region: no-drag;
 }
-.zrjd-topbar-btn,
 .zrjd-topbar-export,
 .zrjd-topbar .zrjd-btn,
 .zrjd-topbar .zrjd-icon-btn {
@@ -913,10 +907,6 @@ input[type='range']::-moz-range-thumb {
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
 }
-.zrjd-asset-icon {
-  color: var(--accent);
-  flex-shrink: 0;
-}
 .zrjd-asset-meta {
   flex: 1;
   min-width: 0;
@@ -983,11 +973,6 @@ input[type='range']::-moz-range-thumb {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.zrjd-explainer-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
 .zrjd-explainer-card {
   padding: 9px;
   border-radius: 6px;
@@ -996,14 +981,6 @@ input[type='range']::-moz-range-thumb {
   display: flex;
   flex-direction: column;
   gap: 5px;
-}
-.zrjd-explainer-title {
-  font-size: 12px;
-  font-weight: 600;
-}
-.zrjd-explainer-desc {
-  font-size: 11px;
-  color: var(--text-secondary);
 }
 
 /* Preview Canvas */
@@ -1153,17 +1130,6 @@ input[type='range']::-moz-range-thumb {
   gap: 4px;
   flex-shrink: 0;
 }
-.zrjd-timecode-readout {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
-  font-feature-settings: 'tnum' 1;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
 .zrjd-tc-current {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -1172,7 +1138,6 @@ input[type='range']::-moz-range-thumb {
   font-weight: 600;
   white-space: nowrap;
 }
-.zrjd-tc-sep,
 .zrjd-tc-total {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -1217,14 +1182,6 @@ input[type='range']::-moz-range-thumb {
   white-space: nowrap;
   flex-shrink: 0;
 }
-.zrjd-res-tag {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--text-muted);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
 /* Inspector */
 .zrjd-inspector {
   overflow: hidden;
@@ -1434,13 +1391,6 @@ input[type='range']::-moz-range-thumb {
   border-radius: 50%;
   background: var(--accent);
   flex-shrink: 0;
-}
-.zrjd-insp-title {
-  flex: 1;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 .zrjd-inspector-scroll {
   flex: 1;
@@ -1850,7 +1800,6 @@ input[type='range']::-moz-range-thumb {
   position: relative;
   border-bottom: 1px solid var(--border-subtle);
 }
-.zrjd-caption-band,
 .zrjd-caption-track-cue {
   position: absolute;
   top: 6px;
@@ -1860,12 +1809,9 @@ input[type='range']::-moz-range-thumb {
   border-radius: 5px;
   display: flex;
   align-items: center;
-  padding: 0 8px;
+  padding: 0;
   font-size: 11px;
   color: var(--cc-clip-ink, #ffffff);
-}
-.zrjd-caption-track-cue {
-  padding: 0;
 }
 .zrjd-caption-track-cue[data-compact-cue='true'] {
   border-radius: 3px;
@@ -3695,7 +3641,7 @@ input[type='range']::-moz-range-thumb {
 }
 .zrjd-seg-tabs-container.has-indicator.is-moving > :is([role='tab'], button) {
   background: transparent !important;
-  transition-property: transform, scale, color !important;
+  transition-property: transform, scale !important;
 }
 @keyframes zrjd-slide-from-right {
   from {
@@ -4382,8 +4328,8 @@ input[type='range']::-moz-range-thumb {
 .zrjd-anim-card-btn.is-selected .zrjd-anim-preview-stage:is(.anim-push-left, .anim-slide-left, .anim-whip, .anim-whip-left, .anim-wipe) .zrjd-anim-preview-actor {
   animation: zrjd-anim-slide-left 1.1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
-.zrjd-anim-card-btn:hover .zrjd-anim-preview-stage:is(.anim-push-right, .anim-slide-right, .anim-typewriter) .zrjd-anim-preview-actor,
-.zrjd-anim-card-btn.is-selected .zrjd-anim-preview-stage:is(.anim-push-right, .anim-slide-right, .anim-typewriter) .zrjd-anim-preview-actor {
+.zrjd-anim-card-btn:hover .zrjd-anim-preview-stage:is(.anim-push-right, .anim-slide-right, .anim-whip-right, .anim-typewriter) .zrjd-anim-preview-actor,
+.zrjd-anim-card-btn.is-selected .zrjd-anim-preview-stage:is(.anim-push-right, .anim-slide-right, .anim-whip-right, .anim-typewriter) .zrjd-anim-preview-actor {
   animation: zrjd-anim-slide-right 1.1s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 .zrjd-anim-card-btn:hover .zrjd-anim-preview-stage:is(.anim-zoom, .anim-zoom-out, .anim-pop, .anim-scale, .anim-spring, .anim-tracking, .anim-pulse) .zrjd-anim-preview-actor,

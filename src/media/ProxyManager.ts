@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { FFMPEG_PRIVACY_STRIP_ARGS } from '../core/contracts';
 import { getPlatformAdapter, probeHwPolicy } from '../platform/index';
+import { isOrphanTempFilename, killProcessTree } from '../platform/processUtils';
 import type { HwDecodeMethod, HwPolicy } from '../platform/types';
 import { probeKeyframes, probeMedia } from './ffprobe';
 
@@ -111,22 +112,18 @@ function resolutionDims(res: ProxyResolution): { maxWidth: number; maxHeight: nu
   return res === '540p' ? { maxWidth: 960, maxHeight: 540 } : { maxWidth: 1280, maxHeight: 720 };
 }
 
-function isTmpFile(name: string): boolean {
-  return /\.tmp(?:-[^.]+)?\.[^.]+$/i.test(name) || /\.tmp(?:-.*)?$/i.test(name);
-}
-
 function buildProxyEncoderArgs(encoder: string, proxyThreads: string): string[] {
   switch (encoder) {
     case 'h264_amf':
-      return ['-c:v', 'h264_amf', '-quality', 'speed', '-rc', 'cqp', '-qp_i', '24', '-qp_p', '24', '-pix_fmt', 'yuv420p'];
+      return ['-c:v', 'h264_amf', '-quality', 'speed', '-rc', 'cqp', '-qp_i', '24', '-qp_p', '24', '-pix_fmt', 'nv12'];
     case 'h264_nvenc':
-      return ['-c:v', 'h264_nvenc', '-preset', 'p1', '-cq', '24', '-pix_fmt', 'yuv420p'];
+      return ['-c:v', 'h264_nvenc', '-preset', 'p1', '-cq', '24', '-pix_fmt', 'nv12'];
     case 'h264_qsv':
-      return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '24', '-pix_fmt', 'yuv420p'];
+      return ['-c:v', 'h264_qsv', '-preset', 'veryfast', '-global_quality', '24', '-pix_fmt', 'nv12'];
     case 'h264_videotoolbox':
-      return ['-c:v', 'h264_videotoolbox', '-b:v', '4000k', '-pix_fmt', 'yuv420p'];
+      return ['-c:v', 'h264_videotoolbox', '-b:v', '4000k', '-pix_fmt', 'nv12'];
     case 'h264_mf':
-      return ['-c:v', 'h264_mf', '-b:v', '4000k', '-pix_fmt', 'yuv420p'];
+      return ['-c:v', 'h264_mf', '-b:v', '4000k', '-pix_fmt', 'nv12'];
     case 'libx264':
       return [
         '-c:v',
@@ -307,16 +304,78 @@ export class ProxyManager extends EventEmitter {
       return originalPath;
     }
     const proxy = this.readyProxies.get(assetId);
-    if (proxy && existsSync(proxy)) {
-      this.touchFileAccess(proxy);
-      return proxy;
+    if (proxy) {
+      if (existsSync(proxy)) {
+        this.touchFileAccess(proxy);
+        return proxy;
+      }
+      this.readyProxies.delete(assetId);
+      this.proxyToSource.delete(proxy);
     }
     return originalPath;
   }
 
   hasProxy(assetId: string): boolean {
     const p = this.readyProxies.get(assetId);
-    return Boolean(p && existsSync(p));
+    if (!p) return false;
+    if (existsSync(p)) return true;
+    this.readyProxies.delete(assetId);
+    this.proxyToSource.delete(p);
+    return false;
+  }
+
+  pruneOrphanState(validAssetIds?: ReadonlySet<string>): number {
+    let pruned = 0;
+    const queuedAssetIds = new Set(this.queue.map((q) => q.assetId));
+
+    for (const [assetId, proxyPath] of [...this.readyProxies.entries()]) {
+      const missingFile = !existsSync(proxyPath);
+      const invalidAsset =
+        validAssetIds !== undefined &&
+        !validAssetIds.has(assetId) &&
+        !this.activeAssetIds.has(assetId) &&
+        !queuedAssetIds.has(assetId);
+      if (missingFile || invalidAsset) {
+        this.readyProxies.delete(assetId);
+        this.proxyToSource.delete(proxyPath);
+        pruned += 1;
+      }
+    }
+
+    const liveProxyPaths = new Set(
+      [...this.readyProxies.values()].map((p) => path.resolve(p)),
+    );
+    for (const proxyPath of [...this.proxyToSource.keys()]) {
+      if (
+        !existsSync(proxyPath) ||
+        (validAssetIds !== undefined && !liveProxyPaths.has(path.resolve(proxyPath)))
+      ) {
+        this.proxyToSource.delete(proxyPath);
+        pruned += 1;
+      }
+    }
+
+    for (const [assetId, ev] of [...this.assetStatuses.entries()]) {
+      const invalidAsset =
+        validAssetIds !== undefined &&
+        !validAssetIds.has(assetId) &&
+        !this.activeAssetIds.has(assetId) &&
+        !queuedAssetIds.has(assetId);
+      const missingProxyFile = Boolean(ev.proxyPath && !existsSync(ev.proxyPath));
+      if (invalidAsset || missingProxyFile) {
+        this.assetStatuses.delete(assetId);
+        pruned += 1;
+      }
+    }
+
+    for (const assetId of [...this.activeAssetIds]) {
+      if (!this.activeTranscodes.has(assetId) && this.runningCount === 0) {
+        this.activeAssetIds.delete(assetId);
+        pruned += 1;
+      }
+    }
+
+    return pruned;
   }
 
   updatePlayhead(frame: number): void {
@@ -839,29 +898,53 @@ export class ProxyManager extends EventEmitter {
       : 'libx264';
     const hwDecodeCandidate: HwDecodeMethod =
       useHw && preferredEncoder !== 'libx264' ? (hwPolicy?.hwDecode?.[0] ?? 'none') : 'none';
+
+    const attempts: Array<{ encoder: string; hwDecode: HwDecodeMethod }> = [
+      { encoder: preferredEncoder, hwDecode: hwDecodeCandidate },
+    ];
+    if (preferredEncoder !== 'libx264') {
+      if (!this.hwEncoderOverride) {
+        if (hwDecodeCandidate !== 'none') {
+          attempts.push({ encoder: preferredEncoder, hwDecode: 'none' });
+        }
+        for (const avail of hwPolicy?.availableEncoders ?? []) {
+          if (avail.startsWith('h264_') && avail !== preferredEncoder && avail !== 'libx264') {
+            attempts.push({ encoder: avail, hwDecode: 'none' });
+          }
+        }
+      }
+      attempts.push({ encoder: 'libx264', hwDecode: 'none' });
+    }
     let encoderUsed = preferredEncoder;
 
     try {
-      try {
-        await runAttempt(preferredEncoder, hwDecodeCandidate);
-      } catch (hwErr) {
-        if (
-          preferredEncoder !== 'libx264' &&
-          !active.abortedByPause &&
-          !this.disposed &&
-          existsSync(job.srcPath)
-        ) {
+      let lastErr: unknown = null;
+      let succeeded = false;
+      for (let i = 0; i < attempts.length; i += 1) {
+        const attempt = attempts[i]!;
+        encoderUsed = attempt.encoder;
+        try {
+          await runAttempt(attempt.encoder, attempt.hwDecode);
+          succeeded = true;
+          break;
+        } catch (hwErr) {
+          lastErr = hwErr;
           await unlink(tmpPath).catch(() => {});
+          if (
+            active.abortedByPause ||
+            this.disposed ||
+            !existsSync(job.srcPath) ||
+            i === attempts.length - 1
+          ) {
+            throw hwErr;
+          }
           if (this.pausedByPlayback) {
             active.abortedByPause = true;
             throw new Error('Paused by playback activity');
           }
-          encoderUsed = 'libx264';
-          await runAttempt('libx264', 'none');
-        } else {
-          throw hwErr;
         }
       }
+      if (!succeeded && lastErr !== null) throw lastErr;
 
       if (!this.disposed && !active.abortedByPause) {
         await rename(tmpPath, job.proxyPath);
@@ -921,7 +1004,7 @@ export class ProxyManager extends EventEmitter {
         path: fullPath,
         bytes: info.size,
         lastAccessMs: Math.max(info.atimeMs, info.mtimeMs),
-        isTmp: isTmpFile(name),
+        isTmp: isOrphanTempFilename(name),
       });
     }
     return results;
@@ -1039,6 +1122,11 @@ export class ProxyManager extends EventEmitter {
             this.readyProxies.delete(assetId);
           }
         }
+        for (const [assetId, ev] of this.assetStatuses.entries()) {
+          if (ev.proxyPath && path.resolve(ev.proxyPath) === resolved) {
+            this.assetStatuses.delete(assetId);
+          }
+        }
       } catch {
         // already deleted or locked
       }
@@ -1098,6 +1186,7 @@ export class ProxyManager extends EventEmitter {
       }
     }
 
+    this.pruneOrphanState();
     return { removed, freedBytes };
   }
 
@@ -1122,15 +1211,10 @@ export class ProxyManager extends EventEmitter {
         clearTimeout(active.killTimer);
         active.killTimer = null;
       }
-      try {
-        if (active.proc && active.proc.exitCode === null && active.proc.signalCode === null) {
-          active.proc.kill('SIGKILL');
-        }
-      } catch {
-        // ignore
-      }
+      killProcessTree(active.proc);
     }
     this.activeTranscodes.clear();
+    this.activeAssetIds.clear();
     for (const tmpPath of this.activeTmpPaths) {
       void unlink(tmpPath).catch(() => {});
     }

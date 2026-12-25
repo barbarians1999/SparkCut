@@ -20,7 +20,7 @@ import type { ProjectDoc, TimelineDoc } from '../../core/types';
 import type { HwPolicy } from '../../platform/types';
 import { useT } from '../i18n/locale';
 import { formatShortcutForDisplay, useShortcuts, type ShortcutPreset } from '../shortcuts';
-import type { ProjectLockStatus, ReleaseUpdateInfo } from '../types';
+import type { ProjectLockStatus, ReleaseUpdateInfo, StaleSessionInfo } from '../types';
 import { formatAspectLabel } from '../utils/format';
 import { SkinPicker } from './SkinPicker';
 import { PillSelect } from './ui/PillSelect';
@@ -33,13 +33,6 @@ function formatFrameTimeLabel(frameMs?: number | null): string {
     return `${Math.min(frameMs / 1000, 99.9).toFixed(1)} s`;
   }
   return `${frameMs.toFixed(1)} ms`;
-}
-
-interface StaleSessionEntry {
-  sessionId: string;
-  projectId?: string;
-  owner?: string;
-  pid?: number;
 }
 
 interface TopBarProps {
@@ -109,7 +102,7 @@ export function TopBar({
   const undoKeyLabel = formatShortcutForDisplay(keymap.undo, isMacPlatform);
   const redoKeyLabel = formatShortcutForDisplay(keymap.redo, isMacPlatform);
   const versionKeyLabel = formatShortcutForDisplay(keymap.saveVersion, isMacPlatform);
-  const [staleSessions, setStaleSessions] = useState<StaleSessionEntry[]>([]);
+  const [staleSessions, setStaleSessions] = useState<StaleSessionInfo[]>([]);
   const [releasingStale, setReleasingStale] = useState(false);
   const [renamingProject, setRenamingProject] = useState(false);
   const [renameDraft, setRenameDraft] = useState(project.name);
@@ -127,15 +120,15 @@ export function TopBar({
   };
 
   const refreshStaleSessions = useCallback(async () => {
-    const api = window.zrjdApi as Record<string, any> | undefined;
+    const api = window.zrjdApi;
     if (typeof api?.listStaleEditSessions !== 'function') {
       setStaleSessions([]);
       return;
     }
     try {
-      const list = (await api.listStaleEditSessions(project.id)) as unknown;
+      const list = await api.listStaleEditSessions(project.id);
       if (Array.isArray(list)) {
-        setStaleSessions(list as StaleSessionEntry[]);
+        setStaleSessions(list);
       } else {
         setStaleSessions([]);
       }
@@ -149,7 +142,7 @@ export function TopBar({
     const timer = window.setInterval(() => {
       void refreshStaleSessions();
     }, 12_000);
-    const api = window.zrjdApi as Record<string, any> | undefined;
+    const api = window.zrjdApi;
     const unsub =
       typeof api?.onProjectCommitted === 'function'
         ? api.onProjectCommitted(() => {
@@ -164,7 +157,7 @@ export function TopBar({
 
   const handleForceReleaseStale = useCallback(async () => {
     if (releasingStale) return;
-    const api = window.zrjdApi as Record<string, any> | undefined;
+    const api = window.zrjdApi;
     setReleasingStale(true);
     try {
       if (typeof api?.forceReleaseStaleSessions === 'function') {

@@ -774,23 +774,39 @@ export class FontRegistry {
         import(/* @vite-ignore */ 'node:fs'),
         import(/* @vite-ignore */ 'node:path'),
       ]);
-      const dirs = getPlatformAdapter().getFontSearchDirs();
+      const envRoot = process.env.ZRJD_APP_ROOT?.trim();
+      const dirs = [
+        ...(envRoot
+          ? [pathMod.join(envRoot, 'assets', 'fonts'), pathMod.join(envRoot, 'public', 'fonts')]
+          : []),
+        ...getPlatformAdapter().getFontSearchDirs(),
+      ];
       const exts = new Map<string, SystemFontEntry['format']>([
         ['.ttf', 'truetype'],
         ['.otf', 'opentype'],
         ['.woff2', 'woff2'],
         ['.ttc', 'collection'],
       ]);
-      for (const dir of dirs) {
-        if (!fsMod.existsSync(dir)) continue;
-        let entries: Array<{ name: string; isFile(): boolean }> = [];
+      const seenDirs = new Set<string>();
+      const seenFiles = new Set<string>();
+      const walkFonts = (dir: string, depth: number) => {
+        if (depth > 3) return;
+        let entries: Array<{ name: string; isFile(): boolean; isDirectory(): boolean }> = [];
         try {
           entries = fsMod.readdirSync(dir, { withFileTypes: true });
         } catch {
-          continue;
+          return;
         }
         for (const entry of entries) {
+          const fullPath = pathMod.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            if (entry.name.toLowerCase() === 'files') continue;
+            walkFonts(fullPath, depth + 1);
+            continue;
+          }
           if (!entry.isFile()) continue;
+          if (seenFiles.has(fullPath)) continue;
+          seenFiles.add(fullPath);
           const ext = pathMod.extname(entry.name).toLowerCase();
           const format = exts.get(ext);
           if (!format) continue;
@@ -799,11 +815,17 @@ export class FontRegistry {
           const list = this.systemFonts.get(key) ?? [];
           list.push({
             family,
-            path: pathMod.join(dir, entry.name),
+            path: fullPath,
             format,
           });
           this.systemFonts.set(key, list);
         }
+      };
+      for (const rawDir of dirs) {
+        const dir = pathMod.resolve(rawDir);
+        if (seenDirs.has(dir) || !fsMod.existsSync(dir)) continue;
+        seenDirs.add(dir);
+        walkFonts(dir, 0);
       }
     } catch {
       // PlatformAdapter unavailable in sandboxed renderer without nodeIntegration

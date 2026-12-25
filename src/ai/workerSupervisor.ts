@@ -4,6 +4,11 @@ import { existsSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  createAbortError,
+  killProcessTree,
+  readEnvWithLegacy,
+} from '../platform/processUtils';
 
 export type LocalAiCapability =
   | 'asr'
@@ -163,6 +168,7 @@ export interface WorkerEntrypointResolution {
   command: string;
   args: string[];
   entryPath: string;
+  shell?: boolean;
 }
 
 const CAPABILITY_WORKER_MAP: Record<LocalAiCapability, AiWorkerName> = {
@@ -188,10 +194,8 @@ const HEARTBEAT_TIMEOUT_MS = 5_000;
 const DEFAULT_TASK_TIMEOUT_MS = 240_000;
 const READY_TIMEOUT_MS = 8_000;
 
-function createAbortError(message = '任务已取消'): Error {
-  const err = new Error(message);
-  err.name = 'AbortError';
-  return err;
+function isLocalAiDisabled(): boolean {
+  return readEnvWithLegacy('ZRJD2_DISABLE_LOCAL_AI', 'ZUOREN_DISABLE_LOCAL_AI') === '1';
 }
 
 function getTempWorkerRoot(workerName: AiWorkerName): string {
@@ -199,7 +203,9 @@ function getTempWorkerRoot(workerName: AiWorkerName): string {
 }
 
 export function resolveAiWorkerEntrypoint(workerName: AiWorkerName): WorkerEntrypointResolution {
-  const forceDev = process.env.ZRJD_AI_WORKER_DEV === '1';
+  const forceDev =
+    readEnvWithLegacy('ZRJD2_AI_WORKER_DEV', 'ZUOREN_AI_WORKER_DEV') === '1' ||
+    process.env.ZRJD_AI_WORKER_DEV === '1';
   const currentDir = import.meta.dirname ?? process.cwd();
   const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
 
@@ -254,6 +260,7 @@ export function resolveAiWorkerEntrypoint(workerName: AiWorkerName): WorkerEntry
     command: process.platform === 'win32' ? 'tsx.cmd' : 'tsx',
     args: [entryPath],
     entryPath,
+    ...(process.platform === 'win32' ? { shell: true } : {}),
   };
 }
 
@@ -300,28 +307,6 @@ interface WorkerRuntimeState {
   pendingPings: Map<string, PendingPing>;
   cachedProbes: Partial<Record<LocalAiCapability, CapabilityProbeInfo>>;
   activeTempDirs: Set<string>;
-}
-
-function killWorkerTree(proc: ChildProcess | null): void {
-  if (!proc) return;
-  try {
-    if (proc.exitCode === null && proc.signalCode === null && !proc.killed) {
-      proc.kill('SIGKILL');
-    }
-  } catch {
-    // ignore
-  }
-  if (process.platform === 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
-    try {
-      const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      killer.unref();
-    } catch {
-      // ignore
-    }
-  }
 }
 
 export class AiWorkerSupervisor {
@@ -374,12 +359,8 @@ export class AiWorkerSupervisor {
           clearTimeout(state.idleRespawnTimer);
           state.idleRespawnTimer = null;
         }
-        if (state.proc && state.proc.exitCode === null && !state.proc.killed) {
-          try {
-            state.proc.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
+        if (state.proc) {
+          killProcessTree(state.proc);
         }
       }
     });
@@ -450,7 +431,7 @@ export class AiWorkerSupervisor {
       };
     }
 
-    if (process.env.ZUOREN_DISABLE_LOCAL_AI === '1') {
+    if (isLocalAiDisabled()) {
       return {
         available: false,
         reason: UNAVAILABLE_MODEL_REASON,
@@ -502,7 +483,7 @@ export class AiWorkerSupervisor {
       'semanticWorker',
       'visionWorker',
     ];
-    if (process.env.ZUOREN_DISABLE_LOCAL_AI !== '1') {
+    if (!isLocalAiDisabled()) {
       await Promise.all(
         workerNames.map(async (w) => {
           const capsForWorker = WORKER_CAPABILITIES_MAP[w];
@@ -536,7 +517,7 @@ export class AiWorkerSupervisor {
             } satisfies CapabilityStatus,
           ] as const;
         }
-        if (process.env.ZUOREN_DISABLE_LOCAL_AI === '1') {
+        if (isLocalAiDisabled()) {
           return [
             cap,
             {
@@ -589,7 +570,7 @@ export class AiWorkerSupervisor {
     opts?: RunWorkerTaskOptions,
   ): Promise<T> {
     if (opts?.signal?.aborted) {
-      throw createAbortError();
+      throw createAbortError('任务已取消');
     }
 
     const state = this.states.get(workerName);
@@ -647,7 +628,7 @@ export class AiWorkerSupervisor {
     if (state.proc && state.proc.connected) {
       this.sendToWorker(state.proc, { kind: 'cancel', requestId });
     }
-    this.finishTask(state, task, createAbortError());
+    this.finishTask(state, task, createAbortError('任务已取消'));
     return true;
   }
 
@@ -665,7 +646,7 @@ export class AiWorkerSupervisor {
         durationSec: 0,
       };
     }
-    if (process.env.ZUOREN_DISABLE_LOCAL_AI === '1') {
+    if (isLocalAiDisabled()) {
       return {
         ok: false,
         available: false,
@@ -692,7 +673,7 @@ export class AiWorkerSupervisor {
         results: [],
       };
     }
-    if (process.env.ZUOREN_DISABLE_LOCAL_AI === '1') {
+    if (isLocalAiDisabled()) {
       return {
         ok: false,
         available: false,
@@ -715,7 +696,7 @@ export class AiWorkerSupervisor {
         fps: opts.fps ?? 30,
       };
     }
-    if (process.env.ZUOREN_DISABLE_LOCAL_AI === '1') {
+    if (isLocalAiDisabled()) {
       return {
         ok: false,
         available: false,
@@ -775,7 +756,7 @@ export class AiWorkerSupervisor {
           resolve();
         };
         const timer = setTimeout(() => {
-          killWorkerTree(proc);
+          killProcessTree(proc);
           try {
             proc.disconnect?.();
           } catch {
@@ -979,7 +960,7 @@ export class AiWorkerSupervisor {
           state.missedHeartbeats += 1;
           if (state.missedHeartbeats >= 2 && state.proc && state.proc.exitCode === null) {
             state.lastError = '心跳探活连续超时，自动重启工作进程';
-            killWorkerTree(state.proc);
+            killProcessTree(state.proc);
           }
         });
     }, HEARTBEAT_INTERVAL_MS);
@@ -1027,6 +1008,7 @@ export class AiWorkerSupervisor {
       const child = spawn(entry.command, entry.args, {
         env,
         windowsHide: true,
+        ...(entry.shell ? { shell: true } : {}),
         stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       });
 
@@ -1037,7 +1019,7 @@ export class AiWorkerSupervisor {
         if (state.proc === child && !state.ready) {
           const err = new Error(`${workerName} 启动就绪超时`);
           state.lastError = err.message;
-          killWorkerTree(child);
+          killProcessTree(child);
           state.readyPromise = null;
           reject(err);
         }
@@ -1189,7 +1171,7 @@ export class AiWorkerSupervisor {
     if (activeTasks.length > 0) {
       for (const task of activeTasks) {
         if (task.aborted) {
-          this.finishTask(state, task, createAbortError());
+          this.finishTask(state, task, createAbortError('任务已取消'));
         } else if (task.attempt < MAX_TASK_RESTARTS) {
           this.scheduleTaskRetry(state, task, new Error(errMsg));
         } else {

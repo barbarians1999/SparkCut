@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, existsSync, readdirSync } from 'node:fs';
 import { access, mkdir, readFile, stat, unlink } from 'node:fs/promises';
@@ -12,6 +12,11 @@ import { resolveFilterComplexFileFlag } from '../src/media/AudioMixPlanner';
 import { probeMedia } from '../src/media/ffprobe';
 import { DualModeVideoDecodePool } from '../src/media/VideoDecodePool';
 import { getPlatformAdapter } from '../src/platform/index';
+import {
+  execFileText,
+  isOrphanTempFilename,
+  killProcessTree,
+} from '../src/platform/processUtils';
 import type {
   ExportedFrameFileInfo,
   HeadlessExportJob,
@@ -52,50 +57,6 @@ function resolveAppDirs(): AppDirs {
     publicDir,
     preloadPath: path.join(electronDir, 'preload.cjs'),
   };
-}
-
-function execFileText(
-  bin: string,
-  args: string[],
-  timeoutMs = 30_000,
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      bin,
-      args,
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
-          reject(err);
-          return;
-        }
-        const exitCode =
-          typeof (err as { code?: unknown } | null)?.code === 'number'
-            ? (err as { code: number }).code
-            : err
-              ? 1
-              : 0;
-        resolve({
-          stdout: String(stdout ?? ''),
-          stderr: String(stderr ?? ''),
-          exitCode,
-        });
-      },
-    );
-  });
-}
-
-function killChild(child: ChildProcess | null): void {
-  if (!child || !child.pid) return;
-  if (process.platform === 'win32') {
-    execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
-  } else {
-    try {
-      child.kill('SIGKILL');
-    } catch {
-      // ignore
-    }
-  }
 }
 
 async function encodeRawRgbaToImageFile(
@@ -187,6 +148,7 @@ async function generateContactSheet(
         gridPath,
       ],
       30_000,
+      { rejectOnEnoent: true },
     );
     if (res.exitCode === 0 && existsSync(gridPath)) return gridPath;
   } catch {
@@ -406,8 +368,6 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
   });
 
   const dirs = resolveAppDirs();
-  const pipeToken = '';
-  const pipePort = 0;
   let activeSession: ActiveEncodeSession | null = null;
   let assetServer: LocalAssetServerHandle | null = null;
   let win: BrowserWindow | null = null;
@@ -429,12 +389,7 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
         continue;
       }
       for (const name of names) {
-        if (
-          name.startsWith('.tmp-') ||
-          name.startsWith('.grid-') ||
-          /\.tmp(?:-[^.]+)?\.[^.]+$/i.test(name) ||
-          /\.tmp$/i.test(name)
-        ) {
+        if (isOrphanTempFilename(name)) {
           await unlink(path.join(dir, name)).catch(() => {});
         }
       }
@@ -521,7 +476,7 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
     pixelFormat: 'rgba' | 'nv12' = 'rgba',
   ): Promise<{ encoderUsed: string; hwEncodeUsed: boolean }> => {
     if (activeSession?.ffmpegProc) {
-      killChild(activeSession.ffmpegProc);
+      killProcessTree(activeSession.ffmpegProc);
     }
 
     let resolveStreamFinished!: () => void;
@@ -637,7 +592,7 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
     try {
       await sess.streamFinishedPromise;
     } catch (err) {
-      killChild(sess.ffmpegProc);
+      killProcessTree(sess.ffmpegProc);
       const msg = err instanceof Error ? err.message : String(err);
       const isFatal = isFatalEnvironmentError(msg) || isFatalEnvironmentError(sess.ffmpegStderr);
       if (isFatal) {
@@ -826,7 +781,7 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
           }
           return fin.result;
         } catch (err) {
-          killChild(sess.ffmpegProc);
+          killProcessTree(sess.ffmpegProc);
           const isFatal =
             isFatalEnvironmentError(err) || isFatalEnvironmentError(sess.ffmpegStderr);
           if (isFatal) {
@@ -897,8 +852,6 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
       getHeadlessDescriptor: () => ({
         job,
         projectDoc,
-        pipePort,
-        pipeToken,
       }),
     });
 
@@ -925,8 +878,6 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
       projectDoc,
       decodeBaseUrl: assetServer!.baseUrl,
       decodeToken: assetServer!.token,
-      pipePort,
-      pipeToken,
       importedFonts,
     }));
 
@@ -1143,7 +1094,7 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
         isFatalEnvironmentError(browserErr) ||
         (sessRef && isFatalEnvironmentError(sessRef.ffmpegStderr))
       ) {
-        if (sessRef?.ffmpegProc) killChild(sessRef.ffmpegProc);
+        if (sessRef?.ffmpegProc) killProcessTree(sessRef.ffmpegProc);
         await cleanupPartialOutputs();
         const msg = browserErr instanceof Error ? browserErr.message : String(browserErr);
         const failResult: HeadlessExportResult = {
@@ -1202,7 +1153,7 @@ export async function runHeadlessExportMode(jobPath: string): Promise<number> {
   } finally {
     const sessCleanup = activeSession as ActiveEncodeSession | null;
     if (sessCleanup?.ffmpegProc) {
-      killChild(sessCleanup.ffmpegProc);
+      killProcessTree(sessCleanup.ffmpegProc);
     }
     if (win && !win.isDestroyed()) {
       win.destroy();

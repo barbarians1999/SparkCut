@@ -212,6 +212,12 @@ export interface VerifyExportResult {
   cutBoundaryTimesSec?: number[];
 }
 
+export interface ProxyStatsResponse extends ProxyCacheStats {
+  audioCache?: { count: number; bytes: number; maxBytes: number };
+  timeline?: { count?: number; bytes?: number };
+  proxy?: ProxyCacheStats['proxies'];
+}
+
 export interface ZrjdApi {
   platform: PlatformKind;
   getRuntimeConfig: () => Promise<RuntimeConfig>;
@@ -241,9 +247,26 @@ export interface ZrjdApi {
   importFilesDialog: (
     projectId: string,
     opts?: { allowMultiple?: boolean; filters?: Array<{ name: string; extensions: string[] }> },
-  ) => Promise<Record<string, unknown>>;
-  importFolderDialog: (projectId: string) => Promise<Record<string, unknown>>;
-  importAssetPaths?: (projectId: string, paths: string[]) => Promise<Record<string, unknown>>;
+  ) => Promise<{
+    ok?: boolean;
+    canceled?: boolean;
+    imported?: unknown[];
+    importedCount?: number;
+    [key: string]: unknown;
+  }>;
+  importFolderDialog: (projectId: string) => Promise<{
+    ok?: boolean;
+    canceled?: boolean;
+    imported?: unknown[];
+    importedCount?: number;
+    [key: string]: unknown;
+  }>;
+  importAssetPaths?: (projectId: string, paths: string[]) => Promise<{
+    ok?: boolean;
+    imported?: unknown[];
+    skippedCount?: number;
+    [key: string]: unknown;
+  }>;
   getPathForFile?: (file: File) => string;
   saveExportDialog: (
     defaultName: string,
@@ -271,7 +294,7 @@ export interface ZrjdApi {
   // Phase 3 App Settings, Proxy & Cache Management
   getAppSettings: () => Promise<AppSettings>;
   updateAppSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
-  getProxyStats: () => Promise<ProxyCacheStats>;
+  getProxyStats: () => Promise<ProxyStatsResponse>;
   setPlaybackBusy: (busy: boolean) => Promise<{ ok: boolean }>;
   requestProxy: (
     assetId: string,
@@ -284,7 +307,7 @@ export interface ZrjdApi {
     opts?: boolean | { force?: boolean; priorityFrame?: number },
   ) => Promise<ProxyUpdateEvent>;
   cleanupCaches: (
-    scope?: CacheCleanupScope | 'non-active' | 'all-proxies' | 'thumbnails',
+    scope?: CacheCleanupScope | 'non-active' | 'all-proxies' | 'thumbnails' | 'audio-cache',
   ) => Promise<CacheCleanupResult>;
   onProxyUpdated: (callback: (event: ProxyUpdateEvent) => void) => () => void;
 
@@ -434,8 +457,6 @@ export interface HeadlessJobInitPayload {
   projectDoc: ProjectDoc;
   decodeBaseUrl: string;
   decodeToken: string;
-  pipePort: number;
-  pipeToken: string;
   importedFonts?: ImportedFontRecord[];
 }
 
@@ -450,7 +471,6 @@ export interface ZrjdExportBridge {
     encoderUsed: string;
     hwEncodeUsed: boolean;
   }>;
-  connectStream: (port: number, token: string) => Promise<void>;
   writeRawFrame: (frameIndex: number, rgba: Uint8Array) => Promise<void>;
   finishStream: (opts?: {
     renderBackend?: 'webgl2' | 'cpu-fallback';

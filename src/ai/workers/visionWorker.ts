@@ -1,6 +1,15 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { clamp, clamp01 } from '../../core/math';
 import { probeMedia } from '../../media/ffprobe';
+import {
+  DEFAULT_MIN_CLIP_SEC,
+  normalizeSceneCuts,
+  parseScdetOutput,
+  parseSelectMetadataOutput,
+  resolveSceneThresholds,
+  type RawSceneCandidate,
+} from '../../media/visionCore';
 import { getPlatformAdapter } from '../../platform/index';
 import type {
   CapabilityProbeInfo,
@@ -8,15 +17,18 @@ import type {
   MainToWorkerMessage,
   ObjectTrackingResult,
   TrackedFrameBox,
-  WorkerToMainMessage,
 } from '../workerSupervisor';
+import {
+  createWorkerAbortError,
+  isLocalAiDisabled,
+  killWorkerProcessTree,
+  readWorkerEnv,
+  registerWorkerLifecycle,
+  resolveFfmpegSafe,
+  sendWorkerMsg,
+  UNAVAILABLE_MODEL_REASON,
+} from './workerRuntime';
 
-const UNAVAILABLE_MODEL_REASON =
-  '本地模型未安装，该增强功能不可用，不影响剪辑与导出';
-
-const DEFAULT_THRESHOLD_01 = 0.3;
-const DEFAULT_MIN_CLIP_SEC = 0.75;
-const DEFAULT_MAX_CUTS = 200;
 const SCENE_TIMEOUT_MS = 240_000;
 const TRACK_GRID_W = 160;
 const TRACK_GRID_H = 90;
@@ -28,57 +40,10 @@ interface ActiveJob {
 
 const activeJobs = new Map<string, ActiveJob>();
 
-function sendMsg(msg: WorkerToMainMessage): void {
-  if (typeof process.send === 'function') {
-    process.send(msg);
-  }
-}
-
-function createAbortError(message = '视觉分析已取消'): Error {
-  const err = new Error(message);
-  err.name = 'AbortError';
-  return err;
-}
-
-function killProc(proc: ChildProcess | null): void {
-  if (!proc) return;
-  try {
-    if (proc.exitCode === null && proc.signalCode === null && !proc.killed) {
-      proc.kill('SIGKILL');
-    }
-  } catch {
-    // ignore
-  }
-  if (process.platform === 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
-    try {
-      const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      killer.unref();
-    } catch {
-      // ignore
-    }
-  }
-}
-
-async function resolveFfmpegSafe(customPath?: string): Promise<string | null> {
-  const override = customPath?.trim() || process.env.ZUOREN_FFMPEG_PATH?.trim();
-  if (override) {
-    return existsSync(override) ? override : null;
-  }
-  try {
-    const found = await getPlatformAdapter().findFfmpeg();
-    return found && existsSync(found) ? found : found || null;
-  } catch {
-    return null;
-  }
-}
-
 async function probeCapabilities(): Promise<
   Partial<Record<LocalAiCapability, CapabilityProbeInfo>>
 > {
-  if (process.env.ZUOREN_DISABLE_LOCAL_AI === '1') {
+  if (isLocalAiDisabled()) {
     return {
       scene: { available: false, reason: UNAVAILABLE_MODEL_REASON },
       tracking: { available: false, reason: UNAVAILABLE_MODEL_REASON },
@@ -93,8 +58,12 @@ async function probeCapabilities(): Promise<
     };
   }
 
-  const trackingModelOverride = process.env.ZUOREN_TRACKING_MODEL?.trim();
-  const trackingModelRequired = process.env.ZUOREN_TRACKING_REQUIRE_MODEL === '1';
+  const trackingModelOverride = readWorkerEnv(
+    'ZRJD2_TRACKING_MODEL',
+    'ZUOREN_TRACKING_MODEL',
+  );
+  const trackingModelRequired =
+    readWorkerEnv('ZRJD2_TRACKING_REQUIRE_MODEL', 'ZUOREN_TRACKING_REQUIRE_MODEL') === '1';
   const trackingMissing =
     (trackingModelOverride && !existsSync(trackingModelOverride)) ||
     (trackingModelRequired && !trackingModelOverride);
@@ -109,126 +78,6 @@ async function probeCapabilities(): Promise<
 
 // ── Scene Detection ──────────────────────────────────────────────────────────
 
-interface RawSceneCandidate {
-  timeMs: number;
-  score: number;
-}
-
-interface SceneCutItem {
-  timeMs: number;
-  frame: number;
-  score: number;
-  kind: 'cut' | 'transition';
-}
-
-function resolveThresholds(rawThreshold?: number): {
-  scdetThreshold: number;
-  selectThreshold: number;
-} {
-  const n = Number(rawThreshold);
-  if (!Number.isFinite(n) || n <= 0) {
-    return { scdetThreshold: 12, selectThreshold: DEFAULT_THRESHOLD_01 };
-  }
-  if (n <= 1) {
-    const clamped01 = Math.max(0.05, Math.min(0.95, n));
-    return {
-      scdetThreshold: Math.round(clamped01 * 40 * 10) / 10,
-      selectThreshold: clamped01,
-    };
-  }
-  const clampedScdet = Math.max(2, Math.min(80, n));
-  return {
-    scdetThreshold: clampedScdet,
-    selectThreshold: Math.max(0.05, Math.min(0.95, clampedScdet / 40)),
-  };
-}
-
-function parseScdetOutput(text: string, offsetMs = 0): RawSceneCandidate[] {
-  const candidates: RawSceneCandidate[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const scoreMatch = /lavfi\.scd\.score:\s*([-+\d.eE]+)/i.exec(line);
-    const timeMatch = /lavfi\.scd\.time:\s*([-+\d.eE]+)/i.exec(line);
-    if (!timeMatch) continue;
-    const sec = Number(timeMatch[1]);
-    if (!Number.isFinite(sec) || sec < 0) continue;
-    const score = scoreMatch ? Number(scoreMatch[1]) : 15;
-    candidates.push({
-      timeMs: Math.round(sec * 1000) + offsetMs,
-      score: Number.isFinite(score) ? score : 15,
-    });
-  }
-  return candidates;
-}
-
-function parseSelectMetadataOutput(text: string, offsetMs = 0): RawSceneCandidate[] {
-  const candidates: RawSceneCandidate[] = [];
-  let pendingTimeMs: number | null = null;
-  for (const line of text.split(/\r?\n/)) {
-    const timeMatch = /\bpts_time:([-+\d.eE]+)/.exec(line);
-    if (timeMatch) {
-      const sec = Number(timeMatch[1]);
-      pendingTimeMs = Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) + offsetMs : null;
-      continue;
-    }
-    const scoreMatch = /\blavfi\.scene_score=([-+\d.eE]+)/.exec(line);
-    if (scoreMatch && pendingTimeMs !== null) {
-      const score = Number(scoreMatch[1]);
-      if (Number.isFinite(score)) {
-        candidates.push({ timeMs: pendingTimeMs, score });
-      }
-      pendingTimeMs = null;
-    }
-  }
-  return candidates;
-}
-
-function normalizeSceneCuts(
-  raw: readonly RawSceneCandidate[],
-  opts: {
-    startMs: number;
-    endMs: number;
-    minClipSec: number;
-    fps: number;
-    maxCuts?: number;
-    scoreCutoff?: number;
-    hardCutThreshold?: number;
-  },
-): SceneCutItem[] {
-  const minGapMs = Math.max(100, Math.round(opts.minClipSec * 1000));
-  const maxCuts = Math.max(1, Math.min(500, Math.round(opts.maxCuts ?? DEFAULT_MAX_CUTS)));
-  const scoreCutoff = opts.scoreCutoff ?? 0;
-  const hardCutThreshold = opts.hardCutThreshold ?? 15;
-
-  const filtered = raw
-    .filter(
-      (c) =>
-        Number.isFinite(c.timeMs) &&
-        Number.isFinite(c.score) &&
-        c.score >= scoreCutoff &&
-        c.timeMs >= opts.startMs + minGapMs &&
-        c.timeMs <= opts.endMs - minGapMs,
-    )
-    .map((c) => ({ timeMs: Math.round(c.timeMs), score: c.score }))
-    .sort((a, b) => a.timeMs - b.timeMs || b.score - a.score);
-
-  const merged: RawSceneCandidate[] = [];
-  for (const cand of filtered) {
-    const prev = merged[merged.length - 1];
-    if (!prev || cand.timeMs - prev.timeMs >= minGapMs) {
-      merged.push(cand);
-    } else if (cand.score > prev.score) {
-      merged[merged.length - 1] = cand;
-    }
-  }
-
-  return merged.slice(0, maxCuts).map((cand) => ({
-    timeMs: cand.timeMs,
-    frame: Math.max(0, Math.round((cand.timeMs / 1000) * opts.fps)),
-    score: Math.round(cand.score * 1000) / 1000,
-    kind: cand.score >= hardCutThreshold ? 'cut' : 'transition',
-  }));
-}
-
 function runFfmpegSceneFilter(
   ffmpegPath: string,
   srcPath: string,
@@ -242,7 +91,7 @@ function runFfmpegSceneFilter(
 ): Promise<{ output: string; exitCode: number }> {
   return new Promise((resolve, reject) => {
     if (job.abortController.signal.aborted) {
-      reject(createAbortError('镜头切点检测已取消'));
+      reject(createWorkerAbortError('镜头切点检测已取消'));
       return;
     }
     const args: string[] = ['-nostdin', '-hide_banner', '-loglevel', 'info'];
@@ -262,12 +111,12 @@ function runFfmpegSceneFilter(
     let settled = false;
     let timedOut = false;
 
-    const onAbort = () => killProc(proc);
+    const onAbort = () => killWorkerProcessTree(proc);
     job.abortController.signal.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killProc(proc);
+      killWorkerProcessTree(proc);
     }, SCENE_TIMEOUT_MS);
 
     const onData = (chunk: Buffer) => {
@@ -304,7 +153,7 @@ function runFfmpegSceneFilter(
       clearTimeout(timer);
       job.abortController.signal.removeEventListener('abort', onAbort);
       if (job.abortController.signal.aborted) {
-        reject(createAbortError('镜头切点检测已取消'));
+        reject(createWorkerAbortError('镜头切点检测已取消'));
         return;
       }
       if (timedOut) {
@@ -358,11 +207,13 @@ async function runDetectScenes(requestId: string, options: Record<string, unknow
     };
   }
 
-  const ffmpegPath =
-    typeof options.ffmpegPath === 'string' && options.ffmpegPath
-      ? options.ffmpegPath
-      : await adapter.findFfmpeg();
-  const { scdetThreshold, selectThreshold } = resolveThresholds(
+  const ffmpegPath = await resolveFfmpegSafe(
+    typeof options.ffmpegPath === 'string' ? options.ffmpegPath : undefined,
+  );
+  if (!ffmpegPath) {
+    throw new Error('找不到 FFmpeg 可执行文件');
+  }
+  const { scdetThreshold, selectThreshold } = resolveSceneThresholds(
     typeof options.threshold === 'number' ? options.threshold : undefined,
   );
   const offsetMs = Math.round(startSec * 1000);
@@ -371,7 +222,7 @@ async function runDetectScenes(requestId: string, options: Record<string, unknow
   activeJobs.set(requestId, job);
 
   const onProgress = (pct: number) => {
-    sendMsg({ kind: 'progress', requestId, event: pct });
+    sendWorkerMsg({ kind: 'progress', requestId, event: pct });
   };
 
   try {
@@ -450,7 +301,7 @@ function decodeGrayFrames(
 ): Promise<Uint8Array[]> {
   return new Promise((resolve, reject) => {
     if (job.abortController.signal.aborted) {
-      reject(createAbortError('目标追踪已取消'));
+      reject(createWorkerAbortError('目标追踪已取消'));
       return;
     }
 
@@ -494,12 +345,12 @@ function decodeGrayFrames(
     let settled = false;
     let timedOut = false;
 
-    const onAbort = () => killProc(proc);
+    const onAbort = () => killWorkerProcessTree(proc);
     job.abortController.signal.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killProc(proc);
+      killWorkerProcessTree(proc);
     }, SCENE_TIMEOUT_MS);
 
     proc.stdout?.on('data', (c: Buffer) => {
@@ -525,7 +376,7 @@ function decodeGrayFrames(
       clearTimeout(timer);
       job.abortController.signal.removeEventListener('abort', onAbort);
       if (job.abortController.signal.aborted) {
-        reject(createAbortError('目标追踪已取消'));
+        reject(createWorkerAbortError('目标追踪已取消'));
         return;
       }
       if (timedOut) {
@@ -614,7 +465,7 @@ async function runTrackObject(
   const caps = await probeCapabilities();
   const requestedFps =
     typeof options.fps === 'number' && Number.isFinite(options.fps) && options.fps > 0
-      ? Math.min(30, Math.max(1, options.fps))
+      ? clamp(options.fps, 1, 30)
       : 15;
 
   if (!caps.tracking?.available) {
@@ -647,10 +498,10 @@ async function runTrackObject(
   }
 
   const rawBox = (options.initialBox ?? {}) as Record<string, unknown>;
-  const boxX = Math.max(0, Math.min(0.95, Number(rawBox.x ?? 0.25)));
-  const boxY = Math.max(0, Math.min(0.95, Number(rawBox.y ?? 0.25)));
-  const boxW = Math.max(0.05, Math.min(1 - boxX, Number(rawBox.width ?? 0.25)));
-  const boxH = Math.max(0.05, Math.min(1 - boxY, Number(rawBox.height ?? 0.25)));
+  const boxX = clamp(Number(rawBox.x ?? 0.25), 0, 0.95);
+  const boxY = clamp(Number(rawBox.y ?? 0.25), 0, 0.95);
+  const boxW = clamp(Number(rawBox.width ?? 0.25), 0.05, 1 - boxX);
+  const boxH = clamp(Number(rawBox.height ?? 0.25), 0.05, 1 - boxY);
 
   const startSec =
     typeof options.startSec === 'number' && Number.isFinite(options.startSec) && options.startSec > 0
@@ -660,9 +511,10 @@ async function runTrackObject(
     typeof options.endSec === 'number' && Number.isFinite(options.endSec) && options.endSec > startSec
       ? options.endSec
       : undefined;
-  const maxFrames = Math.max(
+  const maxFrames = clamp(
+    Math.round(typeof options.maxFrames === 'number' ? options.maxFrames : 300),
     1,
-    Math.min(600, Math.round(typeof options.maxFrames === 'number' ? options.maxFrames : 300)),
+    600,
   );
 
   const job: ActiveJob = { abortController: new AbortController(), proc: null };
@@ -735,12 +587,12 @@ async function runTrackObject(
         y: Math.round((curY / TRACK_GRID_H) * 10000) / 10000,
         width: Math.round((pw / TRACK_GRID_W) * 10000) / 10000,
         height: Math.round((ph / TRACK_GRID_H) * 10000) / 10000,
-        confidence: Math.round(Math.max(0, Math.min(1, bestScore)) * 1000) / 1000,
+        confidence: Math.round(clamp01(bestScore) * 1000) / 1000,
       });
       if ((f + 1) % 8 === 0) {
         await new Promise<void>((r) => setImmediate(r));
         if (job.abortController.signal.aborted) {
-          throw createAbortError('目标追踪已取消');
+          throw createWorkerAbortError('目标追踪已取消');
         }
       }
     }
@@ -776,8 +628,8 @@ async function handleRun(
 
 function shutdownWorker(): void {
   for (const job of activeJobs.values()) {
-    job.abortController.abort(createAbortError());
-    killProc(job.proc);
+    job.abortController.abort(createWorkerAbortError('视觉分析已取消'));
+    killWorkerProcessTree(job.proc);
   }
   activeJobs.clear();
   process.exit(0);
@@ -789,7 +641,7 @@ process.on('message', (raw: unknown) => {
 
   if (msg.kind === 'ping') {
     void probeCapabilities().then((capabilities) => {
-      sendMsg({ kind: 'pong', id: msg.id, capabilities });
+      sendWorkerMsg({ kind: 'pong', id: msg.id, capabilities });
     });
     return;
   }
@@ -797,8 +649,8 @@ process.on('message', (raw: unknown) => {
   if (msg.kind === 'cancel') {
     const job = activeJobs.get(msg.requestId);
     if (job) {
-      job.abortController.abort(createAbortError());
-      killProc(job.proc);
+      job.abortController.abort(createWorkerAbortError('视觉分析已取消'));
+      killWorkerProcessTree(job.proc);
     }
     return;
   }
@@ -811,10 +663,10 @@ process.on('message', (raw: unknown) => {
   if (msg.kind === 'run') {
     void handleRun(msg.requestId, msg.action, msg.payload)
       .then((data) => {
-        sendMsg({ kind: 'result', requestId: msg.requestId, ok: true, data });
+        sendWorkerMsg({ kind: 'result', requestId: msg.requestId, ok: true, data });
       })
       .catch((err) => {
-        sendMsg({
+        sendWorkerMsg({
           kind: 'result',
           requestId: msg.requestId,
           ok: false,
@@ -827,9 +679,8 @@ process.on('message', (raw: unknown) => {
   }
 });
 
-process.on('SIGTERM', shutdownWorker);
-process.on('SIGINT', shutdownWorker);
+registerWorkerLifecycle(shutdownWorker);
 
 void probeCapabilities().then((capabilities) => {
-  sendMsg({ kind: 'ready', pid: process.pid, capabilities });
+  sendWorkerMsg({ kind: 'ready', pid: process.pid, capabilities });
 });

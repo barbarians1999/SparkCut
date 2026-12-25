@@ -1218,7 +1218,11 @@ export function PreviewTransformOverlay({
     }
 
     let startTextBox: GestureState['startTextBox'];
-    if (mode === 'scale' && targetGeom.item.kind === 'text') {
+    if (
+      mode === 'scale' &&
+      targetGeom.item.kind === 'text' &&
+      targetGeom.item.props?.writingMode !== 'vertical-rl'
+    ) {
       const style = resolveTextStyle(targetGeom.item.props ?? {});
       const dw = targetGeom.item.width && targetGeom.item.width > 0 ? targetGeom.item.width : 1920;
       const dh = targetGeom.item.height && targetGeom.item.height > 0 ? targetGeom.item.height : 1080;
@@ -1495,47 +1499,51 @@ export function PreviewTransformOverlay({
       {/* Scale / Text-Box Width Grips & Top Rotation Handle (Transform Mode) */}
       {selectedGeom && rotateHandle && !cropMode && !disabled && !hasActiveSubTarget && (
         <>
-          {(selectedGeom.item.kind === 'text' ? CAPTION_HANDLE_KEYS : HANDLE_KEYS).map((key) => {
-            const pt = selectedGeom.handles[key];
-            const isTextItem = selectedGeom.item.kind === 'text';
-            const isCorner = key.length === 2;
-            const scaleFactor = Math.min(1.6, Math.max(0.75, handleInvScale));
-            const width = (isTextItem ? (isCorner ? 10 : 6) : isCorner ? 10 : 8) * scaleFactor;
-            const height = (isTextItem ? (isCorner ? 10 : 18) : isCorner ? 10 : 8) * scaleFactor;
-            return (
-              <button
-                key={key}
-                type="button"
-                data-preview-handle={key}
-                aria-label={
-                  isTextItem
-                    ? tt('文本框宽度控制点 {handle}', 'Text box width handle {handle}', { handle: key })
-                    : tt('缩放控制点 {handle}', 'Resize handle {handle}', { handle: key })
-                }
-                title={
-                  isTextItem
-                    ? tt(
-                        '拖动调整文本框宽度（自动换行，不改变字号）',
-                        'Drag to resize text box width (reflows text without scaling font)',
-                      )
-                    : undefined
-                }
-                style={{
-                  position: 'absolute',
-                  ...pct(pt),
-                  width,
-                  height,
-                  transform: 'translate(-50%, -50%)',
-                  padding: 0,
-                  borderRadius: isCorner ? 2 : 999,
-                  background: '#ffffff',
-                  border: '1.5px solid var(--cc-accent, #3b9eff)',
-                  boxShadow: '0 1px 3px rgba(0,0,0,0.55)',
-                  cursor: isTextItem ? 'ew-resize' : HANDLE_CURSORS[key],
-                }}
-              />
-            );
-          })}
+          {(() => {
+            const isTextItem =
+              selectedGeom.item.kind === 'text' &&
+              selectedGeom.item.props?.writingMode !== 'vertical-rl';
+            return (isTextItem ? CAPTION_HANDLE_KEYS : HANDLE_KEYS).map((key) => {
+              const pt = selectedGeom.handles[key];
+              const isCorner = key.length === 2;
+              const scaleFactor = Math.min(1.6, Math.max(0.75, handleInvScale));
+              const width = (isTextItem ? (isCorner ? 10 : 6) : isCorner ? 10 : 8) * scaleFactor;
+              const height = (isTextItem ? (isCorner ? 10 : 18) : isCorner ? 10 : 8) * scaleFactor;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  data-preview-handle={key}
+                  aria-label={
+                    isTextItem
+                      ? tt('文本框宽度控制点 {handle}', 'Text box width handle {handle}', { handle: key })
+                      : tt('缩放控制点 {handle}', 'Resize handle {handle}', { handle: key })
+                  }
+                  title={
+                    isTextItem
+                      ? tt(
+                          '拖动调整文本框宽度（自动换行，不改变字号）',
+                          'Drag to resize text box width (reflows text without scaling font)',
+                        )
+                      : undefined
+                  }
+                  style={{
+                    position: 'absolute',
+                    ...pct(pt),
+                    width,
+                    height,
+                    transform: 'translate(-50%, -50%)',
+                    padding: 0,
+                    borderRadius: isCorner ? 2 : 999,
+                    background: '#ffffff',
+                    border: '1.5px solid var(--cc-accent, #3b9eff)',
+                    boxShadow: '0 1px 3px rgba(0,0,0,0.55)',
+                    cursor: isTextItem ? 'ew-resize' : HANDLE_CURSORS[key],
+                  }}
+                />
+              );
+            });
+          })()}
 
           <button
             type="button"

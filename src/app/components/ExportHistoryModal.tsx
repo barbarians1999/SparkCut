@@ -4,6 +4,7 @@ import type { ExportJobRecord } from '../../server/HeadlessExportRunner';
 import { useT } from '../i18n/locale';
 import { formatExportFallbackReason } from '../utils/fallbackCopy';
 import { formatBytes, formatShortTime } from '../utils/format';
+import { ModalShell } from './ui/ModalShell';
 
 export interface ExportHistoryModalProps {
   open: boolean;
@@ -45,18 +46,6 @@ export function ExportHistoryModal({ open, projectId, onClose }: ExportHistoryMo
     if (!open) return;
     void loadHistory();
   }, [open, loadHistory]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -116,18 +105,13 @@ export function ExportHistoryModal({ open, projectId, onClose }: ExportHistoryMo
   };
 
   return (
-    <div
-      className="zrjd-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={tt('导出历史记录', 'Export History')}
-      onClick={onClose}
+    <ModalShell
+      open={open}
+      ariaLabel={tt('导出历史记录', 'Export History')}
+      onClose={onClose}
+      modalClassName="zrjd-modal-lg"
+      modalStyle={{ width: 'min(640px, 94vw)' }}
     >
-      <div
-        className="zrjd-modal zrjd-modal-lg"
-        style={{ width: 'min(640px, 94vw)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="zrjd-modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <History size={16} color="var(--accent)" />
@@ -314,7 +298,6 @@ export function ExportHistoryModal({ open, projectId, onClose }: ExportHistoryMo
             {tt('关闭', 'Close')}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

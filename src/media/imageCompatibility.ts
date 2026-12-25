@@ -5,9 +5,9 @@ import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/
 import path from 'node:path';
 import {
   FFMPEG_PRIVACY_STRIP_ARGS,
-  resolveRebuildableCacheRoot,
   type ImageCompatibilityResult,
 } from '../core/contracts';
+import { resolveRebuildableCacheRoot } from '../core/paths';
 import { getPlatformAdapter, probeHwPolicy } from '../platform/index';
 
 const EXPECTED_FORMAT_BY_EXT: Record<string, string> = {

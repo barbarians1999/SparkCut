@@ -496,7 +496,7 @@ export async function checkForReleaseUpdate(
     const candidates =
       platform === 'linux' && metadataFile === 'latest-linux-arm64.yml'
         ? [metadataFile, 'latest-linux.yml']
-        : platform === 'darwin'
+        : platform === 'darwin' && arch === 'arm64'
           ? [metadataFile, 'latest-arm64-mac.yml']
           : [metadataFile];
 
@@ -959,18 +959,46 @@ export function validateMacInstallTarget(
   return { ok: true, appBundlePath };
 }
 
-async function runExecFile(command: string, args: readonly string[]): Promise<void> {
+async function runExecFile(
+  command: string,
+  args: readonly string[],
+  timeoutMs = 120_000,
+): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
     let stderr = '';
+    let timedOut = false;
+    let settled = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }, timeoutMs);
+    timer.unref?.();
     child.stderr?.setEncoding('utf8');
     child.stderr?.on('data', (chunk: string) => {
       if (stderr.length < 1500) stderr += chunk;
     });
-    child.once('error', reject);
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
     child.once('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`${command} exited with code ${code ?? 'unknown'}: ${stderr.trim()}`));
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (timedOut) {
+        reject(new Error(`${command} timed out after ${timeoutMs}ms`));
+      } else if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`${command} exited with code ${code ?? 'unknown'}: ${stderr.trim()}`));
+      }
     });
   });
 }
@@ -1196,7 +1224,7 @@ export async function stageAndApplyUpdate(
     const logFile = join(workDir, 'apply-update.log');
     const scriptPath = join(workDir, 'apply-win-update.ps1');
     await mkdir(workDir, { recursive: true });
-    writeFileSync(scriptPath, buildWindowsUpdateScript(), { encoding: 'utf8' });
+    writeFileSync(scriptPath, `\uFEFF${buildWindowsUpdateScript()}`, { encoding: 'utf8' });
     spawnDetached({
       command: windowsPowerShellPath(),
       args: [

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Clock, History, RotateCcw, Save, Trash2, X } from 'lucide-react';
 import { useT } from '../i18n/locale';
+import { ModalShell } from './ui/ModalShell';
 
 export interface VersionSnapshotSummary {
   id: string;
@@ -78,19 +79,6 @@ export function VersionHistoryModal({
     void loadVersions();
   }, [open, loadVersions]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   const handleSave = async () => {
@@ -160,18 +148,12 @@ export function VersionHistoryModal({
   };
 
   return (
-    <div
-      className="zrjd-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={tt('历史版本快照', 'Version History')}
-      onClick={onClose}
+    <ModalShell
+      open={open}
+      ariaLabel={tt('历史版本快照', 'Version History')}
+      onClose={onClose}
+      modalStyle={{ width: 'min(520px, 94vw)' }}
     >
-      <div
-        className="zrjd-modal"
-        style={{ width: 'min(520px, 94vw)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="zrjd-modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <History size={16} color="var(--cc-accent, #3b9eff)" />
@@ -394,7 +376,6 @@ export function VersionHistoryModal({
             {tt('关闭', 'Close')}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -22,6 +22,7 @@ import type { HwPolicy } from '../../platform/types';
 import { useT } from '../i18n/locale';
 import type { ReleaseUpdateInfo, RuntimeConfig } from '../types';
 import { SegmentedTabsContainer, SlideTabPanel } from './ui/SegmentedTabs';
+import { ModalShell } from './ui/ModalShell';
 
 interface ProjectDashboardProps {
   projects: ProjectSummary[];
@@ -88,33 +89,6 @@ export function ProjectDashboard({
     if (!trimmed || trimmed === proj.name || !onRenameProject) return;
     await onRenameProject(proj.id, trimmed);
   };
-
-  useEffect(() => {
-    if (!showCreate) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape' && !creating) {
-        e.preventDefault();
-        e.stopPropagation();
-        setShowCreate(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [showCreate, creating]);
-
-  useEffect(() => {
-    if (!pendingDelete) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !deletingProject) {
-        e.preventDefault();
-        e.stopPropagation();
-        setPendingDelete(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [pendingDelete, deletingProject]);
 
   const defaultProjectName = tt('未命名视频作品', 'Untitled Video');
 
@@ -481,8 +455,12 @@ export function ProjectDashboard({
       </main>
 
       {showCreate && (
-        <div className="zrjd-modal-backdrop" onClick={() => setShowCreate(false)}>
-          <div className="zrjd-modal" onClick={(e) => e.stopPropagation()}>
+        <ModalShell
+          ariaLabel={tt('新建视频作品', 'New Video Project')}
+          onClose={() => setShowCreate(false)}
+          closeOnBackdrop={!creating}
+          escapeDisabled={creating}
+        >
             <div className="zrjd-modal-header">
               <h3>{tt('新建视频作品', 'New Video Project')}</h3>
               <button
@@ -558,26 +536,25 @@ export function ProjectDashboard({
                 {creating ? tt('创建中...', 'Creating...') : tt('创建并打开', 'Create & Open')}
               </button>
             </div>
-          </div>
-        </div>
+        </ModalShell>
       )}
 
       {pendingDelete && (
-        <div
-          className="zrjd-modal-backdrop"
-          onClick={() => {
-            if (!deletingProject) setPendingDelete(null);
-          }}
+        <ModalShell
+          role="alertdialog"
+          ariaLabel={
+            pendingDelete.permanent
+              ? tt('确认彻底删除作品', 'Confirm Permanent Deletion')
+              : tt('确认移入回收站', 'Move Project to Trash')
+          }
+          ariaLabelledBy="zrjd-delete-confirm-title"
+          ariaDescribedBy="zrjd-delete-confirm-desc"
+          onClose={() => setPendingDelete(null)}
+          closeOnBackdrop={!deletingProject}
+          escapeDisabled={deletingProject}
+          modalClassName="zrjd-delete-confirm-modal"
+          modalDataProps={{ 'data-delete-confirm-modal': 'true' }}
         >
-          <div
-            className="zrjd-modal zrjd-delete-confirm-modal"
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby="zrjd-delete-confirm-title"
-            aria-describedby="zrjd-delete-confirm-desc"
-            data-delete-confirm-modal="true"
-            onClick={(e) => e.stopPropagation()}
-          >
             <div className="zrjd-modal-header">
               <div className="zrjd-delete-confirm-title-row">
                 <AlertTriangle size={18} className="zrjd-delete-confirm-icon" aria-hidden="true" />
@@ -659,8 +636,7 @@ export function ProjectDashboard({
                     : tt('确认移入回收站', 'Move to Trash')}
               </button>
             </div>
-          </div>
-        </div>
+        </ModalShell>
       )}
     </div>
   );

@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { clamp } from '../../core/math';
 import { getPlatformAdapter } from '../../platform/index';
 import type {
   CapabilityProbeInfo,
@@ -9,19 +10,16 @@ import type {
   SemanticSearchCandidate,
   SemanticSearchMatch,
   SemanticSearchResult,
-  WorkerToMainMessage,
 } from '../workerSupervisor';
-
-const UNAVAILABLE_MODEL_REASON =
-  '本地模型未安装，该增强功能不可用，不影响剪辑与导出';
+import {
+  isLocalAiDisabled,
+  readWorkerEnv,
+  registerWorkerLifecycle,
+  sendWorkerMsg,
+  UNAVAILABLE_MODEL_REASON,
+} from './workerRuntime';
 
 const MODEL_EXTENSIONS = new Set(['.onnx', '.bin', '.safetensors', '.gguf']);
-
-function sendMsg(msg: WorkerToMainMessage): void {
-  if (typeof process.send === 'function') {
-    process.send(msg);
-  }
-}
 
 function getDefaultSemanticModelDir(): string {
   return path.join(getPlatformAdapter().getDataDir(), 'models', 'semantic');
@@ -33,17 +31,21 @@ function resolveSemanticModelEnv(customModelDir?: string): {
   modelFile?: string;
 } {
   const defaultDir = getDefaultSemanticModelDir();
+  const envSemanticDir = readWorkerEnv(
+    'ZRJD2_SEMANTIC_MODEL_DIR',
+    'ZUOREN_SEMANTIC_MODEL_DIR',
+  );
   const activeDir = customModelDir?.trim()
     ? path.normalize(customModelDir.trim())
-    : process.env.ZUOREN_SEMANTIC_MODEL_DIR?.trim()
-      ? path.normalize(process.env.ZUOREN_SEMANTIC_MODEL_DIR.trim())
+    : envSemanticDir
+      ? path.normalize(envSemanticDir)
       : defaultDir;
 
-  if (process.env.ZUOREN_DISABLE_LOCAL_AI === '1') {
+  if (isLocalAiDisabled()) {
     return { ready: false, modelDir: activeDir };
   }
 
-  const explicitModel = process.env.ZUOREN_CLAP_MODEL?.trim();
+  const explicitModel = readWorkerEnv('ZRJD2_CLAP_MODEL', 'ZUOREN_CLAP_MODEL');
   if (explicitModel && existsSync(explicitModel)) {
     try {
       const st = statSync(explicitModel);
@@ -149,9 +151,10 @@ async function runSemanticSearch(options: Record<string, unknown>): Promise<Sema
   }
 
   const query = String(options.query ?? '').trim();
-  const topK = Math.max(
+  const topK = clamp(
+    Math.round(typeof options.topK === 'number' ? options.topK : 10),
     1,
-    Math.min(100, Math.round(typeof options.topK === 'number' ? options.topK : 10)),
+    100,
   );
   const minScore =
     typeof options.minScore === 'number' && Number.isFinite(options.minScore)
@@ -241,7 +244,7 @@ process.on('message', (raw: unknown) => {
   const msg = raw as MainToWorkerMessage;
 
   if (msg.kind === 'ping') {
-    sendMsg({ kind: 'pong', id: msg.id, capabilities: probeCapability() });
+    sendWorkerMsg({ kind: 'pong', id: msg.id, capabilities: probeCapability() });
     return;
   }
 
@@ -257,10 +260,10 @@ process.on('message', (raw: unknown) => {
   if (msg.kind === 'run') {
     void handleRun(msg.action, msg.payload)
       .then((data) => {
-        sendMsg({ kind: 'result', requestId: msg.requestId, ok: true, data });
+        sendWorkerMsg({ kind: 'result', requestId: msg.requestId, ok: true, data });
       })
       .catch((err) => {
-        sendMsg({
+        sendWorkerMsg({
           kind: 'result',
           requestId: msg.requestId,
           ok: false,
@@ -273,7 +276,6 @@ process.on('message', (raw: unknown) => {
   }
 });
 
-process.on('SIGTERM', shutdownWorker);
-process.on('SIGINT', shutdownWorker);
+registerWorkerLifecycle(shutdownWorker);
 
-sendMsg({ kind: 'ready', pid: process.pid, capabilities: probeCapability() });
+sendWorkerMsg({ kind: 'ready', pid: process.pid, capabilities: probeCapability() });

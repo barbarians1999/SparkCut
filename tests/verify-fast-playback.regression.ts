@@ -1196,8 +1196,9 @@ async function testSourceWiringGuards(): Promise<void> {
   );
   assert(
     previewSrc.indexOf('prefetchControllerRef.current?.onSeek()') <
-      previewSrc.indexOf('pumpRender(liveProject, liveTimeline.id, playheadFrame)'),
-    'PreviewCanvas.tsx seekEvent effect must run before playheadFrame pumpRender effect',
+      previewSrc.indexOf('pumpRender(liveProject, liveTimeline.id, targetFrame)') &&
+      previewSrc.includes('subscribePlayhead(onPlayheadStoreChange)'),
+    'PreviewCanvas.tsx seekEvent effect must run before pumpRender effect and subscribe imperatively to playheadStore',
   );
   assert(
     appSrc.includes('seekEventRef.current') && appSrc.includes('lastSeenSeekSeq'),
@@ -1239,10 +1240,16 @@ async function testSourceWiringGuards(): Promise<void> {
     'CaptionTrackLane must read live playhead lazily on drag/split instead of re-rendering at 30fps',
   );
   assert(
-    appSrc.includes('captionPlayheadFrame') &&
+    !/const\s+\[\s*playheadFrame\s*,\s*setPlayheadFrame\s*\]\s*=\s*useState/.test(appSrc) &&
+      !appSrc.includes('captionPlayheadStateRef') &&
       appSrc.includes('handleUpdateCaptions') &&
-      appSrc.includes("playheadFrame={libraryTab === 'captions' ? captionPlayheadFrame : 0}"),
-    'App.tsx must gate caption playheadFrame to cue transitions during playback and pass memoized handleUpdateCaptions',
+      subtitleListSrc.includes('usePlayheadSelector(') &&
+      subtitleListSrc.includes('findActiveCueIndex(cues, ms)') &&
+      timelinePanelSrc.includes('playheadFrame={0}') &&
+      timelinePanelSrc.includes('TimelinePlayheadOverlay') &&
+      inspectorSrc.includes('usePlayheadSelector(') &&
+      inspectorSrc.includes('inspectorLivePlayhead'),
+    'App.tsx must decouple playhead via playheadStore while SubtitleListPanel/InspectorPanel/TimelinePanel use selective store subscriptions',
   );
   assert(
     previewSrc.includes('pumpRender(liveProjectRef.current, liveTimelineIdRef.current, nextFrame)') &&

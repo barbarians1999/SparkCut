@@ -1,8 +1,5 @@
-import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
-import http from 'node:http';
-import net from 'node:net';
+import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   CAMERA_PRESETS,
@@ -31,8 +28,8 @@ import {
   textPxToScale,
   textScaleToPx,
 } from '../src/app/utils/fontSizeScale';
-import { findElectronBinary, findElectronMainEntry } from '../src/server/HeadlessExportRunner';
-import { assert, cleanDir, REPO_ROOT, runProcess, TEST_DATA_ROOT } from './test-helpers';
+import { ElectronCdpSession } from './cdp-test-harness';
+import { assert, cleanDir, REPO_ROOT, TEST_DATA_ROOT } from './test-helpers';
 
 const FORBIDDEN_UI_JARGON = [
   'WebGL2 GPU',
@@ -284,259 +281,6 @@ async function seedBlock1Project(dataDir: string): Promise<string> {
   return projectId;
 }
 
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
-
-function httpGetJson<T>(url: string): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const req = http.get(url, (res) => {
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => {
-        body += chunk;
-      });
-      res.on('end', () => {
-        if ((res.statusCode ?? 500) >= 400) {
-          reject(new Error(`HTTP ${res.statusCode}: ${body}`));
-          return;
-        }
-        try {
-          resolve(JSON.parse(body) as T);
-        } catch (err) {
-          reject(err);
-        }
-      });
-    });
-    req.on('error', reject);
-  });
-}
-
-interface CdpTarget {
-  id: string;
-  type: string;
-  title: string;
-  url: string;
-  webSocketDebuggerUrl?: string;
-}
-
-class CdpClient {
-  private ws: WebSocket;
-  private nextId = 1;
-  private pending = new Map<
-    number,
-    { resolve: (val: unknown) => void; reject: (err: Error) => void }
-  >();
-
-  private constructor(ws: WebSocket) {
-    this.ws = ws;
-    ws.addEventListener('message', (event) => {
-      const raw = typeof event.data === 'string' ? event.data : String(event.data);
-      const msg = JSON.parse(raw) as {
-        id?: number;
-        result?: unknown;
-        error?: { code?: number; message?: string };
-      };
-      if (typeof msg.id === 'number') {
-        const entry = this.pending.get(msg.id);
-        if (entry) {
-          this.pending.delete(msg.id);
-          if (msg.error) {
-            entry.reject(new Error(`CDP error (${msg.error.code}): ${msg.error.message}`));
-          } else {
-            entry.resolve(msg.result);
-          }
-        }
-      }
-    });
-    ws.addEventListener('close', () => {
-      for (const entry of this.pending.values()) {
-        entry.reject(new Error('CDP WebSocket closed'));
-      }
-      this.pending.clear();
-    });
-  }
-
-  static async connect(wsUrl: string): Promise<CdpClient> {
-    const ws = new WebSocket(wsUrl);
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('CDP WebSocket connect timeout')), 10_000);
-      ws.addEventListener('open', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      ws.addEventListener('error', (ev) => {
-        clearTimeout(timer);
-        reject(new Error(`CDP WebSocket error: ${String((ev as { message?: string }).message ?? ev)}`));
-      });
-    });
-    const client = new CdpClient(ws);
-    await client.send('Page.enable');
-    await client.send('Runtime.enable');
-    return client;
-  }
-
-  send<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T> {
-    const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          reject(new Error(`CDP call timed out: ${method}`));
-        }
-      }, 20_000);
-      this.pending.set(id, {
-        resolve: (val) => {
-          clearTimeout(timer);
-          resolve(val as T);
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  async evalJs<T>(expression: string): Promise<T> {
-    const res = await this.send<{
-      result?: { value?: T; description?: string; type?: string };
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (res.exceptionDetails) {
-      throw new Error(
-        `Runtime.evaluate exception: ${res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? 'unknown'}`,
-      );
-    }
-    return res.result?.value as T;
-  }
-
-  async waitFor<T>(fnExpr: string, desc: string, timeoutMs = 15_000): Promise<T> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const val = await this.evalJs<T>(fnExpr);
-        if (val) return val;
-      } catch {
-        // Ignore transient execution context errors during page navigation/reload
-      }
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    throw new Error(`Timed out waiting for: ${desc}`);
-  }
-
-  async settleFrames(count = 3): Promise<void> {
-    await this.evalJs(
-      `new Promise((resolve) => {
-        let n = ${count};
-        const fallback = setTimeout(() => resolve(true), 250);
-        const tick = () => {
-          if (--n <= 0) {
-            clearTimeout(fallback);
-            resolve(true);
-          } else {
-            requestAnimationFrame(tick);
-          }
-        };
-        requestAnimationFrame(tick);
-      })`,
-    );
-  }
-
-  async capturePng(outPath: string): Promise<void> {
-    await this.settleFrames(4);
-    const { data } = await this.send<{ data: string }>('Page.captureScreenshot', {
-      format: 'png',
-    });
-    const buf = Buffer.from(data, 'base64');
-    assert(buf.length > 10_000, `Screenshot ${outPath} unexpectedly small (${buf.length} bytes)`);
-    assert(
-      buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47,
-      `Screenshot ${outPath} does not have PNG header`,
-    );
-    await writeFile(outPath, buf);
-  }
-
-  close(): void {
-    try {
-      this.ws.close();
-    } catch {
-      // ignore
-    }
-  }
-}
-
-async function waitForPageWsUrl(port: number, timeoutMs = 20_000): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const targets = await httpGetJson<CdpTarget[]>(`http://127.0.0.1:${port}/json/list`);
-      const page = targets.find(
-        (t) =>
-          t.type === 'page' &&
-          Boolean(t.webSocketDebuggerUrl) &&
-          !t.url.startsWith('devtools://'),
-      );
-      if (page?.webSocketDebuggerUrl) {
-        return page.webSocketDebuggerUrl;
-      }
-    } catch {
-      // CDP endpoint not listening yet
-    }
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  throw new Error(`CDP page target did not appear on port ${port} within ${timeoutMs}ms`);
-}
-
-async function listChildPidsWindows(parentPid: number): Promise<number[]> {
-  if (process.platform !== 'win32') return [];
-  const res = await runProcess('pwsh', [
-    '-NoProfile',
-    '-Command',
-    `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${parentPid}" | Select-Object -ExpandProperty ProcessId`,
-  ]).catch(() => ({ stdout: '', stderr: '', exitCode: 1 }));
-  return res.stdout
-    .split(/\r?\n/)
-    .map((s) => Number(s.trim()))
-    .filter((n) => Number.isFinite(n) && n > 0);
-}
-
-async function isPidRunning(pid: number): Promise<boolean> {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function killProcessTree(pid: number): Promise<void> {
-  if (pid <= 0) return;
-  if (process.platform === 'win32') {
-    await runProcess('taskkill', ['/PID', String(pid), '/T', '/F']).catch(() => {});
-  } else {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // ignore
-    }
-  }
-}
-
 async function main(): Promise<void> {
   await runUnitAndContractAssertions();
 
@@ -545,60 +289,11 @@ async function main(): Promise<void> {
   const screenshotsDir = await cleanDir(path.join(TEST_DATA_ROOT, 'block1_screenshots'));
   await seedBlock1Project(uiDataDir);
 
-  const electronBin = findElectronBinary(REPO_ROOT);
-  const mainEntry = findElectronMainEntry(REPO_ROOT);
-  assert(existsSync(electronBin), `Electron binary missing: ${electronBin}`);
-  assert(existsSync(mainEntry), `Electron main entry missing: ${mainEntry}`);
-
-  const cdpPort = await getFreePort();
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    ZRJD2_DATA_DIR: uiDataDir,
-  };
-  delete env.ELECTRON_RUN_AS_NODE;
-  delete env.ZRJD_SMOKE;
-
-  const child = spawn(
-    electronBin,
-    [mainEntry, `--remote-debugging-port=${cdpPort}`, '--remote-allow-origins=*'],
-    {
-      cwd: REPO_ROOT,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    },
-  );
-  const electronPid = child.pid ?? 0;
-  let stdout = '';
-  let stderr = '';
-  child.stdout?.on('data', (c: Buffer) => {
-    stdout += c.toString('utf8');
-  });
-  child.stderr?.on('data', (c: Buffer) => {
-    stderr += c.toString('utf8');
-  });
-
-  const exitPromise = new Promise<number>((resolve) => {
-    child.on('close', (code) => resolve(code ?? 1));
-  });
-
-  let cdp: CdpClient | null = null;
+  const session = await ElectronCdpSession.launch({ dataDir: uiDataDir, viewport: { width: 1440, height: 900 } });
+  const cdp = session.cdp;
   const savedScreenshots: string[] = [];
 
   try {
-    console.log(`Waiting for CDP on port ${cdpPort}...`);
-    const wsUrl = await waitForPageWsUrl(cdpPort, 25_000);
-    console.log(`Connecting CDP: ${wsUrl}`);
-    cdp = await CdpClient.connect(wsUrl);
-
-    console.log('Setting 1440x900 device metrics...');
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: 1440,
-      height: 900,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-
     console.log('Waiting for Dashboard initial load...');
     await cdp.waitFor(
       `Boolean(document.querySelector('.zrjd-dashboard') && document.querySelector('.zrjd-project-card'))`,
@@ -1027,37 +722,14 @@ async function main(): Promise<void> {
     savedScreenshots.push(shot10);
 
     // Close Electron cleanly via IPC window control
-    await cdp.evalJs(`window.zrjdApi.windowControl('close')`).catch(() => {});
-    cdp.close();
-    cdp = null;
-
-    const exitCode = await Promise.race([
-      exitPromise,
-      new Promise<number>((resolve) => setTimeout(() => resolve(-1), 8_000)),
-    ]);
-    if (exitCode !== 0) {
-      await killProcessTree(electronPid);
-      throw new Error(`Electron did not exit cleanly with code 0 (got ${exitCode}). stderr:\n${stderr}`);
-    }
-
-    await new Promise((r) => setTimeout(r, 400));
-    if (electronPid > 0) {
-      assert(!(await isPidRunning(electronPid)), `Electron root PID ${electronPid} still alive`);
-      const leftovers = await listChildPidsWindows(electronPid);
-      assert(leftovers.length === 0, `Orphan child processes left behind: ${leftovers.join(', ')}`);
-    }
+    await session.close({ method: 'ipc', timeoutMs: 8_000, label: 'Block1UI' });
 
     console.log(`PASS: All ${savedScreenshots.length} screenshots captured and verified with 0 orphan processes.`);
     for (const s of savedScreenshots) {
       console.log(`  SCREENSHOT: ${s}`);
     }
   } finally {
-    if (cdp) {
-      cdp.close();
-    }
-    if (electronPid > 0 && (await isPidRunning(electronPid))) {
-      await killProcessTree(electronPid);
-    }
+    await session.close({ method: 'kill', requireZeroExit: false, verifyNoOrphans: false });
   }
 }
 

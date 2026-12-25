@@ -2,6 +2,7 @@ import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { atomicWriteFile } from '../core/projectStore';
 import { timelineTrackIds, trackKindOf } from '../core/schema';
+import { formatSrtTime } from '../core/srt';
 import type {
   CaptionsData,
   CaptionSourceEntry,
@@ -9,6 +10,8 @@ import type {
   TimelineItem,
   TranscriptWord,
 } from '../core/types';
+
+export { formatSrtTime };
 
 export interface SubtitleCue {
   index: number;
@@ -294,20 +297,6 @@ export function listSubtitleTracks(timeline: TimelineDoc): SubtitleTrackInfo[] {
       cueCount: cues.length,
     };
   });
-}
-
-export function formatSrtTime(ms: number): string {
-  const total = Math.max(0, Math.round(ms));
-  const hours = Math.floor(total / 3_600_000);
-  const minutes = Math.floor((total % 3_600_000) / 60_000);
-  const seconds = Math.floor((total % 60_000) / 1000);
-  const millis = total % 1000;
-  return (
-    `${String(hours).padStart(2, '0')}:` +
-    `${String(minutes).padStart(2, '0')}:` +
-    `${String(seconds).padStart(2, '0')},` +
-    `${String(millis).padStart(3, '0')}`
-  );
 }
 
 export function formatSrt(cues: readonly SubtitleCue[]): string {

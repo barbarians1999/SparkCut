@@ -1,10 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, rename, stat, unlink } from 'node:fs/promises';
+import { mkdir, rename, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { FFMPEG_PRIVACY_STRIP_ARGS } from '../core/contracts';
+import { clamp } from '../core/math';
 import { getPlatformAdapter } from '../platform/index';
+import { createAbortError, killProcessTree, unlinkWithRetry } from '../platform/processUtils';
+import type { HwDecodeMethod } from '../platform/types';
 import { probeMedia } from './ffprobe';
 
 const FILMSTRIP_TIMEOUT_MS = 120_000;
@@ -13,6 +16,7 @@ const DEFAULT_HEIGHT = 90;
 const DEFAULT_COUNT = 8;
 const MAX_COUNT = 64;
 const MAX_CONCURRENT_FILMSTRIPS = 4;
+const MAX_CONCURRENT_FILMSTRIP_INPUTS = 4;
 
 export interface FilmstripViewportContext {
   playheadMs?: number;
@@ -79,8 +83,41 @@ const probeMetaCache = new Map<string, CachedProbeMeta>();
 const inflightProbeMeta = new Map<string, Promise<CachedProbeMeta>>();
 const inflightFilmstrips = new Map<string, InflightFilmstripJob>();
 const pendingFilmstripRuns: QueuedFilmstripRun[] = [];
+const activeProcs = new Set<ChildProcess>();
+const hwDecodeCache = new Map<string, Promise<HwDecodeMethod | null>>();
 let activeFilmstripRuns = 0;
 let currentFilmstripViewport: FilmstripViewportContext = { epoch: 0 };
+
+async function getCachedHwDecodeMethod(ffmpegPath: string): Promise<HwDecodeMethod | null> {
+  let pending = hwDecodeCache.get(ffmpegPath);
+  if (!pending) {
+    pending = getPlatformAdapter()
+      .probeHwDecode(ffmpegPath)
+      .then((methods) => methods.find((m) => m !== 'none') ?? null)
+      .catch(() => null);
+    if (hwDecodeCache.size >= 16) {
+      const oldest = hwDecodeCache.keys().next().value;
+      if (oldest !== undefined) hwDecodeCache.delete(oldest);
+    }
+    hwDecodeCache.set(ffmpegPath, pending);
+  }
+  return pending;
+}
+
+export function disposeFilmstripService(): void {
+  for (const job of inflightFilmstrips.values()) {
+    job.controller.abort();
+  }
+  inflightFilmstrips.clear();
+  while (pendingFilmstripRuns.length > 0) {
+    const q = pendingFilmstripRuns.shift()!;
+    q.reject(createAbortError('Filmstrip service disposed'));
+  }
+  for (const proc of activeProcs) {
+    killProcessTree(proc);
+  }
+  activeProcs.clear();
+}
 
 function filmstripTaskScore(item: Pick<QueuedFilmstripRun, 'startMs' | 'endMs' | 'priority' | 'viewportEpoch'>): number {
   const epochPenalty = Math.max(0, (currentFilmstripViewport.epoch ?? 0) - item.viewportEpoch) * 1_000_000_000;
@@ -112,7 +149,7 @@ function pumpFilmstripQueue(): void {
   while (activeFilmstripRuns < MAX_CONCURRENT_FILMSTRIPS && pendingFilmstripRuns.length > 0) {
     const next = pendingFilmstripRuns.shift()!;
     if (next.signal.aborted) {
-      next.reject(createAbortError());
+      next.reject(createAbortError('Filmstrip extraction aborted'));
       continue;
     }
     activeFilmstripRuns += 1;
@@ -130,7 +167,7 @@ function scheduleFilmstripRun(
   task: Omit<QueuedFilmstripRun, 'resolve' | 'reject'>,
 ): Promise<FilmstripSpriteResult> {
   if (task.signal.aborted) {
-    return Promise.reject(createAbortError());
+    return Promise.reject(createAbortError('Filmstrip extraction aborted'));
   }
   return new Promise<FilmstripSpriteResult>((resolve, reject) => {
     const entry: QueuedFilmstripRun = { ...task, resolve, reject };
@@ -138,7 +175,7 @@ function scheduleFilmstripRun(
       const idx = pendingFilmstripRuns.indexOf(entry);
       if (idx >= 0) {
         pendingFilmstripRuns.splice(idx, 1);
-        reject(createAbortError());
+        reject(createAbortError('Filmstrip extraction aborted'));
       }
     };
     task.signal.addEventListener('abort', onAbort, { once: true });
@@ -160,7 +197,7 @@ function scheduleFilmstripRun(
       const idx = pendingFilmstripRuns.indexOf(pushed);
       if (idx >= 0) {
         pendingFilmstripRuns.splice(idx, 1);
-        reject(createAbortError());
+        reject(createAbortError('Filmstrip extraction aborted'));
       }
     };
     task.signal.addEventListener('abort', onAbortPushed, { once: true });
@@ -203,39 +240,16 @@ export function abortStaleFilmstripRequests(minEpoch?: number): number {
         inflightFilmstrips.delete(q.keyHash);
         job.controller.abort();
       }
-      q.reject(createAbortError());
+      q.reject(createAbortError('Filmstrip extraction aborted'));
       aborted += 1;
     }
   }
   return aborted;
 }
 
-async function unlinkWithRetry(filePath: string): Promise<void> {
-  const delays = [0, 20, 60, 120];
-  for (let i = 0; i < delays.length; i += 1) {
-    if (delays[i]! > 0) {
-      await new Promise((r) => setTimeout(r, delays[i]!));
-    }
-    try {
-      await unlink(filePath);
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT') return;
-      if (i === delays.length - 1) return;
-    }
-  }
-}
-
-function createAbortError(): Error {
-  const err = new Error('Filmstrip extraction aborted');
-  err.name = 'AbortError';
-  return err;
-}
-
 function clampInt(raw: number | undefined, fallback: number, min: number, max: number): number {
   if (raw === undefined || !Number.isFinite(raw)) return fallback;
-  return Math.max(min, Math.min(max, Math.round(raw)));
+  return clamp(Math.round(raw), min, max);
 }
 
 function evenDim(val: number): number {
@@ -285,7 +299,7 @@ function spawnFfmpegWithAbort(
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
-      reject(createAbortError());
+      reject(createAbortError('Filmstrip extraction aborted'));
       return;
     }
 
@@ -293,6 +307,7 @@ function spawnFfmpegWithAbort(
       windowsHide: true,
       stdio: ['ignore', 'ignore', 'pipe'],
     });
+    activeProcs.add(proc);
 
     let stderr = '';
     let timedOut = false;
@@ -304,13 +319,7 @@ function spawnFfmpegWithAbort(
       } catch {
         // ignore
       }
-      try {
-        if (proc.exitCode === null && proc.signalCode === null && !proc.killed) {
-          proc.kill('SIGKILL');
-        }
-      } catch {
-        // ignore kill race
-      }
+      killProcessTree(proc);
     };
 
     const onAbort = () => {
@@ -321,6 +330,7 @@ function spawnFfmpegWithAbort(
       timedOut = true;
       killChild();
     }, timeoutMs);
+    timer.unref?.();
 
     signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -335,6 +345,7 @@ function spawnFfmpegWithAbort(
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      activeProcs.delete(proc);
       reject(err);
     });
 
@@ -343,8 +354,9 @@ function spawnFfmpegWithAbort(
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      activeProcs.delete(proc);
       if (signal?.aborted) {
-        reject(createAbortError());
+        reject(createAbortError('Filmstrip extraction aborted'));
       } else if (timedOut) {
         reject(new Error(`FFmpeg filmstrip timed out after ${timeoutMs}ms`));
       } else if (code === 0) {
@@ -362,7 +374,7 @@ function awaitFilmstripWithSignal(
   signal: AbortSignal | undefined,
 ): Promise<FilmstripSpriteResult> {
   if (signal?.aborted) {
-    return Promise.reject(createAbortError());
+    return Promise.reject(createAbortError('Filmstrip extraction aborted'));
   }
   const subToken = Symbol('filmstrip-subscriber');
   entry.activeSubscribers.add(subToken);
@@ -394,7 +406,7 @@ function awaitFilmstripWithSignal(
           () => {
             if (!settled) {
               settled = true;
-              reject(createAbortError());
+              reject(createAbortError('Filmstrip extraction aborted'));
             }
           },
           (err) => {
@@ -406,7 +418,7 @@ function awaitFilmstripWithSignal(
         );
       } else {
         settled = true;
-        reject(createAbortError());
+        reject(createAbortError('Filmstrip extraction aborted'));
       }
     };
 
@@ -433,7 +445,7 @@ export async function extractFilmstripSprite(
   opts: ExtractFilmstripOptions,
 ): Promise<FilmstripSpriteResult> {
   if (opts.signal?.aborted) {
-    throw createAbortError();
+    throw createAbortError('Filmstrip extraction aborted');
   }
 
   const adapter = getPlatformAdapter();
@@ -452,7 +464,7 @@ export async function extractFilmstripSprite(
 
   const meta = await getLightProbeMeta(normalized, st.size, st.mtimeMs, opts.ffprobePath);
   if (opts.signal?.aborted) {
-    throw createAbortError();
+    throw createAbortError('Filmstrip extraction aborted');
   }
 
   const durationMs = meta.durationMs > 0 ? meta.durationMs : Math.max(1, Math.round(opts.endMs ?? 5000));
@@ -498,7 +510,7 @@ export async function extractFilmstripSprite(
       signal: controller.signal,
       run: async (): Promise<FilmstripSpriteResult> => {
         if (controller.signal.aborted) {
-          throw createAbortError();
+          throw createAbortError('Filmstrip extraction aborted');
         }
         await mkdir(filmstripsDir, { recursive: true });
         const tmpPath = path.join(
@@ -507,84 +519,178 @@ export async function extractFilmstripSprite(
         );
 
         const ffmpegPath = opts.ffmpegPath ?? (await adapter.findFfmpeg());
+        const hwDecodeMethod = await getCachedHwDecodeMethod(ffmpegPath);
+        if (controller.signal.aborted) {
+          throw createAbortError('Filmstrip extraction aborted');
+        }
         const maxSeekSec = Math.max(0, durationMs / 1000 - 0.05);
         const spanMs = Math.max(1, endMs - startMs);
         const scaleCrop = `scale=${cellWidth}:${cellHeight}:force_original_aspect_ratio=increase,crop=${cellWidth}:${cellHeight}`;
 
+        const runFfmpegWithHwFallback = async (
+          buildArgs: (hw: HwDecodeMethod | null) => string[],
+          outFile: string,
+        ): Promise<void> => {
+          if (hwDecodeMethod) {
+            try {
+              await spawnFfmpegWithAbort(ffmpegPath, buildArgs(hwDecodeMethod), controller.signal);
+              return;
+            } catch (err) {
+              if (controller.signal.aborted) throw err;
+              await unlinkWithRetry(outFile);
+            }
+          }
+          await spawnFfmpegWithAbort(ffmpegPath, buildArgs(null), controller.signal);
+        };
+
+        const buildSliceArgs = (
+          timesSec: readonly number[],
+          outFile: string,
+          qVal: string,
+          hw: HwDecodeMethod | null,
+        ): string[] => {
+          if (timesSec.length === 1) {
+            return [
+              '-nostdin',
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-y',
+              ...(hw ? ['-hwaccel', hw] : []),
+              '-ss',
+              timesSec[0]!.toFixed(3),
+              '-i',
+              normalized,
+              '-an',
+              '-frames:v',
+              '1',
+              '-vf',
+              scaleCrop,
+              '-q:v',
+              qVal,
+              ...FFMPEG_PRIVACY_STRIP_ARGS,
+              outFile,
+            ];
+          }
+          const inputArgs: string[] = [];
+          const filterParts: string[] = [];
+          const hstackInputs: string[] = [];
+          for (let i = 0; i < timesSec.length; i += 1) {
+            if (hw) inputArgs.push('-hwaccel', hw);
+            inputArgs.push('-ss', timesSec[i]!.toFixed(3), '-i', normalized);
+            filterParts.push(`[${i}:v]trim=end_frame=1,${scaleCrop}[v${i}]`);
+            hstackInputs.push(`[v${i}]`);
+          }
+          const filterComplex = `${filterParts.join(';')};${hstackInputs.join('')}hstack=inputs=${timesSec.length}[out]`;
+          return [
+            '-nostdin',
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-y',
+            ...inputArgs,
+            '-filter_complex',
+            filterComplex,
+            '-map',
+            '[out]',
+            '-an',
+            '-frames:v',
+            '1',
+            '-q:v',
+            qVal,
+            ...FFMPEG_PRIVACY_STRIP_ARGS,
+            outFile,
+          ];
+        };
+
         try {
           if (count === 1) {
             const tSec = Math.max(0, Math.min(maxSeekSec, (startMs + spanMs * 0.5) / 1000));
-            await spawnFfmpegWithAbort(
-              ffmpegPath,
-              [
-                '-nostdin',
-                '-hide_banner',
-                '-loglevel',
-                'error',
-                '-y',
-                '-ss',
-                tSec.toFixed(3),
-                '-i',
-                normalized,
-                '-an',
-                '-frames:v',
-                '1',
-                '-vf',
-                scaleCrop,
-                '-q:v',
-                '3',
-                ...FFMPEG_PRIVACY_STRIP_ARGS,
-                tmpPath,
-              ],
-              controller.signal,
+            await runFfmpegWithHwFallback(
+              (hw) => buildSliceArgs([tSec], tmpPath, '3', hw),
+              tmpPath,
             );
           } else if (count <= 16) {
-            const inputArgs: string[] = [];
-            const filterParts: string[] = [];
-            const hstackInputs: string[] = [];
+            const sampleTimesSec: number[] = [];
             for (let i = 0; i < count; i += 1) {
               const rawSec = (startMs + ((i + 0.5) / count) * spanMs) / 1000;
-              const tSec = Math.max(0, Math.min(maxSeekSec, rawSec));
-              inputArgs.push('-ss', tSec.toFixed(3), '-i', normalized);
-              filterParts.push(`[${i}:v]trim=end_frame=1,${scaleCrop}[v${i}]`);
-              hstackInputs.push(`[v${i}]`);
+              sampleTimesSec.push(Math.max(0, Math.min(maxSeekSec, rawSec)));
             }
-            const filterComplex = `${filterParts.join(';')};${hstackInputs.join('')}hstack=inputs=${count}[out]`;
-            await spawnFfmpegWithAbort(
-              ffmpegPath,
-              [
-                '-nostdin',
-                '-hide_banner',
-                '-loglevel',
-                'error',
-                '-y',
-                ...inputArgs,
-                '-filter_complex',
-                filterComplex,
-                '-map',
-                '[out]',
-                '-an',
-                '-frames:v',
-                '1',
-                '-q:v',
-                '3',
-                ...FFMPEG_PRIVACY_STRIP_ARGS,
+            if (sampleTimesSec.length <= MAX_CONCURRENT_FILMSTRIP_INPUTS) {
+              await runFfmpegWithHwFallback(
+                (hw) => buildSliceArgs(sampleTimesSec, tmpPath, '3', hw),
                 tmpPath,
-              ],
-              controller.signal,
-            );
+              );
+            } else {
+              const chunkTmpPaths: string[] = [];
+              try {
+                for (
+                  let start = 0, chunkIdx = 0;
+                  start < sampleTimesSec.length;
+                  start += MAX_CONCURRENT_FILMSTRIP_INPUTS, chunkIdx += 1
+                ) {
+                  if (controller.signal.aborted) {
+                    throw createAbortError('Filmstrip extraction aborted');
+                  }
+                  const chunkTimes = sampleTimesSec.slice(
+                    start,
+                    start + MAX_CONCURRENT_FILMSTRIP_INPUTS,
+                  );
+                  const chunkPath = path.join(
+                    filmstripsDir,
+                    `${keyHash}.chunk-${chunkIdx}.tmp-${process.pid}-${randomUUID().slice(0, 8)}.jpg`,
+                  );
+                  chunkTmpPaths.push(chunkPath);
+                  await runFfmpegWithHwFallback(
+                    (hw) => buildSliceArgs(chunkTimes, chunkPath, '2', hw),
+                    chunkPath,
+                  );
+                }
+
+                if (controller.signal.aborted) {
+                  throw createAbortError('Filmstrip extraction aborted');
+                }
+
+                const hstackArgs: string[] = [
+                  '-nostdin',
+                  '-hide_banner',
+                  '-loglevel',
+                  'error',
+                  '-y',
+                ];
+                for (const cp of chunkTmpPaths) {
+                  hstackArgs.push('-i', cp);
+                }
+                hstackArgs.push(
+                  '-filter_complex',
+                  `hstack=inputs=${chunkTmpPaths.length}`,
+                  '-an',
+                  '-frames:v',
+                  '1',
+                  '-q:v',
+                  '3',
+                  ...FFMPEG_PRIVACY_STRIP_ARGS,
+                  tmpPath,
+                );
+                await spawnFfmpegWithAbort(ffmpegPath, hstackArgs, controller.signal);
+              } finally {
+                for (const cp of chunkTmpPaths) {
+                  await unlinkWithRetry(cp);
+                }
+              }
+            }
           } else {
             const startSec = startMs / 1000;
             const spanSec = Math.max(0.05, spanMs / 1000);
             const sampleFps = count / spanSec;
-            await spawnFfmpegWithAbort(
-              ffmpegPath,
-              [
+            await runFfmpegWithHwFallback(
+              (hw) => [
                 '-nostdin',
                 '-hide_banner',
                 '-loglevel',
                 'error',
                 '-y',
+                ...(hw ? ['-hwaccel', hw] : []),
                 '-ss',
                 startSec.toFixed(3),
                 '-t',
@@ -601,12 +707,12 @@ export async function extractFilmstripSprite(
                 ...FFMPEG_PRIVACY_STRIP_ARGS,
                 tmpPath,
               ],
-              controller.signal,
+              tmpPath,
             );
           }
 
           if (controller.signal.aborted) {
-            throw createAbortError();
+            throw createAbortError('Filmstrip extraction aborted');
           }
           if (!existsSync(tmpPath)) {
             throw new Error('FFmpeg did not produce filmstrip output');

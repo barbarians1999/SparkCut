@@ -81,8 +81,10 @@ async function testSourceWiring(): Promise<void> {
   assert(
     appSrc.includes('resolveRestoredProjectPlayhead(') &&
       appSrc.includes('playheadFrameRef.current = restored.frame;') &&
-      appSrc.includes('setPlayheadFrame(restored.frame);'),
-    'App.tsx openProjectById must restore saved playhead frame & timeline',
+      (appSrc.includes('resetPlayheadStore(restored.frame);') ||
+        appSrc.includes('setPlayheadFrame(restored.frame);')) &&
+      !/const\s+\[\s*playheadFrame\s*,\s*setPlayheadFrame\s*\]\s*=\s*useState/.test(appSrc),
+    'App.tsx openProjectById must restore saved playhead frame & timeline into playheadStore without top-level playhead useState',
   );
   assert(
     appSrc.includes("window.addEventListener('beforeunload', flush)") &&

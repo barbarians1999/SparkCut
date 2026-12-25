@@ -4,6 +4,7 @@
 
 import { captionStyleFor } from '../core/catalogs';
 import type { PlannedCaptionOverlay } from '../core/contracts';
+import { clamp, clamp01 } from '../core/math';
 import type {
   CaptionAnchor,
   CaptionLayout,
@@ -28,9 +29,6 @@ import {
   type SurfaceCanvas,
 } from './canvasBackend';
 import type { FontRegistry } from './FontRegistry';
-
-const clamp = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, v));
-const clamp01 = (v: number): number => clamp(v, 0, 1);
 
 const PAGE_ENTER_MS = 180;
 const PAGE_EXIT_MS = 120;
@@ -756,82 +754,35 @@ function layoutCaptionLines(
 
 function renderCaptionBlock(
   ctx: Canvas2DContextLike,
-  block: PlacedCaptionBlock,
-  template: CaptionTemplate,
-  width: number,
+  prepared: PreparedCaptionBlockLayout,
   height: number,
-  ms: number,
-  fonts?: FontRegistry,
 ): void {
-  const { page, preset, motionPreset, bilingualText } = block;
-  const placement = collectPlacement(block.layout, template, width, height);
-  if (placement.opacity <= 0.002) return;
-
-  let pageOpacity = 1;
-  let pageTranslateY = 0;
-  let pageScale = 1;
-  if (motionPreset === 'fade-up' || motionPreset === 'pop') {
-    const enter = easeOutCubic((ms - page.start) / PAGE_ENTER_MS);
-    const exit = clamp01((page.end - ms) / PAGE_EXIT_MS);
-    pageOpacity = Math.min(enter, exit);
-    if (motionPreset === 'fade-up') {
-      pageTranslateY = (1 - enter) * 18 * (height / 1080);
-    } else {
-      const back = easeOutBack((ms - page.start) / PAGE_ENTER_MS);
-      pageScale = 0.78 + back * 0.22;
-    }
-  }
-  if (pageOpacity <= 0.002) return;
-
-  const baseFontPx = resolveFontPx(preset, height);
-  const resolvedFont = fonts
-    ? fonts.resolveCanvasFontFamily(preset.fontFamily, preset.fontAssetId)
-    : preset.fontFamily;
-  const fontStyle =
-    preset.fontStyle === 'italic' || preset.fontStyle === 'oblique' ? preset.fontStyle : 'normal';
-  const letterSpacing = preset.letterSpacing ?? 0;
-
-  const curIdx = captionNeedsWordActiveState(preset) ? currentWordIndex(page, ms) : -1;
-  const { effectiveFontPx: fontPx, lines, lineHeightPx } = layoutCaptionLines(
-    ctx,
-    page,
-    preset,
-    baseFontPx,
-    placement.maxWidth,
-    curIdx,
-    motionPreset,
-    ms,
-    {
-      fontStyle,
-      fontWeight: clamp(preset.fontWeight || 400, 100, 1000),
-      resolvedFont,
-      letterSpacing,
-    },
-  );
-
-  let bilingualH = 0;
-  let bilingualFontPx = 0;
-  if (bilingualText) {
-    bilingualFontPx =
-      template === 'tiktok'
-        ? 54 * (height / 1080)
-        : template === 'netflix'
-          ? 42 * (height / 1080)
-          : 40 * (height / 1080);
-    bilingualH = bilingualFontPx * 1.25 + fontPx * 0.35;
-  }
-
-  const totalBlockH = lines.length * lineHeightPx + bilingualH;
-  const blockTopY =
-    placement.vertical === 'top'
-      ? placement.yAnchor
-      : placement.vertical === 'middle'
-        ? placement.yAnchor - totalBlockH / 2
-        : placement.yAnchor - totalBlockH;
-
-  const align = preset.textAlign ?? placement.horizontal;
-  const textShadow = parseFirstCssShadow(preset.textShadow, preset.textShadowSize);
-  const wordGap = fontPx * 0.2;
+  const {
+    block,
+    template,
+    placement,
+    fontPx,
+    resolvedFont,
+    fontStyle,
+    fontWeight,
+    letterSpacing,
+    lines,
+    lineWidths,
+    lineHeightPx,
+    wordGap,
+    bilingualText,
+    bilingualFontPx,
+    pageOpacity,
+    pageTranslateY,
+    pageScale,
+    blockTopY,
+    totalBlockH,
+    align,
+    textShadow,
+    strokeW,
+  } = prepared;
+  if (placement.opacity <= 0.002 || pageOpacity <= 0.002) return;
+  const { preset } = block;
 
   ctx.save();
   ctx.globalAlpha *= placement.opacity * pageOpacity;
@@ -848,18 +799,7 @@ function renderCaptionBlock(
   // Render caption lines
   for (let li = 0; li < lines.length; li += 1) {
     const lineTokens = lines[li]!;
-    let lineW = 0;
-    for (let ti = 0; ti < lineTokens.length; ti += 1) {
-      const tok = lineTokens[ti]!;
-      const prev = ti > 0 ? lineTokens[ti - 1]!.word : undefined;
-      const needsGap =
-        ti > 0 &&
-        !preset.wholeLine &&
-        prev !== undefined &&
-        joinCaptionWords([prev, tok.word]) !== `${prev.text}${tok.word.text}`;
-      if (needsGap) lineW += wordGap;
-      lineW += tok.width + tok.boxPadX * 2;
-    }
+    const lineW = lineWidths[li] ?? 0;
 
     let cursorX =
       align === 'left'
@@ -927,7 +867,7 @@ function renderCaptionBlock(
         // Glyph outer stroke + fill
         setCanvasFont(ctx, {
           fontStyle,
-          fontWeight: clamp(preset.fontWeight || 400, 100, 1000),
+          fontWeight,
           fontSize: fontPx,
           fontFamily: resolvedFont,
           letterSpacing,
@@ -935,7 +875,6 @@ function renderCaptionBlock(
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
 
-        const strokeW = Math.max(0, (preset.strokeWidth ?? 0) * 0.5);
         drawStyledText(ctx, tok.text, cursorX + tok.boxPadX, lineCenterY, {
           fillColor: tok.textColor,
           strokeColor: preset.strokeColor,
@@ -1205,31 +1144,81 @@ function resolveCaptionOverlayBlocks(overlay: PlannedCaptionOverlay): PlacedCapt
   ];
 }
 
+export interface PreparedCaptionOverlayState {
+  overlay: PlannedCaptionOverlay;
+  blocks: PlacedCaptionBlock[];
+  cacheState: unknown;
+  isAnimated: boolean;
+}
+
+/**
+ * Single-pass resolution of active caption blocks, stable cache state, and
+ * per-frame animation flag so LayerTextureProvider avoids redundant block resolution.
+ */
+export function prepareCaptionOverlayState(
+  overlay: PlannedCaptionOverlay,
+): PreparedCaptionOverlayState {
+  if (!overlay.enabled || !overlay.captions.enabled) {
+    return {
+      overlay,
+      blocks: [],
+      cacheState: 'disabled',
+      isAnimated: false,
+    };
+  }
+  const blocks = resolveCaptionOverlayBlocks(overlay);
+  if (blocks.length === 0) {
+    return {
+      overlay,
+      blocks,
+      cacheState: 'empty',
+      isAnimated: false,
+    };
+  }
+  const { captions, timelineMs } = overlay;
+  let isAnimated = false;
+  const blockStates = blocks.map((b) => {
+    const motionKey = computePageMotionCacheKey(b.motionPreset, b.page, timelineMs);
+    if (
+      b.motionPreset !== 'none' &&
+      motionKey !== 0 &&
+      motionKey !== 'idle' &&
+      !String(motionKey).startsWith('steady')
+    ) {
+      isAnimated = true;
+    }
+    return {
+      page: b.page,
+      curIdx: captionNeedsWordActiveState(b.preset)
+        ? currentWordIndex(b.page, timelineMs)
+        : -1,
+      motionKey,
+      preset: b.preset,
+      layout: b.layout,
+      bilingualText: b.bilingualText ?? null,
+    };
+  });
+  return {
+    overlay,
+    blocks,
+    cacheState: {
+      template: captions.template,
+      pacing: captions.pacing,
+      laneMode:
+        captions.layoutPolicy?.mode ?? (captions.sourceEntries?.length ? 'auto-stack' : 'single'),
+      blocks: blockStates,
+    },
+    isAnimated,
+  };
+}
+
 /**
  * Compute a frame-stable cache key payload for PlannedCaptionOverlay so static
  * captions (motionPreset === 'none') and steady-state mid-cue frames reuse
  * cached RGBA surfaces across ticks instead of re-rasterizing every frame.
  */
 export function describeCaptionOverlayCacheState(overlay: PlannedCaptionOverlay): unknown {
-  if (!overlay.enabled || !overlay.captions.enabled) return 'disabled';
-  const blocks = resolveCaptionOverlayBlocks(overlay);
-  if (blocks.length === 0) return 'empty';
-  const { captions, timelineMs } = overlay;
-  return {
-    template: captions.template,
-    pacing: captions.pacing,
-    laneMode: captions.layoutPolicy?.mode ?? (captions.sourceEntries?.length ? 'auto-stack' : 'single'),
-    blocks: blocks.map((b) => ({
-      page: b.page,
-      curIdx: captionNeedsWordActiveState(b.preset)
-        ? currentWordIndex(b.page, timelineMs)
-        : -1,
-      motionKey: computePageMotionCacheKey(b.motionPreset, b.page, timelineMs),
-      preset: b.preset,
-      layout: b.layout,
-      bilingualText: b.bilingualText ?? null,
-    })),
-  };
+  return prepareCaptionOverlayState(overlay).cacheState;
 }
 
 let captionMeasureCanvas: SurfaceCanvas | null = null;
@@ -1241,20 +1230,26 @@ function getCaptionMeasureCtx(): Canvas2DContextLike {
 }
 
 export function isCaptionOverlayPerFrameAnimated(overlay: PlannedCaptionOverlay): boolean {
-  if (!overlay.enabled || !overlay.captions.enabled) return false;
-  const blocks = resolveCaptionOverlayBlocks(overlay);
-  if (blocks.length === 0) return false;
-  const ms = overlay.timelineMs;
-  return blocks.some((b) => {
-    if (b.motionPreset === 'none') return false;
-    const mk = computePageMotionCacheKey(b.motionPreset, b.page, ms);
-    return mk !== 0 && mk !== 'idle' && !String(mk).startsWith('steady');
-  });
+  return prepareCaptionOverlayState(overlay).isAnimated;
 }
 
-interface MeasuredBlockMetrics {
+export interface PreparedCaptionBlockLayout {
+  block: PlacedCaptionBlock;
+  template: CaptionTemplate;
   placement: ReturnType<typeof collectPlacement>;
   fontPx: number;
+  resolvedFont: string;
+  fontStyle: 'normal' | 'italic' | 'oblique';
+  fontWeight: number;
+  letterSpacing: number;
+  lines: WordTokenRender[][];
+  lineWidths: number[];
+  lineHeightPx: number;
+  wordGap: number;
+  bilingualText?: string;
+  bilingualFontPx: number;
+  bilingualH: number;
+  bilingualW: number;
   pageOpacity: number;
   pageTranslateY: number;
   pageScale: number;
@@ -1262,6 +1257,8 @@ interface MeasuredBlockMetrics {
   totalBlockH: number;
   minLeft: number;
   maxRight: number;
+  align: 'left' | 'center' | 'right';
+  textShadow: ParsedShadow | null;
   strokeW: number;
   borderW: number;
   shadowBlur: number;
@@ -1269,7 +1266,7 @@ interface MeasuredBlockMetrics {
   shadowOffY: number;
 }
 
-function measureCaptionBlockLayout(
+export function measureCaptionBlockLayout(
   ctx: Canvas2DContextLike,
   block: PlacedCaptionBlock,
   template: CaptionTemplate,
@@ -1277,7 +1274,7 @@ function measureCaptionBlockLayout(
   height: number,
   ms: number,
   fonts?: FontRegistry,
-): MeasuredBlockMetrics | null {
+): PreparedCaptionBlockLayout | null {
   const { page, preset, motionPreset, bilingualText } = block;
   const placement = collectPlacement(block.layout, template, width, height);
   if (placement.opacity <= 0.002) return null;
@@ -1304,6 +1301,7 @@ function measureCaptionBlockLayout(
     : preset.fontFamily;
   const fontStyle =
     preset.fontStyle === 'italic' || preset.fontStyle === 'oblique' ? preset.fontStyle : 'normal';
+  const fontWeight = clamp(preset.fontWeight || 400, 100, 1000);
   const letterSpacing = preset.letterSpacing ?? 0;
 
   const curIdx = captionNeedsWordActiveState(preset) ? currentWordIndex(page, ms) : -1;
@@ -1318,7 +1316,7 @@ function measureCaptionBlockLayout(
     ms,
     {
       fontStyle,
-      fontWeight: clamp(preset.fontWeight || 400, 100, 1000),
+      fontWeight,
       resolvedFont,
       letterSpacing,
     },
@@ -1326,8 +1324,9 @@ function measureCaptionBlockLayout(
 
   let bilingualH = 0;
   let bilingualW = 0;
+  let bilingualFontPx = 0;
   if (bilingualText) {
-    const bilingualFontPx =
+    bilingualFontPx =
       template === 'netflix'
         ? 42 * resScale
         : template === 'tiktok'
@@ -1353,22 +1352,13 @@ function measureCaptionBlockLayout(
   const align = preset.textAlign ?? placement.horizontal;
   const wordGap = fontPx * 0.2;
 
+  const lineWidths: number[] = [];
   let minLeft = Infinity;
   let maxRight = -Infinity;
   for (let li = 0; li < lines.length; li += 1) {
     const lineTokens = lines[li]!;
-    let lineW = 0;
-    for (let ti = 0; ti < lineTokens.length; ti += 1) {
-      const tok = lineTokens[ti]!;
-      const prev = ti > 0 ? lineTokens[ti - 1]!.word : undefined;
-      const needsGap =
-        ti > 0 &&
-        !preset.wholeLine &&
-        prev !== undefined &&
-        joinCaptionWords([prev, tok.word]) !== `${prev.text}${tok.word.text}`;
-      if (needsGap) lineW += wordGap;
-      lineW += tok.width + tok.boxPadX * 2;
-    }
+    const lineW = measureRenderedLineWidth(lineTokens, fontPx, preset.wholeLine);
+    lineWidths.push(lineW);
     const lineStart =
       align === 'left'
         ? placement.xCenter - placement.maxWidth / 2
@@ -1394,8 +1384,22 @@ function measureCaptionBlockLayout(
   const borderW = Math.max(0, preset.boxBorderWidth ?? 0);
 
   return {
+    block,
+    template,
     placement,
     fontPx,
+    resolvedFont,
+    fontStyle,
+    fontWeight,
+    letterSpacing,
+    lines,
+    lineWidths,
+    lineHeightPx,
+    wordGap,
+    bilingualText,
+    bilingualFontPx,
+    bilingualH,
+    bilingualW,
     pageOpacity,
     pageTranslateY,
     pageScale,
@@ -1403,6 +1407,8 @@ function measureCaptionBlockLayout(
     totalBlockH,
     minLeft,
     maxRight,
+    align,
+    textShadow,
     strokeW,
     borderW,
     shadowBlur,
@@ -1411,27 +1417,38 @@ function measureCaptionBlockLayout(
   };
 }
 
-export function computeCaptionOverlayBounds(
+export interface PreparedCaptionOverlayLayout {
+  bounds: { x: number; y: number; width: number; height: number } | null;
+  preparedBlocks: PreparedCaptionBlockLayout[];
+}
+
+export function prepareCaptionOverlayLayout(
   overlay: PlannedCaptionOverlay,
   width: number,
   height: number,
   fonts?: FontRegistry,
-): { x: number; y: number; width: number; height: number } | null {
-  const blocks = resolveCaptionOverlayBlocks(overlay);
-  if (blocks.length === 0) return null;
+  preResolvedBlocks?: readonly PlacedCaptionBlock[],
+  measureCtx?: Canvas2DContextLike,
+): PreparedCaptionOverlayLayout {
+  const blocks = preResolvedBlocks ?? resolveCaptionOverlayBlocks(overlay);
+  if (blocks.length === 0) {
+    return { bounds: null, preparedBlocks: [] };
+  }
 
   const { captions, timelineMs: ms } = overlay;
-  const ctx = getCaptionMeasureCtx();
+  const ctx = measureCtx ?? getCaptionMeasureCtx();
   const resScale = height / 1080;
 
   let globalMinX = Infinity;
   let globalMinY = Infinity;
   let globalMaxX = -Infinity;
   let globalMaxY = -Infinity;
+  const preparedBlocks: PreparedCaptionBlockLayout[] = [];
 
   for (const block of blocks) {
     const m = measureCaptionBlockLayout(ctx, block, captions.template, width, height, ms, fonts);
     if (!m || m.pageOpacity <= 0.002) continue;
+    preparedBlocks.push(m);
 
     const { placement, fontPx, pageTranslateY, pageScale, blockTopY, totalBlockH, minLeft, maxRight, strokeW, borderW, shadowBlur, shadowOffX, shadowOffY } = m;
     const padX = Math.max(48 * resScale, strokeW + borderW + shadowBlur * 2.5 + shadowOffX + fontPx * 0.45);
@@ -1471,7 +1488,7 @@ export function computeCaptionOverlayBounds(
   }
 
   if (!Number.isFinite(globalMinX) || globalMaxX <= 0 || globalMaxY <= 0) {
-    return null;
+    return { bounds: null, preparedBlocks };
   }
   const x0 = Math.max(0, Math.floor(globalMinX / 32) * 32);
   const y0 = Math.max(0, Math.floor(globalMinY / 32) * 32);
@@ -1479,11 +1496,33 @@ export function computeCaptionOverlayBounds(
   const y1 = Math.min(height, Math.ceil(globalMaxY / 32) * 32);
   const cropW = Math.max(0, x1 - x0);
   const cropH = Math.max(0, y1 - y0);
-  if (cropW <= 0 || cropH <= 0) return null;
-  if (cropW * cropH >= width * height * 0.78) {
-    return { x: 0, y: 0, width, height };
+  if (cropW <= 0 || cropH <= 0) {
+    return { bounds: null, preparedBlocks };
   }
-  return { x: x0, y: y0, width: cropW, height: cropH };
+  const bounds =
+    cropW * cropH >= width * height * 0.78
+      ? { x: 0, y: 0, width, height }
+      : { x: x0, y: y0, width: cropW, height: cropH };
+  return { bounds, preparedBlocks };
+}
+
+export function renderPreparedCaptionOverlayToContext(
+  ctx: Canvas2DContextLike,
+  prepared: PreparedCaptionOverlayLayout,
+  height: number,
+): void {
+  for (const blockLayout of prepared.preparedBlocks) {
+    renderCaptionBlock(ctx, blockLayout, height);
+  }
+}
+
+export function computeCaptionOverlayBounds(
+  overlay: PlannedCaptionOverlay,
+  width: number,
+  height: number,
+  fonts?: FontRegistry,
+): { x: number; y: number; width: number; height: number } | null {
+  return prepareCaptionOverlayLayout(overlay, width, height, fonts).bounds;
 }
 
 export interface MeasuredCaptionPoint {
@@ -1522,7 +1561,7 @@ export function measureCaptionOverlayGeometry(
   const resScale = height / 1080;
 
   let primaryBlock: PlacedCaptionBlock | null = null;
-  let primaryMetrics: MeasuredBlockMetrics | null = null;
+  let primaryMetrics: PreparedCaptionBlockLayout | null = null;
   for (const block of blocks) {
     const m = measureCaptionBlockLayout(ctx, block, captions.template, width, height, ms, fonts);
     if (m) {
@@ -1627,18 +1666,6 @@ export function renderCaptionsOverlayToContext(
   height: number,
   fonts?: FontRegistry,
 ): void {
-  const blocks = resolveCaptionOverlayBlocks(overlay);
-  if (blocks.length === 0) return;
-  const { captions, timelineMs } = overlay;
-  for (const block of blocks) {
-    renderCaptionBlock(
-      ctx,
-      block,
-      captions.template,
-      width,
-      height,
-      timelineMs,
-      fonts,
-    );
-  }
+  const prepared = prepareCaptionOverlayLayout(overlay, width, height, fonts, undefined, ctx);
+  renderPreparedCaptionOverlayToContext(ctx, prepared, height);
 }

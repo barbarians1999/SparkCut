@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { useT } from '../i18n/locale';
 import type { ProjectLockStatus } from '../types';
+import { ModalShell } from './ui/ModalShell';
 
 export interface MultiWindowConflictBannerProps {
   lockStatus: ProjectLockStatus;
@@ -102,19 +103,14 @@ export function MultiWindowConflictBanner({
   }
 
   return (
-    <div
-      className="zrjd-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={tt('多窗口编辑冲突提醒', 'Multi-Window Editing Conflict')}
-      data-multi-window-conflict="modal"
-      style={{ zIndex: 9990 }}
+    <ModalShell
+      ariaLabel={tt('多窗口编辑冲突提醒', 'Multi-Window Editing Conflict')}
+      closeOnBackdrop={false}
+      closeOnEscape={false}
+      backdropDataProps={{ 'data-multi-window-conflict': 'modal' }}
+      backdropStyle={{ zIndex: 9990 }}
+      modalStyle={{ width: 'min(490px, 92vw)' }}
     >
-      <div
-        className="zrjd-modal"
-        style={{ width: 'min(490px, 92vw)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="zrjd-modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <AlertTriangle size={16} color="var(--cc-gold, #e6b84c)" />
@@ -158,7 +154,6 @@ export function MultiWindowConflictBanner({
               : tt('在此窗口接管编辑', 'Take Over Editing')}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

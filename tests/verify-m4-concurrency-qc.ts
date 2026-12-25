@@ -1,196 +1,26 @@
-import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import net from 'node:net';
 import path from 'node:path';
 import {
   getProjectLockPath,
   readProject,
 } from '../src/core/projectStore';
-import { findElectronBinary, findElectronMainEntry, HeadlessExportRunner, type ExportProgressEvent } from '../src/server/HeadlessExportRunner';
+import { HeadlessExportRunner, type ExportProgressEvent } from '../src/server/HeadlessExportRunner';
 import { getDiscoveryPath, startHttpMcpServer } from '../src/server/McpServer';
 import { SessionEngine } from '../src/server/SessionEngine';
+import { ElectronCdpSession } from './cdp-test-harness';
 import {
   assert,
   assertNonBlankSurface,
   cleanDir,
   decodeImageToRgba,
-  REPO_ROOT,
-  runProcess,
   synthesizeSpeechAndBgmWav,
   synthesizeTestImage,
   synthesizeTestMp4,
   TEST_DATA_ROOT,
 } from './test-helpers';
 
-// ── Minimal CDP Helper for Zombie Session UI Verification ────────────────────
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === 'string') {
-        srv.close(() => reject(new Error('Failed to get free port')));
-        return;
-      }
-      const p = addr.port;
-      srv.close(() => resolve(p));
-    });
-  });
-}
-
-async function waitForPageWsUrl(port: number, timeoutMs = 25_000): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/json/list`);
-      if (res.ok) {
-        const list = (await res.json()) as Array<{ type?: string; url?: string; webSocketDebuggerUrl?: string }>;
-        const target = list.find(
-          (t) => t.type === 'page' && t.webSocketDebuggerUrl && !String(t.url ?? '').startsWith('devtools://'),
-        );
-        if (target?.webSocketDebuggerUrl) return target.webSocketDebuggerUrl;
-      }
-    } catch {
-      // retry
-    }
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  throw new Error(`CDP target did not appear on port ${port}`);
-}
-
-class SimpleCdp {
-  private ws: WebSocket;
-  private nextId = 1;
-  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
-
-  private constructor(ws: WebSocket) {
-    this.ws = ws;
-    ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(String(ev.data)) as { id?: number; result?: unknown; error?: { message?: string } };
-      if (typeof msg.id === 'number') {
-        const entry = this.pending.get(msg.id);
-        if (entry) {
-          this.pending.delete(msg.id);
-          if (msg.error) entry.reject(new Error(msg.error.message ?? 'CDP error'));
-          else entry.resolve(msg.result);
-        }
-      }
-    });
-  }
-
-  static async connect(wsUrl: string): Promise<SimpleCdp> {
-    const ws = new WebSocket(wsUrl);
-    await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('CDP connect timeout')), 10_000);
-      ws.addEventListener('open', () => {
-        clearTimeout(t);
-        resolve();
-      });
-      ws.addEventListener('error', (e) => {
-        clearTimeout(t);
-        reject(new Error(String(e)));
-      });
-    });
-    const client = new SimpleCdp(ws);
-    await client.send('Page.enable');
-    await client.send('Runtime.enable');
-    return client;
-  }
-
-  send<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T> {
-    const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
-      const t = setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          reject(new Error(`CDP timeout: ${method}`));
-        }
-      }, 20_000);
-      this.pending.set(id, {
-        resolve: (v) => {
-          clearTimeout(t);
-          resolve(v as T);
-        },
-        reject: (e) => {
-          clearTimeout(t);
-          reject(e);
-        },
-      });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  async evalJs<T>(expression: string): Promise<T> {
-    const res = await this.send<{
-      result?: { value?: T };
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-    if (res.exceptionDetails) {
-      throw new Error(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? 'evalJs error');
-    }
-    return res.result?.value as T;
-  }
-
-  async waitFor(expr: string, desc: string, timeoutMs = 20_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        if (await this.evalJs<boolean>(expr)) return;
-      } catch {
-        // ignore transient reload errors
-      }
-      await new Promise((r) => setTimeout(r, 150));
-    }
-    throw new Error(`Timed out waiting for: ${desc}`);
-  }
-
-  close(): void {
-    try {
-      this.ws.close();
-    } catch {
-      // ignore
-    }
-  }
-}
-
-async function listChildPidsWindows(parentPid: number): Promise<number[]> {
-  if (process.platform !== 'win32') return [];
-  const res = await runProcess('pwsh', [
-    '-NoProfile',
-    '-Command',
-    `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${parentPid}" | Select-Object -ExpandProperty ProcessId`,
-  ]).catch(() => ({ stdout: '', stderr: '', exitCode: 1 }));
-  return res.stdout
-    .split(/\r?\n/)
-    .map((s) => Number(s.trim()))
-    .filter((n) => Number.isFinite(n) && n > 0);
-}
-
-async function isPidRunning(pid: number): Promise<boolean> {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function killProcessTree(pid: number): Promise<void> {
-  if (!pid || pid <= 0) return;
-  if (process.platform === 'win32') {
-    await runProcess('taskkill', ['/PID', String(pid), '/T', '/F']).catch(() => {});
-  } else {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // ignore
-    }
-  }
-}
+// Shared CDP & Electron lifecycle helpers live in ./cdp-test-harness
 
 // ── [1/6] Lock-Free Concurrent Reads/Frame Capture vs Single-Writer Mutex ────
 
@@ -386,27 +216,9 @@ async function testZombieSessionRecovery(workDir: string): Promise<void> {
     'utf8',
   );
 
-  const electronBin = findElectronBinary(REPO_ROOT);
-  const mainEntry = findElectronMainEntry(REPO_ROOT);
-  const cdpPort = await getFreePort();
-  const env: NodeJS.ProcessEnv = { ...process.env, ZRJD2_DATA_DIR: uiDataDir };
-  delete env.ELECTRON_RUN_AS_NODE;
-  delete env.ZRJD_SMOKE;
-
-  const child = spawn(
-    electronBin,
-    [mainEntry, `--remote-debugging-port=${cdpPort}`, '--remote-allow-origins=*'],
-    { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
-  );
-  const electronPid = child.pid ?? 0;
-  const exitPromise = new Promise<number>((resolve) => {
-    child.on('close', (code) => resolve(code ?? 1));
-  });
-
-  let cdp: SimpleCdp | null = null;
+  const session = await ElectronCdpSession.launch({ dataDir: uiDataDir, viewport: false });
+  const cdp = session.cdp;
   try {
-    const wsUrl = await waitForPageWsUrl(cdpPort, 25_000);
-    cdp = await SimpleCdp.connect(wsUrl);
     await cdp.waitFor(
       `Boolean(document.querySelector('.zrjd-dashboard') && document.querySelector('.zrjd-project-actions .zrjd-btn-primary'))`,
       'Dashboard ready for Zombie UI test',
@@ -433,27 +245,9 @@ async function testZombieSessionRecovery(workDir: string): Promise<void> {
     assert(postEdit?.ok === true, 'Post-force-release UI edit failed');
 
     await new Promise((r) => setTimeout(r, 250));
-    await cdp.evalJs(`window.zrjdApi.windowControl('close')`).catch(() => {});
-    const exitCode = await Promise.race([
-      exitPromise,
-      new Promise<number>((resolve) => setTimeout(() => resolve(-1), 15_000)),
-    ]);
-    cdp.close();
-    cdp = null;
-    if (exitCode !== 0) {
-      await killProcessTree(electronPid);
-      throw new Error(`Zombie UI Electron did not exit cleanly (code=${exitCode})`);
-    }
-    await new Promise((r) => setTimeout(r, 350));
-    if (electronPid > 0) {
-      assert(!(await isPidRunning(electronPid)), `Electron PID ${electronPid} still running`);
-      assert((await listChildPidsWindows(electronPid)).length === 0, 'Orphan child processes remained');
-    }
+    await session.close({ method: 'ipc', timeoutMs: 15_000, label: 'ZombieUI' });
   } finally {
-    if (cdp) cdp.close();
-    if (electronPid > 0 && (await isPidRunning(electronPid))) {
-      await killProcessTree(electronPid);
-    }
+    await session.close({ method: 'kill', requireZeroExit: false, verifyNoOrphans: false });
   }
 
   console.log('PASS [3/6]: Zombie session auto-detection & force release (API + Electron UI) verified.');

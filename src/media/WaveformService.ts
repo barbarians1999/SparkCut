@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { clamp, clamp01 } from '../core/math';
 import { getPlatformAdapter } from '../platform/index';
+import { createAbortError, killProcessTree, unlinkWithRetry } from '../platform/processUtils';
 import { probeMedia } from './ffprobe';
 
 const WAVEFORM_SAMPLE_RATE = 8000;
@@ -63,8 +65,24 @@ const audioProbeCache = new Map<string, CachedAudioProbeMeta>();
 const inflightAudioProbes = new Map<string, Promise<CachedAudioProbeMeta>>();
 const inflightWaveforms = new Map<string, InflightWaveformJob>();
 const pendingWaveformRuns: QueuedWaveformRun[] = [];
+const activeProcs = new Set<ChildProcess>();
 let activeWaveformRuns = 0;
 let currentWaveformViewport: WaveformViewportContext = { epoch: 0 };
+
+export function disposeWaveformService(): void {
+  for (const job of inflightWaveforms.values()) {
+    job.controller.abort();
+  }
+  inflightWaveforms.clear();
+  while (pendingWaveformRuns.length > 0) {
+    const q = pendingWaveformRuns.shift()!;
+    q.reject(createAbortError('Waveform service disposed'));
+  }
+  for (const proc of activeProcs) {
+    killProcessTree(proc);
+  }
+  activeProcs.clear();
+}
 
 function waveformTaskScore(item: Pick<QueuedWaveformRun, 'priority' | 'viewportEpoch'>): number {
   const epochPenalty = Math.max(0, (currentWaveformViewport.epoch ?? 0) - item.viewportEpoch) * 1_000_000_000;
@@ -83,7 +101,7 @@ function pumpWaveformQueue(): void {
   while (activeWaveformRuns < MAX_CONCURRENT_WAVEFORMS && pendingWaveformRuns.length > 0) {
     const next = pendingWaveformRuns.shift()!;
     if (next.signal.aborted) {
-      next.reject(createAbortError());
+      next.reject(createAbortError('Waveform extraction aborted'));
       continue;
     }
     activeWaveformRuns += 1;
@@ -101,7 +119,7 @@ function scheduleWaveformRun(
   task: Omit<QueuedWaveformRun, 'resolve' | 'reject'>,
 ): Promise<WaveformPeaksResult> {
   if (task.signal.aborted) {
-    return Promise.reject(createAbortError());
+    return Promise.reject(createAbortError('Waveform extraction aborted'));
   }
   return new Promise<WaveformPeaksResult>((resolve, reject) => {
     const entry: QueuedWaveformRun = { ...task, resolve, reject };
@@ -109,7 +127,7 @@ function scheduleWaveformRun(
       const idx = pendingWaveformRuns.indexOf(entry);
       if (idx >= 0) {
         pendingWaveformRuns.splice(idx, 1);
-        reject(createAbortError());
+        reject(createAbortError('Waveform extraction aborted'));
       }
     };
     entry.resolve = (res) => {
@@ -147,7 +165,7 @@ export function abortStaleWaveformRequests(minEpoch?: number): number {
         inflightWaveforms.delete(q.keyHash);
         job.controller.abort();
       }
-      q.reject(createAbortError());
+      q.reject(createAbortError('Waveform extraction aborted'));
       aborted += 1;
     }
   }
@@ -191,32 +209,9 @@ async function getLightAudioProbeMeta(
   return pending;
 }
 
-async function unlinkWithRetry(filePath: string): Promise<void> {
-  const delays = [0, 20, 60, 120];
-  for (let i = 0; i < delays.length; i += 1) {
-    if (delays[i]! > 0) {
-      await new Promise((r) => setTimeout(r, delays[i]!));
-    }
-    try {
-      await unlink(filePath);
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT') return;
-      if (i === delays.length - 1) return;
-    }
-  }
-}
-
-function createAbortError(): Error {
-  const err = new Error('Waveform extraction aborted');
-  err.name = 'AbortError';
-  return err;
-}
-
 function clampSamples(raw: number | undefined): number {
   if (raw === undefined || !Number.isFinite(raw)) return DEFAULT_SAMPLES;
-  return Math.max(16, Math.min(MAX_SAMPLES, Math.round(raw)));
+  return clamp(Math.round(raw), 16, MAX_SAMPLES);
 }
 
 function resampleToTarget(subBins: readonly number[], targetCount: number): number[] {
@@ -233,7 +228,7 @@ function resampleToTarget(subBins: readonly number[], targetCount: number): numb
       const v = subBins[j] ?? 0;
       if (v > maxVal) maxVal = v;
     }
-    const clamped = Math.max(0, Math.min(1, maxVal));
+    const clamped = clamp01(maxVal);
     out[i] = Math.round(clamped * 255);
   }
   return out;
@@ -247,7 +242,7 @@ function decodePcmPeaks(
 ): Promise<{ samples: number[]; decodedSampleCount: number }> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(createAbortError());
+      reject(createAbortError('Waveform extraction aborted'));
       return;
     }
 
@@ -274,6 +269,7 @@ function decodePcmPeaks(
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
+    activeProcs.add(proc);
 
     let carry: Buffer | null = null;
     let stderr = '';
@@ -315,13 +311,7 @@ function decodePcmPeaks(
       } catch {
         // ignore
       }
-      try {
-        if (proc.exitCode === null && proc.signalCode === null && !proc.killed) {
-          proc.kill('SIGKILL');
-        }
-      } catch {
-        // ignore
-      }
+      killProcessTree(proc);
     };
 
     const onAbort = () => killChild();
@@ -330,6 +320,7 @@ function decodePcmPeaks(
       timedOut = true;
       killChild();
     }, WAVEFORM_TIMEOUT_MS);
+    timer.unref?.();
 
     signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -358,6 +349,7 @@ function decodePcmPeaks(
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      activeProcs.delete(proc);
       reject(err);
     });
 
@@ -366,8 +358,9 @@ function decodePcmPeaks(
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
+      activeProcs.delete(proc);
       if (signal?.aborted) {
-        reject(createAbortError());
+        reject(createAbortError('Waveform extraction aborted'));
         return;
       }
       if (timedOut) {
@@ -395,7 +388,7 @@ function awaitWaveformWithSignal(
   signal: AbortSignal | undefined,
 ): Promise<WaveformPeaksResult> {
   if (signal?.aborted) {
-    return Promise.reject(createAbortError());
+    return Promise.reject(createAbortError('Waveform extraction aborted'));
   }
   const subToken = Symbol('waveform-subscriber');
   entry.activeSubscribers.add(subToken);
@@ -427,7 +420,7 @@ function awaitWaveformWithSignal(
           () => {
             if (!settled) {
               settled = true;
-              reject(createAbortError());
+              reject(createAbortError('Waveform extraction aborted'));
             }
           },
           (err) => {
@@ -439,7 +432,7 @@ function awaitWaveformWithSignal(
         );
       } else {
         settled = true;
-        reject(createAbortError());
+        reject(createAbortError('Waveform extraction aborted'));
       }
     };
 
@@ -466,7 +459,7 @@ export async function extractWaveformPeaks(
   opts: ExtractWaveformOptions,
 ): Promise<WaveformPeaksResult> {
   if (opts.signal?.aborted) {
-    throw createAbortError();
+    throw createAbortError('Waveform extraction aborted');
   }
 
   const adapter = getPlatformAdapter();
@@ -502,7 +495,7 @@ export async function extractWaveformPeaks(
   }
 
   if (opts.signal?.aborted) {
-    throw createAbortError();
+    throw createAbortError('Waveform extraction aborted');
   }
 
   let entry = inflightWaveforms.get(keyHash);
@@ -521,11 +514,11 @@ export async function extractWaveformPeaks(
       signal: controller.signal,
       run: async (): Promise<WaveformPeaksResult> => {
         if (controller.signal.aborted) {
-          throw createAbortError();
+          throw createAbortError('Waveform extraction aborted');
         }
         const probed = await getLightAudioProbeMeta(normalized, st.size, st.mtimeMs, opts.ffprobePath);
         if (controller.signal.aborted) {
-          throw createAbortError();
+          throw createAbortError('Waveform extraction aborted');
         }
 
         await mkdir(waveformsDir, { recursive: true });
@@ -557,7 +550,7 @@ export async function extractWaveformPeaks(
           }
 
           if (controller.signal.aborted) {
-            throw createAbortError();
+            throw createAbortError('Waveform extraction aborted');
           }
 
           await writeFile(tmpPath, JSON.stringify(result), 'utf8');

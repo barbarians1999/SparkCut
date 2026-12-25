@@ -15,6 +15,7 @@ import type {
   TextAnchor,
   TextEntrance,
   TextUnderlineMode,
+  TextWritingMode,
   VectorShapeKind,
 } from '../core/types';
 import {
@@ -91,6 +92,7 @@ export interface ResolvedTextStyle {
   maxWidth?: number;
   align: 'left' | 'center' | 'right';
   anchor: TextAnchor;
+  writingMode: TextWritingMode;
   fontFamily: string;
   fontAssetId?: string;
   fontStyle: 'normal' | 'italic';
@@ -118,6 +120,8 @@ export interface ResolvedTextStyle {
   entranceFrames: number;
   exit: TextEntrance;
   exitFrames: number;
+  typewriterCursor: boolean;
+  typewriterCursorColor: string;
   strikeAnimated: boolean;
   strikeColor: string;
   strikeThickness: number;
@@ -163,6 +167,8 @@ export function resolveTextStyle(
 
   const anchor: TextAnchor =
     merged.anchor === 'top-left' || merged.anchor === 'middle-left' ? merged.anchor : 'center';
+  const writingMode: TextWritingMode =
+    merged.writingMode === 'vertical-rl' ? 'vertical-rl' : 'horizontal';
   const defaultAlign: 'left' | 'center' | 'right' = anchor === 'center' ? 'center' : 'left';
   const align =
     merged.align === 'left' || merged.align === 'right' || merged.align === 'center'
@@ -220,6 +226,10 @@ export function resolveTextStyle(
       ? clamp(Math.round(rawMaxWidth), 80, 3840)
       : undefined;
 
+  const color = str(merged.color, '#ffffff');
+  const typewriterCursor = merged.typewriterCursor === true;
+  const typewriterCursorColor = str(merged.typewriterCursorColor, color);
+
   return {
     fontFamily,
     fontAssetId,
@@ -248,6 +258,8 @@ export function resolveTextStyle(
     entranceFrames: Math.round(num(merged.entranceFrames, 12, 1, 300)),
     exit,
     exitFrames: Math.round(num(merged.exitFrames, 12, 1, 300)),
+    typewriterCursor,
+    typewriterCursorColor,
     strikeAnimated: merged.strikeAnimated === true,
     strikeColor: str(merged.strikeColor, '#c83228'),
     strikeThickness: num(merged.strikeThickness, 6, 2, 24),
@@ -267,11 +279,12 @@ export function resolveTextStyle(
     underlineDurationSec: num(merged.underlineDurationSec, 0.35, 0.05, 5),
     fontSize: num(merged.fontSize, 96, 24, 300),
     fontWeight: num(merged.fontWeight, 400, 100, 900),
-    color: str(merged.color, '#ffffff'),
+    color,
     text: String(merged.text ?? '文字'),
     maxWidth,
     align,
     anchor,
+    writingMode,
   };
 }
 
@@ -299,6 +312,7 @@ interface TitleMotionTransform {
   clipRightPct: number; // 0..100
   blurPx: number;
   extraLetterSpacing: number;
+  motionBlurX: number; // horizontal streak tail in design px
 }
 
 function evalTitleBlockMotion(
@@ -306,6 +320,7 @@ function evalTitleBlockMotion(
   progress: number,
   blockW: number,
   blockH: number,
+  dw = 1920,
 ): TitleMotionTransform {
   const p = clamp01(progress);
   const base: TitleMotionTransform = {
@@ -316,6 +331,7 @@ function evalTitleBlockMotion(
     clipRightPct: 0,
     blurPx: 0,
     extraLetterSpacing: 0,
+    motionBlurX: 0,
   };
   switch (kind) {
     case 'wipe':
@@ -354,6 +370,25 @@ function evalTitleBlockMotion(
     case 'slide-right':
       base.translateX = (p - 1) * blockW;
       break;
+    case 'whip-left':
+    case 'whip-right': {
+      const dist = Math.max(blockW * 1.15, dw * 0.45);
+      const sign = kind === 'whip-left' ? -1 : 1;
+      const decay = Math.pow(1 - p, 2.85);
+      const osc = Math.cos(p * Math.PI * 1.55);
+      const dispFactor = p >= 1 ? 0 : decay * osc;
+      const dFactorDp =
+        p >= 1
+          ? 0
+          : -2.85 * Math.pow(1 - p, 1.85) * osc -
+            Math.PI * 1.55 * decay * Math.sin(p * Math.PI * 1.55);
+      const speed = Math.abs(dFactorDp);
+      base.opacity = clamp01(p * 3.5);
+      base.translateX = sign * dist * dispFactor;
+      base.motionBlurX =
+        p >= 1 ? 0 : -Math.sign(sign * dFactorDp || sign) * clamp(speed * 14, 0, 56);
+      break;
+    }
     case 'highlighter':
       if (p < 1) base.opacity = Math.min(1, p * 1.4);
       break;
@@ -450,7 +485,9 @@ export function computeTextAnimationState(
   const hasContinuousEffects =
     style.strikeAnimated ||
     style.highlightAnimated ||
-    style.underlineMode !== 'none';
+    style.underlineMode !== 'none' ||
+    (style.typewriterCursor &&
+      (style.entrance === 'typewriter' || style.exit === 'typewriter'));
   void fps;
   return {
     entrance: progress.entrance,
@@ -467,6 +504,179 @@ function getTextMeasureCtx(): Canvas2DContextLike {
   return textMeasureCanvas.ctx;
 }
 
+function wrapVerticalColumns(
+  text: string,
+  maxColH: number,
+  charAdvance: number,
+): string[] {
+  const paragraphs = text.split('\n');
+  const cols: string[] = [];
+  const safeMaxH = Math.max(charAdvance, maxColH);
+  for (const para of paragraphs) {
+    if (!para) {
+      cols.push('');
+      continue;
+    }
+    let current = '';
+    let count = 0;
+    const tokens = segmentGraphemes(para);
+    for (const ch of tokens) {
+      if (count > 0 && (count + 1) * charAdvance > safeMaxH) {
+        cols.push(current);
+        if (ch === ' ') {
+          current = '';
+          count = 0;
+        } else {
+          current = ch;
+          count = 1;
+        }
+      } else {
+        current += ch;
+        count += 1;
+      }
+    }
+    if (current || para === '') cols.push(current);
+  }
+  return cols.length ? cols : [''];
+}
+
+export interface TextLayoutBox {
+  writingMode: TextWritingMode;
+  lines: string[];
+  lineWidths: number[];
+  lineAdvance: number;
+  charAdvance: number;
+  colHeights: number[];
+  textBlockW: number;
+  textBlockH: number;
+  perLineActive: boolean;
+  padL: number;
+  padR: number;
+  padT: number;
+  padB: number;
+  boxW: number;
+  boxH: number;
+  boxX: number;
+  boxY: number;
+}
+
+export function computeTextLayoutBox(
+  ctx: Canvas2DContextLike | null | undefined,
+  style: ResolvedTextStyle,
+  dw: number,
+  dh: number,
+  effectiveLetterSpacing: number = style.letterSpacing,
+): TextLayoutBox {
+  const measureCtx = ctx ?? getTextMeasureCtx();
+  setCanvasFont(measureCtx, {
+    fontStyle: style.fontStyle,
+    fontWeight: style.fontWeight,
+    fontSize: style.fontSize,
+    fontFamily: style.fontFamily,
+    letterSpacing: effectiveLetterSpacing,
+  });
+
+  const lineAdvance = style.fontSize * style.lineHeight;
+  const charAdvance = Math.max(style.fontSize * 0.5, style.fontSize * 1.05 + effectiveLetterSpacing);
+  const accentLeft = style.accentBarPosition === 'left' ? style.accentBarWidth : 0;
+  const accentTop = style.accentBarPosition === 'top' ? style.accentBarWidth : 0;
+  const perLineActive = style.underlineMode === 'per-line-baseline';
+
+  let lines: string[];
+  let lineWidths: number[];
+  let colHeights: number[];
+  let textBlockW: number;
+  let textBlockH: number;
+  let padL: number;
+  let padR: number;
+  let padT: number;
+  let padB: number;
+
+  if (style.writingMode === 'vertical-rl') {
+    const safeDhMax = Math.max(120, dh - TEXT_ANCHOR_MARGIN_Y * 2);
+    const maxColH =
+      style.maxWidth !== undefined
+        ? clamp(style.maxWidth, 80, safeDhMax)
+        : safeDhMax;
+    lines = wrapVerticalColumns(style.text, maxColH, charAdvance);
+    colHeights = lines.map((col) => segmentGraphemes(col).length * charAdvance);
+    lineWidths = lines.map(() => lineAdvance);
+    const measuredMaxColH = Math.max(charAdvance, ...colHeights);
+    textBlockW = Math.max(lineAdvance, lines.length * lineAdvance);
+    textBlockH =
+      style.maxWidth !== undefined
+        ? Math.max(maxColH, measuredMaxColH)
+        : Math.max(charAdvance, measuredMaxColH);
+
+    const extraUnderlineRight = perLineActive
+      ? style.underlineOffsetPx + style.underlineThickness + 2
+      : 0;
+    padL = style.backgroundPaddingX + accentLeft;
+    padR = style.backgroundPaddingX + extraUnderlineRight;
+    padT = style.backgroundPaddingY + accentTop;
+    padB = style.backgroundPaddingY;
+  } else {
+    const maxTextW =
+      style.maxWidth !== undefined
+        ? Math.max(80, style.maxWidth)
+        : Math.max(120, dw - TEXT_ANCHOR_MARGIN_X * 2);
+    lines = wrapTextLines(measureCtx, style.text, maxTextW, effectiveLetterSpacing);
+    lineWidths = lines.map((l) => measureTextWithSpacing(measureCtx, l, effectiveLetterSpacing));
+    colHeights = lines.map(() => lineAdvance);
+    const measuredTextW = Math.max(style.fontSize * 0.5, ...lineWidths);
+    textBlockW =
+      style.maxWidth !== undefined ? Math.max(maxTextW, measuredTextW) : measuredTextW;
+    textBlockH = Math.max(lineAdvance, lines.length * lineAdvance);
+
+    const extraUnderlineBottom = perLineActive
+      ? style.underlineOffsetPx + style.underlineThickness + 2
+      : 0;
+    padL = style.backgroundPaddingX + accentLeft;
+    padR = style.backgroundPaddingX;
+    padT = style.backgroundPaddingY + accentTop;
+    padB = style.backgroundPaddingY + extraUnderlineBottom;
+  }
+
+  const boxW = textBlockW + padL + padR;
+  const boxH = textBlockH + padT + padB;
+
+  let boxX = (dw - boxW) / 2;
+  let boxY = (dh - boxH) / 2;
+
+  if (style.anchor === 'top-left') {
+    boxX = TEXT_ANCHOR_MARGIN_X;
+    boxY = TEXT_ANCHOR_MARGIN_Y;
+  } else if (style.anchor === 'middle-left') {
+    boxX = TEXT_ANCHOR_MARGIN_X;
+    boxY = (dh - boxH) / 2;
+  } else {
+    if (style.align === 'left') boxX = TEXT_ANCHOR_MARGIN_X;
+    else if (style.align === 'right') boxX = dw - TEXT_ANCHOR_MARGIN_X - boxW;
+    else boxX = (dw - boxW) / 2;
+    boxY = (dh - boxH) / 2;
+  }
+
+  return {
+    writingMode: style.writingMode,
+    lines,
+    lineWidths,
+    lineAdvance,
+    charAdvance,
+    colHeights,
+    textBlockW,
+    textBlockH,
+    perLineActive,
+    padL,
+    padR,
+    padT,
+    padB,
+    boxW,
+    boxH,
+    boxX,
+    boxY,
+  };
+}
+
 interface MeasuredTextLayout {
   style: ReturnType<typeof resolveTextStyle>;
   dw: number;
@@ -480,6 +690,8 @@ interface MeasuredTextLayout {
   lines: string[];
   lineWidths: number[];
   lineAdvance: number;
+  charAdvance: number;
+  colHeights: number[];
   textBlockW: number;
   textBlockH: number;
   perLineActive: boolean;
@@ -499,6 +711,7 @@ interface MeasuredTextLayout {
   combinedTy: number;
   combinedClipRight: number;
   combinedBlur: number;
+  combinedMotionBlurX: number;
 }
 
 function measureTextLayout(
@@ -525,59 +738,28 @@ function measureTextLayout(
   const rawExitTracking = style.exit === 'tracking' ? (1 - progress.exit) * 24 : 0;
   const effectiveLetterSpacing = style.letterSpacing + rawEntranceTracking + rawExitTracking;
 
-  setCanvasFont(ctx, {
-    fontStyle: style.fontStyle,
-    fontWeight: style.fontWeight,
-    fontSize: style.fontSize,
-    fontFamily: style.fontFamily,
-    letterSpacing: effectiveLetterSpacing,
-  });
+  const layout = computeTextLayoutBox(ctx, style, dw, dh, effectiveLetterSpacing);
+  const {
+    lines,
+    lineWidths,
+    lineAdvance,
+    charAdvance,
+    colHeights,
+    textBlockW,
+    textBlockH,
+    perLineActive,
+    padL,
+    padR,
+    padT,
+    padB,
+    boxW,
+    boxH,
+    boxX,
+    boxY,
+  } = layout;
 
-  const maxTextW =
-    style.maxWidth !== undefined
-      ? Math.max(80, style.maxWidth)
-      : Math.max(120, dw - TEXT_ANCHOR_MARGIN_X * 2);
-  const lines = wrapTextLines(ctx, style.text, maxTextW, effectiveLetterSpacing);
-  const lineAdvance = style.fontSize * style.lineHeight;
-  const lineWidths = lines.map((l) => measureTextWithSpacing(ctx, l, effectiveLetterSpacing));
-  const measuredTextW = Math.max(style.fontSize * 0.5, ...lineWidths);
-  const textBlockW =
-    style.maxWidth !== undefined ? Math.max(maxTextW, measuredTextW) : measuredTextW;
-  const textBlockH = Math.max(lineAdvance, lines.length * lineAdvance);
-
-  const accentLeft = style.accentBarPosition === 'left' ? style.accentBarWidth : 0;
-  const accentTop = style.accentBarPosition === 'top' ? style.accentBarWidth : 0;
-  const perLineActive = style.underlineMode === 'per-line-baseline';
-  const extraUnderlineBottom = perLineActive
-    ? style.underlineOffsetPx + style.underlineThickness + 2
-    : 0;
-
-  const padL = style.backgroundPaddingX + accentLeft;
-  const padR = style.backgroundPaddingX;
-  const padT = style.backgroundPaddingY + accentTop;
-  const padB = style.backgroundPaddingY + extraUnderlineBottom;
-
-  const boxW = textBlockW + padL + padR;
-  const boxH = textBlockH + padT + padB;
-
-  let boxX = (dw - boxW) / 2;
-  let boxY = (dh - boxH) / 2;
-
-  if (style.anchor === 'top-left') {
-    boxX = TEXT_ANCHOR_MARGIN_X;
-    boxY = TEXT_ANCHOR_MARGIN_Y;
-  } else if (style.anchor === 'middle-left') {
-    boxX = TEXT_ANCHOR_MARGIN_X;
-    boxY = (dh - boxH) / 2;
-  } else {
-    if (style.align === 'left') boxX = TEXT_ANCHOR_MARGIN_X;
-    else if (style.align === 'right') boxX = dw - TEXT_ANCHOR_MARGIN_X - boxW;
-    else boxX = (dw - boxW) / 2;
-    boxY = (dh - boxH) / 2;
-  }
-
-  const entMotion = evalTitleBlockMotion(style.entrance, progress.entrance, boxW, boxH);
-  const extMotion = evalTitleBlockMotion(style.exit, progress.exit, boxW, boxH);
+  const entMotion = evalTitleBlockMotion(style.entrance, progress.entrance, boxW, boxH, dw);
+  const extMotion = evalTitleBlockMotion(style.exit, progress.exit, boxW, boxH, dw);
   const totalOpacity = clamp01(entMotion.opacity * extMotion.opacity);
 
   return {
@@ -593,6 +775,8 @@ function measureTextLayout(
     lines,
     lineWidths,
     lineAdvance,
+    charAdvance,
+    colHeights,
     textBlockW,
     textBlockH,
     perLineActive,
@@ -612,6 +796,7 @@ function measureTextLayout(
     combinedTy: entMotion.translateY + extMotion.translateY,
     combinedClipRight: Math.max(entMotion.clipRightPct, extMotion.clipRightPct),
     combinedBlur: entMotion.blurPx + extMotion.blurPx,
+    combinedMotionBlurX: entMotion.motionBlurX + extMotion.motionBlurX,
   };
 }
 
@@ -636,8 +821,16 @@ export function computeTextLayerBounds(
   const shadowMinY = style.shadowEnabled ? Math.min(0, style.shadowOffsetY) - shadowPad : 0;
   const shadowMaxY = style.shadowEnabled ? Math.max(0, style.shadowOffsetY) + shadowPad : 0;
   const blurPad = skipMotion ? 0 : m.combinedBlur * 3;
-  const extraX = style.strokeWidth + style.fontSize * 0.55 + blurPad + 24;
-  const extraY = style.strokeWidth + style.fontSize * 0.55 + blurPad + m.lineAdvance * 0.5 + 24;
+  const motionBlurPadX = skipMotion ? 0 : Math.abs(m.combinedMotionBlurX);
+  const cursorActive =
+    style.typewriterCursor && (style.entrance === 'typewriter' || style.exit === 'typewriter');
+  const cursorBlockMax = Math.max(4, Math.round(style.fontSize * 0.5)) + Math.max(4, style.fontSize * 0.15);
+  const cursorPadX = cursorActive && style.writingMode !== 'vertical-rl' ? cursorBlockMax : 0;
+  const cursorPadY = cursorActive && style.writingMode === 'vertical-rl' ? cursorBlockMax : 0;
+  const extraX =
+    style.strokeWidth + style.fontSize * 0.55 + blurPad + motionBlurPadX + cursorPadX + 24;
+  const extraY =
+    style.strokeWidth + style.fontSize * 0.55 + blurPad + m.lineAdvance * 0.5 + cursorPadY + 24;
 
   const localMinX = m.boxX + shadowMinX - extraX;
   const localMaxX = m.boxX + m.boxW + shadowMaxX + extraX;
@@ -723,6 +916,50 @@ export function computeTextGpuSurfaceMotion(
   };
 }
 
+function drawVerticalGlyph(
+  ctx: Canvas2DContextLike,
+  ch: string,
+  colCenterX: number,
+  charCenterY: number,
+  style: ResolvedTextStyle,
+  glyphShadow: string | undefined,
+): void {
+  if (!ch || /^\s$/.test(ch)) return;
+  const isAsciiAlnum = /^[A-Za-z0-9]$/.test(ch);
+  ctx.save();
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  if (typeof ctx.letterSpacing === 'string') {
+    ctx.letterSpacing = '0px';
+  }
+  if (isAsciiAlnum) {
+    ctx.translate(colCenterX, charCenterY);
+    ctx.rotate(Math.PI / 2);
+    drawStyledText(ctx, ch, 0, 0, {
+      fillColor: style.color,
+      strokeColor: style.strokeColor,
+      strokeWidth: style.strokeWidth,
+      letterSpacing: 0,
+      shadowColor: glyphShadow,
+      shadowBlur: style.shadowBlur,
+      shadowOffsetX: style.shadowOffsetX,
+      shadowOffsetY: style.shadowOffsetY,
+    });
+  } else {
+    drawStyledText(ctx, ch, colCenterX, charCenterY, {
+      fillColor: style.color,
+      strokeColor: style.strokeColor,
+      strokeWidth: style.strokeWidth,
+      letterSpacing: 0,
+      shadowColor: glyphShadow,
+      shadowBlur: style.shadowBlur,
+      shadowOffsetX: style.shadowOffsetX,
+      shadowOffsetY: style.shadowOffsetY,
+    });
+  }
+  ctx.restore();
+}
+
 export function renderTextLayerToContext(
   ctx: Canvas2DContextLike,
   layer: PlannedLayer,
@@ -744,6 +981,8 @@ export function renderTextLayerToContext(
     lines,
     lineWidths,
     lineAdvance,
+    charAdvance,
+    colHeights,
     textBlockW,
     textBlockH,
     perLineActive,
@@ -759,6 +998,7 @@ export function renderTextLayerToContext(
     combinedTy,
     combinedClipRight,
     combinedBlur,
+    combinedMotionBlurX,
   } = m;
 
   const skipMotion = options?.skipBlockMotion === true;
@@ -783,51 +1023,26 @@ export function renderTextLayerToContext(
     }
 
     if (combinedClipRight > 0.01) {
-      const visibleW = Math.max(0, boxW * (1 - combinedClipRight / 100));
       ctx.beginPath();
-      ctx.rect(boxX - 24, boxY - 24, visibleW + 48, boxH + 48);
+      if (style.writingMode === 'vertical-rl') {
+        const visibleH = Math.max(0, boxH * (1 - combinedClipRight / 100));
+        ctx.rect(boxX - 24, boxY - 24, boxW + 48, visibleH + 48);
+      } else {
+        const visibleW = Math.max(0, boxW * (1 - combinedClipRight / 100));
+        ctx.rect(boxX - 24, boxY - 24, visibleW + 48, boxH + 48);
+      }
       ctx.clip();
     }
   }
 
-  // Card background + shadow + accent bar
-  const hasCardBg = style.backgroundOpacity > 0 && style.backgroundColor.trim().toLowerCase() !== 'transparent';
+  const hasCardBg =
+    style.backgroundOpacity > 0 && style.backgroundColor.trim().toLowerCase() !== 'transparent';
   const shadowRgba =
     style.shadowEnabled &&
     (style.shadowBlur > 0 || style.shadowOffsetX !== 0 || style.shadowOffsetY !== 0)
       ? cssColorWithAlpha(style.shadowColor, style.shadowOpacity / 100)
       : undefined;
 
-  if (hasCardBg) {
-    ctx.save();
-    if (shadowRgba) {
-      ctx.shadowColor = shadowRgba;
-      ctx.shadowBlur = style.shadowBlur;
-      ctx.shadowOffsetX = style.shadowOffsetX;
-      ctx.shadowOffsetY = style.shadowOffsetY;
-    }
-    ctx.fillStyle = cssColorWithAlpha(style.backgroundColor, style.backgroundOpacity / 100);
-    drawRoundedRectPath(ctx, boxX, boxY, boxW, boxH, style.backgroundRadius);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  if (style.accentBarPosition !== 'none') {
-    ctx.save();
-    if (hasCardBg && style.backgroundRadius > 0) {
-      drawRoundedRectPath(ctx, boxX, boxY, boxW, boxH, style.backgroundRadius);
-      ctx.clip();
-    }
-    ctx.fillStyle = style.accentBarColor;
-    if (style.accentBarPosition === 'left') {
-      ctx.fillRect(boxX, boxY, style.accentBarWidth, boxH);
-    } else {
-      ctx.fillRect(boxX, boxY, boxW, style.accentBarWidth);
-    }
-    ctx.restore();
-  }
-
-  // Highlighter background sweep
   const hlStartFrame = Math.max(0, style.highlightStartSec * fps);
   const hlSpanFrames = Math.max(1, style.highlightDurationSec * fps);
   const rawHlP = style.highlightAnimated
@@ -842,20 +1057,6 @@ export function renderTextLayerToContext(
   const textOriginX = boxX + padL;
   const textOriginY = boxY + padT;
 
-  if (showHighlight && hlScaleX > 0.002) {
-    const padEm = style.fontSize * 0.12;
-    const hlX = textOriginX - padEm;
-    const hlFullW = textBlockW + padEm * 2;
-    const hlH = (textBlockH * style.highlightHeightPct) / 100;
-    const hlY = textOriginY + textBlockH - hlH - style.fontSize * 0.06;
-    ctx.save();
-    ctx.fillStyle = cssColorWithAlpha(style.highlightColor, style.highlightOpacity / 100);
-    drawRoundedRectPath(ctx, hlX, hlY, hlFullW * hlScaleX, hlH, 4);
-    ctx.fill();
-    ctx.restore();
-  }
-
-  // Special text body animations: typewriter, baseline-up, stagger-up, word-stagger
   const typingProgress = Math.min(
     style.entrance === 'typewriter' ? progress.entrance : 1,
     style.exit === 'typewriter' ? progress.exit : 1,
@@ -875,67 +1076,402 @@ export function renderTextLayerToContext(
     style.exit === 'stagger-up' || style.exit === 'word-stagger' ? progress.exit : 1,
   );
 
-  // Per-line-baseline underline (behind glyphs)
-  if (perLineActive) {
-    for (let li = 0; li < lines.length; li += 1) {
-      const lw = lineWidths[li] ?? 0;
-      if (!lines[li]?.trim() || lw <= 0) continue;
-      const ulP = underlineLineProgress(
-        li,
-        localFrame,
-        fps,
-        style.underlineLineTimesSec,
-        style.underlineDurationSec,
-      );
-      if (ulP <= 0.002) continue;
-      const lineX =
-        style.align === 'center'
-          ? textOriginX + (textBlockW - lw) / 2
-          : style.align === 'right'
-            ? textOriginX + (textBlockW - lw)
-            : textOriginX;
-      const baselineBottom = textOriginY + li * lineAdvance + style.fontSize * 0.96;
+  const cursorActive =
+    style.typewriterCursor &&
+    (style.entrance === 'typewriter' || style.exit === 'typewriter') &&
+    !(style.exit === 'typewriter' && progress.exit <= 0.002);
+  const blinkOn = Math.floor((localFrame / Math.max(1, fps)) * 2) % 2 === 0;
+  const glyphShadow = !hasCardBg ? shadowRgba : undefined;
+
+  const renderTextBody = (): void => {
+    // Card background + shadow + accent bar
+    if (hasCardBg) {
       ctx.save();
-      ctx.fillStyle = style.underlineColor;
-      drawRoundedRectPath(
-        ctx,
-        lineX,
-        baselineBottom + style.underlineOffsetPx,
-        Math.max(2, lw * ulP),
-        style.underlineThickness,
-        style.underlineThickness / 2,
-      );
+      if (shadowRgba) {
+        ctx.shadowColor = shadowRgba;
+        ctx.shadowBlur = style.shadowBlur;
+        ctx.shadowOffsetX = style.shadowOffsetX;
+        ctx.shadowOffsetY = style.shadowOffsetY;
+      }
+      ctx.fillStyle = cssColorWithAlpha(style.backgroundColor, style.backgroundOpacity / 100);
+      drawRoundedRectPath(ctx, boxX, boxY, boxW, boxH, style.backgroundRadius);
       ctx.fill();
       ctx.restore();
     }
-  }
 
-  // Draw text lines
-  ctx.textBaseline = 'middle';
-  ctx.textAlign = 'left';
+    if (style.accentBarPosition !== 'none') {
+      ctx.save();
+      if (hasCardBg && style.backgroundRadius > 0) {
+        drawRoundedRectPath(ctx, boxX, boxY, boxW, boxH, style.backgroundRadius);
+        ctx.clip();
+      }
+      ctx.fillStyle = style.accentBarColor;
+      if (style.accentBarPosition === 'left') {
+        ctx.fillRect(boxX, boxY, style.accentBarWidth, boxH);
+      } else {
+        ctx.fillRect(boxX, boxY, boxW, style.accentBarWidth);
+      }
+      ctx.restore();
+    }
 
-  const glyphShadow = !hasCardBg ? shadowRgba : undefined;
-
-  if (typingProgress < 1) {
-    const allGraphemes = segmentGraphemes(style.text);
-    const revealCount = Math.floor(allGraphemes.length * typingProgress);
-    let consumed = 0;
-    for (let li = 0; li < lines.length; li += 1) {
-      const line = lines[li]!;
-      const lw = lineWidths[li]!;
-      const lineX =
+    if (style.writingMode === 'vertical-rl') {
+      const colOriginY = (colH: number): number =>
         style.align === 'center'
-          ? textOriginX + (textBlockW - lw) / 2
+          ? textOriginY + (textBlockH - colH) / 2
           : style.align === 'right'
-            ? textOriginX + (textBlockW - lw)
-            : textOriginX;
-      const lineCenterY = textOriginY + li * lineAdvance + lineAdvance / 2;
-      const lineGraphemes = segmentGraphemes(line);
-      const visibleCount = clamp(revealCount - consumed, 0, lineGraphemes.length);
-      consumed += lineGraphemes.length + (li < lines.length - 1 ? 1 : 0);
-      const visibleText = lineGraphemes.slice(0, visibleCount).join('');
-      if (visibleText) {
-        drawStyledText(ctx, visibleText, lineX, lineCenterY, {
+            ? textOriginY + (textBlockH - colH)
+            : textOriginY;
+      const colCenterXAt = (ci: number): number =>
+        textOriginX + textBlockW - lineAdvance * (ci + 0.5);
+
+      if (showHighlight && hlScaleX > 0.002) {
+        const padEm = style.fontSize * 0.12;
+        const hlW = (style.fontSize * style.highlightHeightPct) / 100;
+        ctx.save();
+        ctx.fillStyle = cssColorWithAlpha(style.highlightColor, style.highlightOpacity / 100);
+        for (let ci = 0; ci < lines.length; ci += 1) {
+          const ch = colHeights[ci] ?? 0;
+          if (!lines[ci]?.trim() || ch <= 0) continue;
+          const cx = colCenterXAt(ci);
+          const cy = colOriginY(ch) - padEm;
+          const fullH = ch + padEm * 2;
+          drawRoundedRectPath(ctx, cx - hlW / 2, cy, hlW, fullH * hlScaleX, 4);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      if (perLineActive) {
+        for (let ci = 0; ci < lines.length; ci += 1) {
+          const ch = colHeights[ci] ?? 0;
+          if (!lines[ci]?.trim() || ch <= 0) continue;
+          const ulP = underlineLineProgress(
+            ci,
+            localFrame,
+            fps,
+            style.underlineLineTimesSec,
+            style.underlineDurationSec,
+          );
+          if (ulP <= 0.002) continue;
+          const cx = colCenterXAt(ci);
+          const cy = colOriginY(ch);
+          const ulX = cx + style.fontSize * 0.52 + style.underlineOffsetPx;
+          ctx.save();
+          ctx.fillStyle = style.underlineColor;
+          drawRoundedRectPath(
+            ctx,
+            ulX,
+            cy,
+            style.underlineThickness,
+            Math.max(2, ch * ulP),
+            style.underlineThickness / 2,
+          );
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      const vCursorW = style.fontSize * 0.92;
+      const vCursorH = Math.max(4, Math.round(style.fontSize * 0.5));
+      const vCursorGap = Math.max(2, style.fontSize * 0.08);
+
+      if (typingProgress < 1) {
+        const allGraphemes = segmentGraphemes(style.text);
+        const revealCount = Math.floor(allGraphemes.length * typingProgress);
+        let consumed = 0;
+        let cursorX = colCenterXAt(0) - vCursorW / 2;
+        let cursorY = colOriginY(colHeights[0] ?? 0);
+        for (let ci = 0; ci < lines.length; ci += 1) {
+          const col = lines[ci]!;
+          const ch = colHeights[ci] ?? 0;
+          const cx = colCenterXAt(ci);
+          const cy = colOriginY(ch);
+          const colChars = segmentGraphemes(col);
+          const visibleCount = clamp(revealCount - consumed, 0, colChars.length);
+          consumed += colChars.length + (ci < lines.length - 1 ? 1 : 0);
+          for (let ki = 0; ki < visibleCount; ki += 1) {
+            drawVerticalGlyph(
+              ctx,
+              colChars[ki]!,
+              cx,
+              cy + ki * charAdvance + charAdvance / 2,
+              style,
+              glyphShadow,
+            );
+          }
+          if (visibleCount > 0) {
+            cursorX = cx - vCursorW / 2;
+            cursorY = cy + visibleCount * charAdvance + vCursorGap;
+          }
+        }
+        if (cursorActive) {
+          ctx.save();
+          ctx.fillStyle = style.typewriterCursorColor;
+          ctx.fillRect(cursorX, cursorY, vCursorW, vCursorH);
+          ctx.restore();
+        }
+      } else if (baselineProgress < 1) {
+        const totalStagger = Math.min(0.45, Math.max(0, lines.length - 1) * 0.14);
+        const step = lines.length > 1 ? totalStagger / (lines.length - 1) : 0;
+        const win = Math.max(0.25, 1 - totalStagger);
+        for (let ci = 0; ci < lines.length; ci += 1) {
+          const col = lines[ci]!;
+          const ch = colHeights[ci] ?? 0;
+          const cx = colCenterXAt(ci);
+          const cy = colOriginY(ch);
+          const lp = clamp01((baselineProgress - ci * step) / win);
+          const eased = 1 - Math.pow(1 - lp, 4);
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(
+            cx - lineAdvance / 2,
+            cy - charAdvance * 0.12,
+            lineAdvance,
+            Math.max(ch, charAdvance) + charAdvance * 0.24,
+          );
+          ctx.clip();
+          const offsetX = (1 - eased) * lineAdvance * 1.16;
+          const colChars = segmentGraphemes(col);
+          for (let ki = 0; ki < colChars.length; ki += 1) {
+            drawVerticalGlyph(
+              ctx,
+              colChars[ki]!,
+              cx + offsetX,
+              cy + ki * charAdvance + charAdvance / 2,
+              style,
+              glyphShadow,
+            );
+          }
+          ctx.restore();
+        }
+      } else if (staggerMode && staggerProgress < 1) {
+        const allUnits =
+          staggerMode === 'word' ? segmentWords(style.text) : segmentGraphemes(style.text);
+        const totalVisible = allUnits.filter((u) => !/^\s+$/.test(u)).length;
+        const win = 0.45;
+        let seen = 0;
+        for (let ci = 0; ci < lines.length; ci += 1) {
+          const col = lines[ci]!;
+          const ch = colHeights[ci] ?? 0;
+          const cx = colCenterXAt(ci);
+          const cy = colOriginY(ch);
+          const units = staggerMode === 'word' ? segmentWords(col) : segmentGraphemes(col);
+          let ki = 0;
+          for (const unit of units) {
+            const unitChars = segmentGraphemes(unit);
+            if (!/^\s+$/.test(unit)) {
+              const start = totalVisible > 1 ? (seen / (totalVisible - 1)) * (1 - win) : 0;
+              seen += 1;
+              const lp = clamp01((staggerProgress - start) / win);
+              const eased = 1 - Math.pow(1 - lp, 4);
+              if (eased > 0.005) {
+                ctx.save();
+                ctx.globalAlpha *= eased;
+                for (let j = 0; j < unitChars.length; j += 1) {
+                  drawVerticalGlyph(
+                    ctx,
+                    unitChars[j]!,
+                    cx,
+                    cy + (ki + j) * charAdvance + charAdvance / 2 + (1 - eased) * charAdvance * 0.42,
+                    style,
+                    glyphShadow,
+                  );
+                }
+                ctx.restore();
+              }
+            }
+            ki += unitChars.length;
+          }
+        }
+      } else {
+        for (let ci = 0; ci < lines.length; ci += 1) {
+          const col = lines[ci]!;
+          const ch = colHeights[ci] ?? 0;
+          const cx = colCenterXAt(ci);
+          const cy = colOriginY(ch);
+          const colChars = segmentGraphemes(col);
+          for (let ki = 0; ki < colChars.length; ki += 1) {
+            drawVerticalGlyph(
+              ctx,
+              colChars[ki]!,
+              cx,
+              cy + ki * charAdvance + charAdvance / 2,
+              style,
+              glyphShadow,
+            );
+          }
+          if (style.textDecoration === 'underline' && ch > 0) {
+            ctx.save();
+            ctx.fillStyle = style.color;
+            ctx.fillRect(
+              cx + style.fontSize * 0.52,
+              cy,
+              Math.max(2, style.fontSize * 0.06),
+              ch,
+            );
+            ctx.restore();
+          }
+        }
+        if (cursorActive && style.entrance === 'typewriter' && blinkOn) {
+          const lastCi = Math.max(0, lines.length - 1);
+          const lastCh = colHeights[lastCi] ?? 0;
+          const lastCx = colCenterXAt(lastCi);
+          const lastCy = colOriginY(lastCh);
+          ctx.save();
+          ctx.fillStyle = style.typewriterCursorColor;
+          ctx.fillRect(lastCx - vCursorW / 2, lastCy + lastCh + vCursorGap, vCursorW, vCursorH);
+          ctx.restore();
+        }
+      }
+
+      if (style.strikeAnimated) {
+        const strikeStartFrame = Math.max(0, style.strikeStartSec * fps);
+        const strikeSpanFrames = Math.max(1, style.strikeDurationSec * fps);
+        const rawStrikeP = clamp01((localFrame - strikeStartFrame) / strikeSpanFrames);
+        const strikeP = 1 - Math.pow(1 - rawStrikeP, 3);
+        if (strikeP > 0.002) {
+          ctx.save();
+          ctx.fillStyle = style.strikeColor;
+          for (let ci = 0; ci < lines.length; ci += 1) {
+            const cx = colCenterXAt(ci);
+            const strikeX = cx - style.strikeThickness / 2;
+            drawRoundedRectPath(
+              ctx,
+              strikeX,
+              boxY,
+              style.strikeThickness,
+              boxH * strikeP,
+              style.strikeThickness / 2,
+            );
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+      }
+      return;
+    }
+
+    // Horizontal mode
+    if (showHighlight && hlScaleX > 0.002) {
+      const padEm = style.fontSize * 0.12;
+      const hlX = textOriginX - padEm;
+      const hlFullW = textBlockW + padEm * 2;
+      const hlH = (textBlockH * style.highlightHeightPct) / 100;
+      const hlY = textOriginY + textBlockH - hlH - style.fontSize * 0.06;
+      ctx.save();
+      ctx.fillStyle = cssColorWithAlpha(style.highlightColor, style.highlightOpacity / 100);
+      drawRoundedRectPath(ctx, hlX, hlY, hlFullW * hlScaleX, hlH, 4);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    if (perLineActive) {
+      for (let li = 0; li < lines.length; li += 1) {
+        const lw = lineWidths[li] ?? 0;
+        if (!lines[li]?.trim() || lw <= 0) continue;
+        const ulP = underlineLineProgress(
+          li,
+          localFrame,
+          fps,
+          style.underlineLineTimesSec,
+          style.underlineDurationSec,
+        );
+        if (ulP <= 0.002) continue;
+        const lineX =
+          style.align === 'center'
+            ? textOriginX + (textBlockW - lw) / 2
+            : style.align === 'right'
+              ? textOriginX + (textBlockW - lw)
+              : textOriginX;
+        const baselineBottom = textOriginY + li * lineAdvance + style.fontSize * 0.96;
+        ctx.save();
+        ctx.fillStyle = style.underlineColor;
+        drawRoundedRectPath(
+          ctx,
+          lineX,
+          baselineBottom + style.underlineOffsetPx,
+          Math.max(2, lw * ulP),
+          style.underlineThickness,
+          style.underlineThickness / 2,
+        );
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+
+    const hCursorH = style.fontSize * 0.92;
+    const hCursorW = Math.max(4, Math.round(style.fontSize * 0.5));
+    const hCursorGap = Math.max(2, style.fontSize * 0.08);
+    const lineXAt = (li: number): number => {
+      const lw = lineWidths[li] ?? 0;
+      return style.align === 'center'
+        ? textOriginX + (textBlockW - lw) / 2
+        : style.align === 'right'
+          ? textOriginX + (textBlockW - lw)
+          : textOriginX;
+    };
+
+    if (typingProgress < 1) {
+      const allGraphemes = segmentGraphemes(style.text);
+      const revealCount = Math.floor(allGraphemes.length * typingProgress);
+      let consumed = 0;
+      let cursorX = lineXAt(0);
+      let cursorY = textOriginY + lineAdvance / 2 - hCursorH / 2;
+      for (let li = 0; li < lines.length; li += 1) {
+        const line = lines[li]!;
+        const lineX = lineXAt(li);
+        const lineCenterY = textOriginY + li * lineAdvance + lineAdvance / 2;
+        const lineGraphemes = segmentGraphemes(line);
+        const visibleCount = clamp(revealCount - consumed, 0, lineGraphemes.length);
+        consumed += lineGraphemes.length + (li < lines.length - 1 ? 1 : 0);
+        const visibleText = lineGraphemes.slice(0, visibleCount).join('');
+        if (visibleText) {
+          drawStyledText(ctx, visibleText, lineX, lineCenterY, {
+            fillColor: style.color,
+            strokeColor: style.strokeColor,
+            strokeWidth: style.strokeWidth,
+            letterSpacing: effectiveLetterSpacing,
+            shadowColor: glyphShadow,
+            shadowBlur: style.shadowBlur,
+            shadowOffsetX: style.shadowOffsetX,
+            shadowOffsetY: style.shadowOffsetY,
+          });
+          const visW = measureTextWithSpacing(ctx, visibleText, effectiveLetterSpacing);
+          cursorX = lineX + visW + hCursorGap;
+          cursorY = lineCenterY - hCursorH / 2;
+        }
+      }
+      if (cursorActive) {
+        ctx.save();
+        ctx.fillStyle = style.typewriterCursorColor;
+        ctx.fillRect(cursorX, cursorY, hCursorW, hCursorH);
+        ctx.restore();
+      }
+    } else if (baselineProgress < 1) {
+      const totalStagger = Math.min(0.45, Math.max(0, lines.length - 1) * 0.14);
+      const step = lines.length > 1 ? totalStagger / (lines.length - 1) : 0;
+      const win = Math.max(0.25, 1 - totalStagger);
+      for (let li = 0; li < lines.length; li += 1) {
+        const line = lines[li]!;
+        const lw = lineWidths[li]!;
+        const lineX = lineXAt(li);
+        const lineTopY = textOriginY + li * lineAdvance;
+        const lp = clamp01((baselineProgress - li * step) / win);
+        const eased = 1 - Math.pow(1 - lp, 4);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(
+          lineX - style.fontSize * 0.1,
+          lineTopY - style.fontSize * 0.12,
+          lw + style.fontSize * 0.2,
+          lineAdvance + style.fontSize * 0.12,
+        );
+        ctx.clip();
+        const offsetY = (1 - eased) * lineAdvance * 1.16;
+        drawStyledText(ctx, line, lineX, lineTopY + lineAdvance / 2 + offsetY, {
           fillColor: style.color,
           strokeColor: style.strokeColor,
           strokeWidth: style.strokeWidth,
@@ -945,145 +1481,128 @@ export function renderTextLayerToContext(
           shadowOffsetX: style.shadowOffsetX,
           shadowOffsetY: style.shadowOffsetY,
         });
+        ctx.restore();
       }
-    }
-  } else if (baselineProgress < 1) {
-    const totalStagger = Math.min(0.45, Math.max(0, lines.length - 1) * 0.14);
-    const step = lines.length > 1 ? totalStagger / (lines.length - 1) : 0;
-    const win = Math.max(0.25, 1 - totalStagger);
-    for (let li = 0; li < lines.length; li += 1) {
-      const line = lines[li]!;
-      const lw = lineWidths[li]!;
-      const lineX =
-        style.align === 'center'
-          ? textOriginX + (textBlockW - lw) / 2
-          : style.align === 'right'
-            ? textOriginX + (textBlockW - lw)
-            : textOriginX;
-      const lineTopY = textOriginY + li * lineAdvance;
-      const lp = clamp01((baselineProgress - li * step) / win);
-      const eased = 1 - Math.pow(1 - lp, 4);
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(
-        lineX - style.fontSize * 0.1,
-        lineTopY - style.fontSize * 0.12,
-        lw + style.fontSize * 0.2,
-        lineAdvance + style.fontSize * 0.12,
-      );
-      ctx.clip();
-      const offsetY = (1 - eased) * lineAdvance * 1.16;
-      drawStyledText(ctx, line, lineX, lineTopY + lineAdvance / 2 + offsetY, {
-        fillColor: style.color,
-        strokeColor: style.strokeColor,
-        strokeWidth: style.strokeWidth,
-        letterSpacing: effectiveLetterSpacing,
-        shadowColor: glyphShadow,
-        shadowBlur: style.shadowBlur,
-        shadowOffsetX: style.shadowOffsetX,
-        shadowOffsetY: style.shadowOffsetY,
-      });
-      ctx.restore();
-    }
-  } else if (staggerMode && staggerProgress < 1) {
-    const allUnits = staggerMode === 'word' ? segmentWords(style.text) : segmentGraphemes(style.text);
-    const totalVisible = allUnits.filter((u) => !/^\s+$/.test(u)).length;
-    const win = 0.45;
-    let seen = 0;
-    for (let li = 0; li < lines.length; li += 1) {
-      const line = lines[li]!;
-      const lw = lineWidths[li]!;
-      let cursorX =
-        style.align === 'center'
-          ? textOriginX + (textBlockW - lw) / 2
-          : style.align === 'right'
-            ? textOriginX + (textBlockW - lw)
-            : textOriginX;
-      const lineCenterY = textOriginY + li * lineAdvance + lineAdvance / 2;
-      const units = staggerMode === 'word' ? segmentWords(line) : segmentGraphemes(line);
-      for (const unit of units) {
-        const uw = measureTextWithSpacing(ctx, unit, effectiveLetterSpacing);
-        if (!/^\s+$/.test(unit)) {
-          const start = totalVisible > 1 ? (seen / (totalVisible - 1)) * (1 - win) : 0;
-          seen += 1;
-          const lp = clamp01((staggerProgress - start) / win);
-          const eased = 1 - Math.pow(1 - lp, 4);
-          if (eased > 0.005) {
-            ctx.save();
-            ctx.globalAlpha *= eased;
-            drawStyledText(ctx, unit, cursorX, lineCenterY + (1 - eased) * lineAdvance * 0.42, {
-              fillColor: style.color,
-              strokeColor: style.strokeColor,
-              strokeWidth: style.strokeWidth,
-              letterSpacing: effectiveLetterSpacing,
-              shadowColor: glyphShadow,
-              shadowBlur: style.shadowBlur,
-              shadowOffsetX: style.shadowOffsetX,
-              shadowOffsetY: style.shadowOffsetY,
-            });
-            ctx.restore();
+    } else if (staggerMode && staggerProgress < 1) {
+      const allUnits =
+        staggerMode === 'word' ? segmentWords(style.text) : segmentGraphemes(style.text);
+      const totalVisible = allUnits.filter((u) => !/^\s+$/.test(u)).length;
+      const win = 0.45;
+      let seen = 0;
+      for (let li = 0; li < lines.length; li += 1) {
+        const line = lines[li]!;
+        let cursorX = lineXAt(li);
+        const lineCenterY = textOriginY + li * lineAdvance + lineAdvance / 2;
+        const units = staggerMode === 'word' ? segmentWords(line) : segmentGraphemes(line);
+        for (const unit of units) {
+          const uw = measureTextWithSpacing(ctx, unit, effectiveLetterSpacing);
+          if (!/^\s+$/.test(unit)) {
+            const start = totalVisible > 1 ? (seen / (totalVisible - 1)) * (1 - win) : 0;
+            seen += 1;
+            const lp = clamp01((staggerProgress - start) / win);
+            const eased = 1 - Math.pow(1 - lp, 4);
+            if (eased > 0.005) {
+              ctx.save();
+              ctx.globalAlpha *= eased;
+              drawStyledText(ctx, unit, cursorX, lineCenterY + (1 - eased) * lineAdvance * 0.42, {
+                fillColor: style.color,
+                strokeColor: style.strokeColor,
+                strokeWidth: style.strokeWidth,
+                letterSpacing: effectiveLetterSpacing,
+                shadowColor: glyphShadow,
+                shadowBlur: style.shadowBlur,
+                shadowOffsetX: style.shadowOffsetX,
+                shadowOffsetY: style.shadowOffsetY,
+              });
+              ctx.restore();
+            }
           }
+          cursorX += uw + (Math.abs(effectiveLetterSpacing) > 1e-3 ? effectiveLetterSpacing : 0);
         }
-        cursorX += uw + (Math.abs(effectiveLetterSpacing) > 1e-3 ? effectiveLetterSpacing : 0);
       }
-    }
-  } else {
-    for (let li = 0; li < lines.length; li += 1) {
-      const line = lines[li]!;
-      const lw = lineWidths[li]!;
-      const lineX =
-        style.align === 'center'
-          ? textOriginX + (textBlockW - lw) / 2
-          : style.align === 'right'
-            ? textOriginX + (textBlockW - lw)
-            : textOriginX;
-      const lineCenterY = textOriginY + li * lineAdvance + lineAdvance / 2;
-      drawStyledText(ctx, line, lineX, lineCenterY, {
-        fillColor: style.color,
-        strokeColor: style.strokeColor,
-        strokeWidth: style.strokeWidth,
-        letterSpacing: effectiveLetterSpacing,
-        shadowColor: glyphShadow,
-        shadowBlur: style.shadowBlur,
-        shadowOffsetX: style.shadowOffsetX,
-        shadowOffsetY: style.shadowOffsetY,
-      });
-      if (style.textDecoration === 'underline' && lw > 0) {
+    } else {
+      for (let li = 0; li < lines.length; li += 1) {
+        const line = lines[li]!;
+        const lw = lineWidths[li]!;
+        const lineX = lineXAt(li);
+        const lineCenterY = textOriginY + li * lineAdvance + lineAdvance / 2;
+        drawStyledText(ctx, line, lineX, lineCenterY, {
+          fillColor: style.color,
+          strokeColor: style.strokeColor,
+          strokeWidth: style.strokeWidth,
+          letterSpacing: effectiveLetterSpacing,
+          shadowColor: glyphShadow,
+          shadowBlur: style.shadowBlur,
+          shadowOffsetX: style.shadowOffsetX,
+          shadowOffsetY: style.shadowOffsetY,
+        });
+        if (style.textDecoration === 'underline' && lw > 0) {
+          ctx.save();
+          ctx.fillStyle = style.color;
+          ctx.fillRect(
+            lineX,
+            textOriginY + li * lineAdvance + style.fontSize * 0.98,
+            lw,
+            Math.max(2, style.fontSize * 0.06),
+          );
+          ctx.restore();
+        }
+      }
+      if (cursorActive && style.entrance === 'typewriter' && blinkOn) {
+        const lastLi = Math.max(0, lines.length - 1);
+        const lastLw = lineWidths[lastLi] ?? 0;
+        const lastLineX = lineXAt(lastLi);
+        const lastCenterY = textOriginY + lastLi * lineAdvance + lineAdvance / 2;
         ctx.save();
-        ctx.fillStyle = style.color;
+        ctx.fillStyle = style.typewriterCursorColor;
         ctx.fillRect(
-          lineX,
-          textOriginY + li * lineAdvance + style.fontSize * 0.98,
-          lw,
-          Math.max(2, style.fontSize * 0.06),
+          lastLineX + lastLw + hCursorGap,
+          lastCenterY - hCursorH / 2,
+          hCursorW,
+          hCursorH,
         );
         ctx.restore();
       }
     }
-  }
 
-  // Animated strike-through bar
-  if (style.strikeAnimated) {
-    const strikeStartFrame = Math.max(0, style.strikeStartSec * fps);
-    const strikeSpanFrames = Math.max(1, style.strikeDurationSec * fps);
-    const rawStrikeP = clamp01((localFrame - strikeStartFrame) / strikeSpanFrames);
-    const strikeP = 1 - Math.pow(1 - rawStrikeP, 3);
-    if (strikeP > 0.002) {
-      const strikeY = boxY + boxH * 0.52 - style.strikeThickness / 2;
+    if (style.strikeAnimated) {
+      const strikeStartFrame = Math.max(0, style.strikeStartSec * fps);
+      const strikeSpanFrames = Math.max(1, style.strikeDurationSec * fps);
+      const rawStrikeP = clamp01((localFrame - strikeStartFrame) / strikeSpanFrames);
+      const strikeP = 1 - Math.pow(1 - rawStrikeP, 3);
+      if (strikeP > 0.002) {
+        const strikeY = boxY + boxH * 0.52 - style.strikeThickness / 2;
+        ctx.save();
+        ctx.fillStyle = style.strikeColor;
+        drawRoundedRectPath(
+          ctx,
+          boxX,
+          strikeY,
+          boxW * strikeP,
+          style.strikeThickness,
+          style.strikeThickness / 2,
+        );
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+  };
+
+  if (!skipMotion && Math.abs(combinedMotionBlurX) > 1.0) {
+    const taps: ReadonlyArray<readonly [number, number]> = [
+      [0.9, 0.14],
+      [0.55, 0.22],
+      [0.25, 0.3],
+    ];
+    for (const [frac, alpha] of taps) {
       ctx.save();
-      ctx.fillStyle = style.strikeColor;
-      drawRoundedRectPath(
-        ctx,
-        boxX,
-        strikeY,
-        boxW * strikeP,
-        style.strikeThickness,
-        style.strikeThickness / 2,
-      );
-      ctx.fill();
+      ctx.globalAlpha *= alpha;
+      ctx.translate(combinedMotionBlurX * frac, 0);
+      renderTextBody();
       ctx.restore();
     }
   }
+  renderTextBody();
 
   ctx.restore();
 }
@@ -1122,6 +1641,7 @@ export interface ResolvedVectorShape {
   showHeadDot: boolean;
   drawDurationSec: number;
   drawStartSec: number;
+  wipeEntranceFrames: number;
 }
 
 const DEFAULT_PATH_POINTS: Array<[number, number]> = [
@@ -1183,6 +1703,12 @@ export function resolveVectorShape(props: Record<string, unknown> = {}): Resolve
       ? props.branchStyle
       : ((d.branchStyle as VectorBranchStyle | undefined) ?? 'curved');
 
+  const drawDurationSec = num(props.drawDurationSec, Number(d.drawDurationSec ?? 0), 0, 15);
+  const wipeEntranceFrames =
+    rawKind === 'rect' && drawDurationSec <= 0 && props.entrance === 'wipe'
+      ? Math.round(num(props.entranceFrames, 12, 1, 300))
+      : 0;
+
   return {
     kind: rawKind,
     x1: num(props.x1, Number(d.x1 ?? 0.25), 0, 1),
@@ -1194,7 +1720,10 @@ export function resolveVectorShape(props: Record<string, unknown> = {}): Resolve
     width: num(props.width, Number(d.width ?? 0.5), 0.01, 1),
     height: num(props.height, Number(d.height ?? 0.5), 0.01, 1),
     color: str(props.color, String(d.color ?? '#d4af37')),
-    strokeWidth: num(props.strokeWidth, Number(d.strokeWidth ?? 2), 1, 20),
+    strokeWidth:
+      rawKind === 'rect'
+        ? num(props.strokeWidth, Number(d.strokeWidth ?? 3), 0, 30)
+        : num(props.strokeWidth, Number(d.strokeWidth ?? 2), 1, 20),
     dashPattern,
     opacity: num(props.opacity, Number(d.opacity ?? 100), 0, 100),
     cornerRadius: num(props.cornerRadius, Number(d.cornerRadius ?? 0), 0, 80),
@@ -1209,8 +1738,9 @@ export function resolveVectorShape(props: Record<string, unknown> = {}): Resolve
     pathSmooth: props.pathSmooth !== false,
     showEndArrow: props.showEndArrow !== false,
     showHeadDot: props.showHeadDot !== false,
-    drawDurationSec: num(props.drawDurationSec, Number(d.drawDurationSec ?? 0), 0, 15),
+    drawDurationSec,
     drawStartSec: num(props.drawStartSec, Number(d.drawStartSec ?? 0), 0, 60),
+    wipeEntranceFrames,
   };
 }
 
@@ -1413,12 +1943,16 @@ export function renderVectorShapeToContext(
   fps: number,
 ): void {
   const curSec = fps > 0 ? localFrame / fps : 0;
+  const usesRectWipe = shape.kind === 'rect' && shape.drawDurationSec <= 0 && shape.wipeEntranceFrames > 0;
   const rawP =
     shape.drawDurationSec > 0
       ? clamp01((curSec - shape.drawStartSec) / Math.max(0.05, shape.drawDurationSec))
-      : 1;
-  const drawP = shape.drawDurationSec > 0 ? 1 - Math.pow(1 - rawP, 3) : 1;
-  const animated = shape.drawDurationSec > 0 && drawP < 0.9999;
+      : usesRectWipe
+        ? clamp01(localFrame / shape.wipeEntranceFrames)
+        : 1;
+  const drawP =
+    shape.drawDurationSec > 0 || usesRectWipe ? 1 - Math.pow(1 - rawP, 3) : 1;
+  const animated = (shape.drawDurationSec > 0 || usesRectWipe) && drawP < 0.9999;
 
   ctx.save();
   ctx.globalAlpha *= clamp01(shape.opacity / 100);
@@ -1610,6 +2144,10 @@ export function renderVectorShapeToContext(
     const rh = Math.max(1, shape.height * height);
 
     if (animated) {
+      if (drawP <= 0.0001) {
+        ctx.restore();
+        return;
+      }
       ctx.beginPath();
       ctx.rect(0, 0, width * drawP, height);
       ctx.clip();
@@ -1622,8 +2160,10 @@ export function renderVectorShapeToContext(
       ctx.fill();
       ctx.restore();
     }
-    drawRoundedRectPath(ctx, rx, ry, rw, rh, shape.cornerRadius);
-    ctx.stroke();
+    if (shape.strokeWidth > 0) {
+      drawRoundedRectPath(ctx, rx, ry, rw, rh, shape.cornerRadius);
+      ctx.stroke();
+    }
     ctx.restore();
     return;
   }

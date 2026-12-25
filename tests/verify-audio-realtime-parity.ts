@@ -889,8 +889,10 @@ async function main(): Promise<void> {
         'App.tsx J/K/L shuttle stepLoop must use setPlayheadFrame, never seekToFrame',
       );
       assert(
-        previewSrc.includes('if (isPlaying || shuttleSpeed !== 0 || audioRef.current?.isShuttlePlaying() || smokeMode) return;'),
-        'PreviewCanvas.tsx paused-prebuffer seek effect must guard against shuttleSpeed !== 0',
+        previewSrc.includes('if (isPlaying || shuttleSpeed !== 0 || audioRef.current?.isShuttlePlaying() || smokeMode) return;') &&
+          previewSrc.includes('subscribePlayhead(onPlayheadStoreChange)') &&
+          previewSrc.includes('shuttleSpeedRef.current !== 0'),
+        'PreviewCanvas.tsx paused-prebuffer seek effect and imperative playhead subscriber must guard against shuttleSpeed !== 0',
       );
       assert(
         previewSrc.includes('if (isPlayingRef.current || shuttleSpeedRef.current !== 0)'),

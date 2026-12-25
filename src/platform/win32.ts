@@ -1,7 +1,7 @@
-import { execFile } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileText } from './processUtils';
 import type {
   HwAudioEncodeCodec,
   HwDecodeMethod,
@@ -10,27 +10,6 @@ import type {
   PlatformAdapter,
   WindowChromeConfig,
 } from './types';
-
-function execFileText(
-  bin: string,
-  args: string[],
-  timeoutMs = 10_000,
-): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    execFile(
-      bin,
-      args,
-      { timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        resolve({
-          ok: !err,
-          stdout: String(stdout ?? ''),
-          stderr: String(stderr ?? ''),
-        });
-      },
-    );
-  });
-}
 
 function findInEnvPath(exeName: string): string | null {
   const pathEnv = process.env.PATH ?? process.env.Path ?? '';

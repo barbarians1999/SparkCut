@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import net from 'node:net';
 import path from 'node:path';
 import { findElectronBinary, findElectronMainEntry } from '../src/server/HeadlessExportRunner';
-import { assert, cleanDir, REPO_ROOT, runProcess, TEST_DATA_ROOT } from './test-helpers';
+import { assertProcessCleanExit, ElectronCdpSession } from './cdp-test-harness';
+import { assert, cleanDir, REPO_ROOT, TEST_DATA_ROOT } from './test-helpers';
 
 interface SmokeTelemetry {
   ok: boolean;
@@ -21,166 +21,7 @@ interface SmokeTelemetry {
   error?: string;
 }
 
-async function listChildPidsWindows(parentPid: number): Promise<number[]> {
-  if (process.platform !== 'win32' || parentPid <= 0) return [];
-  const res = await runProcess('pwsh', [
-    '-NoProfile',
-    '-Command',
-    `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${parentPid}" | Select-Object -ExpandProperty ProcessId`,
-  ]).catch(() => ({ stdout: '', stderr: '', exitCode: 1 }));
-  return res.stdout
-    .split(/\r?\n/)
-    .map((s) => Number(s.trim()))
-    .filter((n) => Number.isFinite(n) && n > 0);
-}
-
-async function isPidRunning(pid: number): Promise<boolean> {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function assertProcessCleanExit(pid: number, label: string): Promise<void> {
-  await new Promise((r) => setTimeout(r, 400));
-  if (pid <= 0) return;
-  assert(!(await isPidRunning(pid)), `${label}: Electron root PID ${pid} still alive`);
-  const leftovers = await listChildPidsWindows(pid);
-  assert(leftovers.length === 0, `${label}: Orphan child processes left behind: ${leftovers.join(', ')}`);
-}
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      if (!addr || typeof addr === 'string') {
-        srv.close(() => reject(new Error('Failed to get free port')));
-        return;
-      }
-      const p = addr.port;
-      srv.close(() => resolve(p));
-    });
-  });
-}
-
-async function waitForPageWsUrl(port: number, timeoutMs = 25_000): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/json/list`);
-      if (res.ok) {
-        const list = (await res.json()) as Array<{ type?: string; url?: string; webSocketDebuggerUrl?: string }>;
-        const target = list.find(
-          (t) => t.type === 'page' && t.webSocketDebuggerUrl && !String(t.url ?? '').startsWith('devtools://'),
-        );
-        if (target?.webSocketDebuggerUrl) return target.webSocketDebuggerUrl;
-      }
-    } catch {
-      // retry
-    }
-    await new Promise((r) => setTimeout(r, 200));
-  }
-  throw new Error(`CDP target did not appear on port ${port}`);
-}
-
-class SimpleCdp {
-  private ws: WebSocket;
-  private nextId = 1;
-  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
-
-  private constructor(ws: WebSocket) {
-    this.ws = ws;
-    ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(String(ev.data)) as { id?: number; result?: unknown; error?: { message?: string } };
-      if (typeof msg.id === 'number') {
-        const entry = this.pending.get(msg.id);
-        if (entry) {
-          this.pending.delete(msg.id);
-          if (msg.error) entry.reject(new Error(msg.error.message ?? 'CDP error'));
-          else entry.resolve(msg.result);
-        }
-      }
-    });
-  }
-
-  static async connect(wsUrl: string): Promise<SimpleCdp> {
-    const ws = new WebSocket(wsUrl);
-    await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('CDP connect timeout')), 10_000);
-      ws.addEventListener('open', () => {
-        clearTimeout(t);
-        resolve();
-      });
-      ws.addEventListener('error', (err) => {
-        clearTimeout(t);
-        reject(new Error(`CDP WebSocket error: ${String(err)}`));
-      });
-    });
-    return new SimpleCdp(ws);
-  }
-
-  async send<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
-    const id = this.nextId++;
-    const payload = JSON.stringify({ id, method, params: params ?? {} });
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP timeout on ${method}`));
-      }, 30_000);
-      this.pending.set(id, {
-        resolve: (v) => {
-          clearTimeout(timer);
-          resolve(v as T);
-        },
-        reject: (e) => {
-          clearTimeout(timer);
-          reject(e);
-        },
-      });
-      this.ws.send(payload);
-    });
-  }
-
-  async evalJs<T = unknown>(expression: string): Promise<T> {
-    const res = await this.send<{
-      result?: { value?: T; description?: string };
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (res.exceptionDetails) {
-      throw new Error(
-        `CDP JS exception: ${res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? 'unknown'}`,
-      );
-    }
-    return res.result?.value as T;
-  }
-
-  async waitFor(predicateJs: string, label: string, timeoutMs = 20_000): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      const ok = await this.evalJs<boolean>(predicateJs).catch(() => false);
-      if (ok) return;
-      await new Promise((r) => setTimeout(r, 120));
-    }
-    throw new Error(`Timed out waiting for: ${label}`);
-  }
-
-  close(): void {
-    try {
-      this.ws.close();
-    } catch {
-      // ignore
-    }
-  }
-}
+// Shared process-exit & CDP helpers are imported from ./cdp-test-harness
 
 async function runFastWebglSmoke(electronBin: string, mainEntry: string): Promise<void> {
   console.log('=== [1/2] Running fast ZRJD_SMOKE=1 WebGL2 render & scrub check ===');
@@ -253,61 +94,31 @@ async function launchInteractiveElectron(
   cacheDir: string,
   userDataDir: string,
 ): Promise<{
-  child: ReturnType<typeof spawn>;
-  cdp: SimpleCdp;
+  cdp: ElectronCdpSession['cdp'];
   pid: number;
   closeAndVerify: (label: string) => Promise<void>;
 }> {
-  const cdpPort = await getFreePort();
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    ZRJD2_DATA_DIR: dataDir,
-    ZRJD2_CACHE_DIR: cacheDir,
-  };
-  delete env.ELECTRON_RUN_AS_NODE;
-  delete env.ZRJD_SMOKE;
-
-  const child = spawn(
+  const session = await ElectronCdpSession.launch({
     electronBin,
-    [
-      mainEntry,
-      `--user-data-dir=${userDataDir}`,
-      `--remote-debugging-port=${cdpPort}`,
-      '--remote-allow-origins=*',
-    ],
-    { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
-  );
-  const pid = child.pid ?? 0;
-  const exitPromise = new Promise<number>((resolve) => {
-    child.on('close', (code) => resolve(code ?? 1));
+    mainEntry,
+    dataDir,
+    cacheDir,
+    userDataDir,
+    viewport: false,
   });
-
-  const wsUrl = await waitForPageWsUrl(cdpPort, 25_000);
-  const cdp = await SimpleCdp.connect(wsUrl);
-
-  const closeAndVerify = async (label: string) => {
-    try {
-      await cdp.send('Browser.close');
-    } catch {
-      // ignore
-    }
-    cdp.close();
-    const code = await Promise.race([
-      exitPromise,
-      new Promise<number>((resolve) => setTimeout(() => resolve(-1), 6000)),
-    ]);
-    if (code === -1) {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore
-      }
-      await exitPromise;
-    }
-    await assertProcessCleanExit(pid, label);
+  return {
+    cdp: session.cdp,
+    pid: session.pid,
+    closeAndVerify: async (label: string) => {
+      await session.close({
+        method: 'browser',
+        timeoutMs: 6000,
+        requireZeroExit: false,
+        verifyNoOrphans: true,
+        label,
+      });
+    },
   };
-
-  return { child, cdp, pid, closeAndVerify };
 }
 
 async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: string): Promise<void> {
@@ -354,7 +165,7 @@ async function runIsolatedPersistenceSmoke(electronBin: string, mainEntry: strin
       'Session 1 Editor Workspace loaded',
     );
 
-    // Resolve active project ID and add a text clip so GlassOverlayHost enhances Inspector controls too
+    // Resolve active project ID and add a text clip so Inspector controls are exercised too
     const projects = await s1.cdp.evalJs<Array<{ id: string; name: string }>>(
       `window.zrjdApi.listProjects(false)`,
     );

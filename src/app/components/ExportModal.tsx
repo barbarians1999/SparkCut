@@ -16,7 +16,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { timelineDurationFrames, timelineTrackIds, trackKindOf } from '../../core/schema';
+import { timelineTrackIds, trackKindOf } from '../../core/schema';
 import type { ProjectDoc, TimelineDoc, TimelineItem } from '../../core/types';
 import type { HwPolicy } from '../../platform/types';
 import type {
@@ -24,15 +24,40 @@ import type {
   ExportPreflightEstimate,
   ExportProgressEvent,
   ExportResolution,
-  ExportStage,
 } from '../../server/HeadlessExportRunner';
 import { useT } from '../i18n/locale';
 import type { VerifyExportResult } from '../types';
-import { PillSelect } from './ui/PillSelect';
+import { ModalShell } from './ui/ModalShell';
 import { SegmentedTabsContainer, SlideTabPanel } from './ui/SegmentedTabs';
 import { formatExportFallbackReason } from '../utils/fallbackCopy';
 import { formatBytes } from '../utils/format';
 import { ExportHistoryModal } from './ExportHistoryModal';
+import { VideoExportTab } from './export/VideoExportTab';
+import { AudioExportTab } from './export/AudioExportTab';
+import { AlphaExportTab } from './export/AlphaExportTab';
+import { SubtitlesExportTab } from './export/SubtitlesExportTab';
+import { FcpxmlExportTab } from './export/FcpxmlExportTab';
+import { JianyingExportTab } from './export/JianyingExportTab';
+import {
+  buildExportStageSteps,
+  computeLocalFallbackPreflight,
+  countTrackCues,
+  defaultJianyingCandidates,
+  formatElapsedText,
+  isAudioOnlyExportJob,
+  renderTabularNums,
+  resolveExportOutputExtension,
+  syncOutputPathExtension,
+  type AlphaScope,
+  type AudioCodecOption,
+  type BitrateMode,
+  type ExportTabId,
+  type HwAccelMode,
+  type JianyingRootCandidate,
+  type NleFormatOption,
+  type SubtitleExportFormat,
+  type VideoCodecOption,
+} from './export/exportModalUtils';
 
 interface ExportModalProps {
   project: ProjectDoc;
@@ -40,105 +65,6 @@ interface ExportModalProps {
   hwPolicy: HwPolicy | null;
   selectedItemId?: string | null;
   onClose: () => void;
-}
-
-type ExportTabId = 'video' | 'audio' | 'alpha' | 'subtitles' | 'fcpxml' | 'jianying';
-
-interface JianyingRootCandidate {
-  kind: 'jianying' | 'capcut';
-  label: string;
-  path: string;
-  exists: boolean;
-}
-
-const FPS_OPTIONS = [24, 25, 30, 50, 60] as const;
-
-function defaultJianyingCandidates(platform: string): JianyingRootCandidate[] {
-  if (platform === 'darwin') {
-    return [
-      {
-        kind: 'jianying',
-        label: '剪映专业版草稿库 (JianyingPro)',
-        path: '~/Movies/JianyingPro/User Data/Projects/com.lveditor.draft',
-        exists: false,
-      },
-      {
-        kind: 'capcut',
-        label: 'CapCut 国际版草稿库',
-        path: '~/Movies/CapCut/User Data/Projects/com.lveditor.draft',
-        exists: false,
-      },
-    ];
-  }
-  return [
-    {
-      kind: 'jianying',
-      label: '剪映专业版草稿库 (JianyingPro)',
-      path: '%LOCALAPPDATA%\\JianyingPro\\User Data\\Projects\\com.lveditor.draft',
-      exists: false,
-    },
-    {
-      kind: 'capcut',
-      label: 'CapCut 国际版草稿库',
-      path: '%LOCALAPPDATA%\\CapCut\\User Data\\Projects\\com.lveditor.draft',
-      exists: false,
-    },
-  ];
-}
-
-function syncOutputPathExtension(currentPath: string, nextExt: string): string {
-  const trimmed = currentPath.trim();
-  if (!trimmed) return currentPath;
-  const normalizedExt = nextExt.replace(/^\./, '').toLowerCase();
-  if (!normalizedExt) return currentPath;
-  return trimmed.replace(/\.(mp4|webm|mov|mp3|wav|srt|txt|fcpxml|xml)$/i, `.${normalizedExt}`);
-}
-
-function countTrackCues(timeline: TimelineDoc, trackId: string): number {
-  const cfg = timeline.tracks[trackId];
-  const caps = cfg?.captions ?? (trackId === 'C1' ? timeline.captions : null);
-  if (!caps) return 0;
-  if (caps.sourceEntries?.length) {
-    return caps.sourceEntries.reduce((sum, e) => sum + (e.words?.length ?? 0), 0);
-  }
-  if (caps.words?.length) return caps.words.filter((w) => !w.deleted).length;
-  if (caps.sourceItemId) {
-    return timeline.items[caps.sourceItemId]?.transcript?.length ?? 0;
-  }
-  if (caps.sourceMode === 'timeline') {
-    return Object.values(timeline.items).reduce((sum, it) => sum + (it.transcript?.length ?? 0), 0);
-  }
-  return 0;
-}
-
-function formatElapsedText(
-  elapsedMs: number,
-  tt: (zh: string, en: string, vars?: Record<string, string | number>) => string,
-): string {
-  const totalSec = Math.max(0, Math.floor(elapsedMs / 1000));
-  if (totalSec < 60) {
-    return tt('{s} 秒', '{s}s', { s: String(totalSec).padStart(2, '0') });
-  }
-  const totalMins = Math.floor(totalSec / 60);
-  const secs = String(totalSec % 60).padStart(2, '0');
-  if (totalMins < 60) {
-    return tt('{m} 分 {s} 秒', '{m}m {s}s', { m: totalMins, s: secs });
-  }
-  const hrs = Math.floor(totalMins / 60);
-  const remMins = String(totalMins % 60).padStart(2, '0');
-  return tt('{h} 小时 {m} 分 {s} 秒', '{h}h {m}m {s}s', { h: hrs, m: remMins, s: secs });
-}
-
-function renderTabularNums(text: string) {
-  return text.split(/(\d+(?:[.:/]\d+)*)/g).map((part, idx) =>
-    part && /^\d/.test(part) ? (
-      <span key={idx} className="zrjd-exp-num">
-        {part}
-      </span>
-    ) : (
-      part
-    ),
-  );
 }
 
 export function ExportModal({
@@ -153,15 +79,15 @@ export function ExportModal({
   const [showHistory, setShowHistory] = useState(false);
 
   // Tab 1: Video
-  const [videoCodec, setVideoCodec] = useState<'h264' | 'hevc' | 'vp8' | 'prores'>('h264');
+  const [videoCodec, setVideoCodec] = useState<VideoCodecOption>('h264');
   const [resolution, setResolution] = useState<ExportResolution>('1080p');
   const [fps, setFps] = useState<number>(timeline.fps || 30);
-  const [bitrateMode, setBitrateMode] = useState<'auto' | 'custom'>('auto');
+  const [bitrateMode, setBitrateMode] = useState<BitrateMode>('auto');
   const [customBitrateMbps, setCustomBitrateMbps] = useState<number>(16);
-  const [hw, setHw] = useState<'auto' | 'off'>('auto');
+  const [hw, setHw] = useState<HwAccelMode>('auto');
 
   // Tab 2: Audio
-  const [audioCodec, setAudioCodec] = useState<'mp3' | 'wav'>('mp3');
+  const [audioCodec, setAudioCodec] = useState<AudioCodecOption>('mp3');
 
   // Tab 3: Transparent Alpha (ProRes 4444)
   const effectiveSelectedId =
@@ -176,7 +102,7 @@ export function ExportModal({
     return it;
   }, [timeline, effectiveSelectedId]);
 
-  const [alphaScope, setAlphaScope] = useState<'all' | 'selected'>(
+  const [alphaScope, setAlphaScope] = useState<AlphaScope>(
     selectedVisualItem ? 'selected' : 'all',
   );
   const [alphaIncludeAudio, setAlphaIncludeAudio] = useState(false);
@@ -188,10 +114,10 @@ export function ExportModal({
     return ids;
   }, [timeline]);
   const [subTrackId, setSubTrackId] = useState<string>(captionTracks[0] ?? 'C1');
-  const [subFormat, setSubFormat] = useState<'srt' | 'txt'>('srt');
+  const [subFormat, setSubFormat] = useState<SubtitleExportFormat>('srt');
 
   // Tab 5: FCPXML
-  const [nleFormat, setNleFormat] = useState<'fcp_xml' | 'fcp_xml_resolve'>('fcp_xml');
+  const [nleFormat, setNleFormat] = useState<NleFormatOption>('fcp_xml');
   const [fcpxmlIncludeAlpha, setFcpxmlIncludeAlpha] = useState(false);
 
   // Tab 6: Jianying Draft
@@ -242,10 +168,7 @@ export function ExportModal({
       })
       .catch(() => {});
 
-    const api = window.zrjdApi as unknown as Record<string, unknown>;
-    const detectFn = api.detectJianyingDraftRoots as
-      | (() => Promise<{ roots?: JianyingRootCandidate[] } | JianyingRootCandidate[]>)
-      | undefined;
+    const detectFn = window.zrjdApi?.detectJianyingDraftRoots;
     if (typeof detectFn === 'function') {
       void detectFn()
         .then((res) => {
@@ -282,11 +205,7 @@ export function ExportModal({
 
   useEffect(() => {
     let cancelled = false;
-    const api = window.zrjdApi as unknown as Record<string, unknown>;
-
-    const getActiveFn = api.getActiveExportJobs as
-      | ((projectId?: string) => Promise<ExportJobRecord[]>)
-      | undefined;
+    const getActiveFn = window.zrjdApi?.getActiveExportJobs;
     if (typeof getActiveFn === 'function') {
       void getActiveFn(project.id)
         .then((jobs) => {
@@ -306,15 +225,15 @@ export function ExportModal({
         .catch(() => {});
     }
 
-    const onProgFn = api.onExportProgress as
-      | ((cb: (ev: ExportProgressEvent) => void) => () => void)
-      | undefined;
+    const onProgFn = window.zrjdApi?.onExportProgress;
     const unsubProgress =
       typeof onProgFn === 'function'
         ? onProgFn((ev) => {
             if (cancelled || !ev) return;
             const curId = renderIdRef.current;
-            const matchesCurrent = curId ? ev.renderId === curId : ev.projectId === project.id && (ev.status === 'queued' || ev.status === 'rendering');
+            const matchesCurrent = curId
+              ? ev.renderId === curId
+              : ev.projectId === project.id && (ev.status === 'queued' || ev.status === 'rendering');
             if (!matchesCurrent) return;
             if (!curId) {
               setRenderId(ev.renderId);
@@ -368,10 +287,7 @@ export function ExportModal({
       return;
     }
     let cancelled = false;
-    const api = window.zrjdApi as unknown as Record<string, unknown>;
-    const estFn = api.estimateExportPreflight as
-      | ((params: Record<string, unknown>) => Promise<ExportPreflightEstimate>)
-      | undefined;
+    const estFn = window.zrjdApi?.estimateExportPreflight;
     if (typeof estFn !== 'function') return;
 
     const timer = setTimeout(() => {
@@ -412,77 +328,35 @@ export function ExportModal({
     outputPath,
   ]);
 
-  const localFallbackPreflight = useMemo<ExportPreflightEstimate | null>(() => {
-    if (tab !== 'video' && tab !== 'audio' && tab !== 'alpha') return null;
-    const totalFrames = Math.max(1, timelineDurationFrames(timeline));
-    const durSec = totalFrames / Math.max(1, fps || timeline.fps || 30);
-    const items = Object.values(timeline.items);
-    let fxCount = 0;
-    let has25d = false;
-    for (const it of items) {
-      if (it.effects?.length) fxCount += it.effects.length;
-      if (it.kind === 'camera') has25d = true;
-      const tr = it.transform as Record<string, unknown> | undefined;
-      if (tr && (tr.perspective || tr.rotateX || tr.rotateY || tr.skewX || tr.skewY)) has25d = true;
-    }
-    const resMult = resolution === '4k' ? 2.8 : resolution === '1080p' ? 1 : resolution === '720p' ? 0.55 : 0.35;
-    const hwReady = Boolean(hwPolicy && hwPolicy.hwEncodeH264 !== 'libx264') && hw !== 'off';
-    const estSec =
-      tab === 'audio'
-        ? Math.max(2, Math.round(durSec * 0.08 + items.length * 0.15))
-        : Math.max(
-            3,
-            Math.round(
-              durSec * 0.45 * resMult * (1 + Math.min(1.5, fxCount * 0.06 + (has25d ? 0.35 : 0))) * (hwReady ? 0.55 : 1) + 2,
-            ),
-          );
-    const bps =
-      tab === 'audio'
-        ? audioCodec === 'wav'
-          ? 1_536_000
-          : 192_000
-        : tab === 'alpha'
-          ? 180_000_000
-          : videoCodec === 'prores'
-            ? 120_000_000
-            : bitrateMode === 'custom'
-              ? customBitrateMbps * 1_000_000
-              : resolution === '4k'
-                ? 35_000_000
-                : resolution === '720p'
-                  ? 8_000_000
-                  : resolution === '480p'
-                    ? 4_000_000
-                    : 14_000_000;
-    const estBytes = Math.max(64 * 1024, Math.round((bps / 8) * Math.max(0.5, durSec) * 1.08));
-    const estDurText =
-      estSec < 60 ? `约 ${estSec} 秒` : `约 ${Math.floor(estSec / 60)} 分 ${estSec % 60} 秒`;
-    return {
-      estimatedSeconds: estSec,
-      estimatedDurationTextZh: estDurText,
-      timelineDurationSec: durSec,
-      estimatedSizeBytes: estBytes,
-      estimatedSizeTextZh: `约 ${formatBytes(estBytes)}`,
-      diskSpaceOk: true,
-      summaryTextZh: `预计耗时 ${estDurText} · 预计文件 ${formatBytes(estBytes)}`,
-      warningsZh: [],
-    };
-  }, [tab, timeline, fps, resolution, hw, hwPolicy, videoCodec, audioCodec, bitrateMode, customBitrateMbps]);
+  const localFallbackPreflight = useMemo<ExportPreflightEstimate | null>(
+    () =>
+      computeLocalFallbackPreflight({
+        tab,
+        timeline,
+        fps,
+        resolution,
+        hw,
+        hwPolicy,
+        videoCodec,
+        audioCodec,
+        bitrateMode,
+        customBitrateMbps,
+      }),
+    [tab, timeline, fps, resolution, hw, hwPolicy, videoCodec, audioCodec, bitrateMode, customBitrateMbps],
+  );
 
   const effectivePreflight = preflight ?? localFallbackPreflight;
 
-  const currentExt = useMemo(() => {
-    if (tab === 'audio') return audioCodec;
-    if (tab === 'alpha') return 'mov';
-    if (tab === 'subtitles') return subFormat;
-    if (tab === 'fcpxml') return 'fcpxml';
-    if (tab === 'video') {
-      if (videoCodec === 'vp8') return 'webm';
-      if (videoCodec === 'prores') return 'mov';
-      return 'mp4';
-    }
-    return 'mp4';
-  }, [tab, audioCodec, subFormat, videoCodec]);
+  const currentExt = useMemo(
+    () =>
+      resolveExportOutputExtension({
+        tab,
+        videoCodec,
+        audioCodec,
+        subFormat,
+      }) || 'mp4',
+    [tab, audioCodec, subFormat, videoCodec],
+  );
 
   const hasHwEncode = hwPolicy ? hwPolicy.hwEncodeH264 !== 'libx264' : false;
 
@@ -521,19 +395,6 @@ export function ExportModal({
     } finally {
       setVerifying(false);
     }
-  };
-
-  const invokeExportHelper = async (
-    apiMethod: string,
-    toolName: string,
-    payload: Record<string, unknown>,
-  ): Promise<Record<string, unknown>> => {
-    const api = window.zrjdApi as unknown as Record<string, unknown>;
-    const fn = api[apiMethod] as ((args: Record<string, unknown>) => Promise<Record<string, unknown>>) | undefined;
-    if (typeof fn === 'function') {
-      return fn(payload);
-    }
-    return window.zrjdApi.executeTool(toolName, payload);
   };
 
   const handleStartExport = async () => {
@@ -599,13 +460,17 @@ export function ExportModal({
         setRenderId(res.renderId);
         setJobState(res.job);
       } else if (tab === 'subtitles') {
-        const res = await invokeExportHelper('exportSubtitles', 'export_subtitles', {
+        const payload = {
           projectId: project.id,
           timelineId: timeline.id,
           trackId: subTrackId,
           format: subFormat,
           ...(customOut ? { outputPath: customOut } : {}),
-        });
+        };
+        const res =
+          typeof window.zrjdApi?.exportSubtitles === 'function'
+            ? await window.zrjdApi.exportSubtitles(payload)
+            : await window.zrjdApi.executeTool('export_subtitles', payload);
         const out = String(res.outputPath ?? '');
         setCompletedFilePath(out);
         setCompletedSummary(
@@ -634,13 +499,17 @@ export function ExportModal({
           });
           overlayMovPath = alphaRes.outputPath;
         }
-        const res = await invokeExportHelper('exportFcpxml', 'export_fcpxml', {
+        const payload = {
           projectId: project.id,
           timelineId: timeline.id,
           nleFormat,
           ...(overlayMovPath ? { overlayMovPath } : {}),
           ...(customOut ? { outputPath: customOut } : {}),
-        });
+        };
+        const res =
+          typeof window.zrjdApi?.exportFcpxml === 'function'
+            ? await window.zrjdApi.exportFcpxml(payload)
+            : await window.zrjdApi.executeTool('export_fcpxml', payload);
         const out = String(res.outputPath ?? '');
         setCompletedFilePath(out);
         setCompletedSummary(
@@ -661,12 +530,16 @@ export function ExportModal({
             : jyRootChoice === 'auto'
               ? jyRoots.find((r) => r.exists)?.path ?? jyRoots[0]?.path
               : jyRootChoice;
-        const res = await invokeExportHelper('exportJianyingDraft', 'export_jianying_draft', {
+        const payload = {
           projectId: project.id,
           timelineId: timeline.id,
           draftName: jyDraftName.trim() || `${project.name}-${timeline.name}`,
           ...(chosenRoot ? { draftRootDir: chosenRoot } : {}),
-        });
+        };
+        const res =
+          typeof window.zrjdApi?.exportJianyingDraft === 'function'
+            ? await window.zrjdApi.exportJianyingDraft(payload)
+            : await window.zrjdApi.executeTool('export_jianying_draft', payload);
         const draftPath = String(res.draftPath ?? '');
         setCompletedFilePath(draftPath);
         setCompletedSummary(
@@ -737,18 +610,6 @@ export function ExportModal({
     return () => clearInterval(timer);
   }, [isRunning]);
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape' && !submitting) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [submitting, onClose]);
-
   const tabs: Array<{ id: ExportTabId; label: string; icon: typeof Film }> = [
     { id: 'video', label: tt('成片视频', 'Video'), icon: Film },
     { id: 'audio', label: tt('纯音轨', 'Audio'), icon: Music },
@@ -763,14 +624,13 @@ export function ExportModal({
 
   return (
     <>
-      <div className="zrjd-modal-backdrop" onClick={onClose}>
-        <div
-          className="zrjd-modal zrjd-modal-lg zrjd-export-modal"
-          role="dialog"
-          aria-modal="true"
-          aria-label={tt('导出 — {name}', 'Export — {name}', { name: project.name })}
-          onClick={(e) => e.stopPropagation()}
-        >
+      <ModalShell
+        ariaLabel={tt('导出 — {name}', 'Export — {name}', { name: project.name })}
+        onClose={onClose}
+        escapeDisabled={submitting}
+        closeOnBackdrop={!submitting}
+        modalClassName="zrjd-modal-lg zrjd-export-modal"
+      >
           <div className="zrjd-modal-header">
             <h3>{tt('导出 — {name}', 'Export — {name}', { name: project.name })}</h3>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -817,22 +677,12 @@ export function ExportModal({
                   }}
                   onClick={() => {
                     setTab(tItem.id);
-                    const targetExt =
-                      tItem.id === 'video'
-                        ? videoCodec === 'vp8'
-                          ? 'webm'
-                          : videoCodec === 'prores'
-                            ? 'mov'
-                            : 'mp4'
-                        : tItem.id === 'audio'
-                          ? audioCodec
-                          : tItem.id === 'alpha'
-                            ? 'mov'
-                            : tItem.id === 'subtitles'
-                              ? subFormat
-                              : tItem.id === 'fcpxml'
-                                ? 'fcpxml'
-                                : '';
+                    const targetExt = resolveExportOutputExtension({
+                      tab: tItem.id,
+                      videoCodec,
+                      audioCodec,
+                      subFormat,
+                    });
                     if (targetExt) {
                       setOutputPath((p) => syncOutputPathExtension(p, targetExt));
                     }
@@ -855,396 +705,100 @@ export function ExportModal({
               style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
             >
             {tab === 'video' && (
-              <>
-                <div className="zrjd-export-grid-3">
-                  <label className="zrjd-field">
-                    <span>{tt('视频格式', 'Format')}</span>
-                    <PillSelect
-                      disabled={isRunning}
-                      value={videoCodec}
-                      aria-label={tt('视频格式', 'Format')}
-                      onChange={(val) => {
-                        const nextCodec = val as typeof videoCodec;
-                        setVideoCodec(nextCodec);
-                        const nextExt =
-                          nextCodec === 'vp8' ? 'webm' : nextCodec === 'prores' ? 'mov' : 'mp4';
-                        setOutputPath((p) => syncOutputPathExtension(p, nextExt));
-                      }}
-                      options={[
-                        { value: 'h264', label: tt('通用高清 MP4 (H.264)', 'Standard MP4 (H.264)') },
-                        { value: 'hevc', label: tt('高画质小体积 MP4 (H.265)', 'Compact High Quality MP4 (H.265)') },
-                        { value: 'vp8', label: tt('网页视频 WebM (VP8)', 'Web Video WebM (VP8)') },
-                        { value: 'prores', label: tt('专业母带 MOV (ProRes 422 HQ)', 'Master MOV (ProRes 422 HQ)') },
-                      ]}
-                    />
-                  </label>
-
-                  <label className="zrjd-field">
-                    <span>{tt('画面清晰度', 'Resolution')}</span>
-                    <PillSelect
-                      disabled={isRunning}
-                      value={resolution}
-                      aria-label={tt('画面清晰度', 'Resolution')}
-                      onChange={(val) => setResolution(val as ExportResolution)}
-                      options={[
-                        { value: '4k', label: tt('超高清 4K (2160p)', 'Ultra HD 4K (2160p)') },
-                        { value: '1080p', label: tt('超清 1080p（推荐）', 'Full HD (1080p)') },
-                        { value: '720p', label: tt('高清 720p（适合分享）', 'HD (720p)') },
-                        { value: '480p', label: tt('标清 480p（快速预览）', 'SD Preview (480p)') },
-                      ]}
-                    />
-                  </label>
-
-                  <label className="zrjd-field">
-                    <span>{tt('导出帧率', 'Frame Rate')}</span>
-                    <PillSelect
-                      disabled={isRunning}
-                      value={String(fps)}
-                      aria-label={tt('导出帧率', 'Frame Rate')}
-                      onChange={(val) => setFps(Number(val))}
-                      options={FPS_OPTIONS.map((v) => ({
-                        value: String(v),
-                        label: `${v} fps`,
-                      }))}
-                    />
-                  </label>
-                </div>
-
-                {videoCodec === 'prores' ? (
-                  <label className="zrjd-field">
-                    <span>{tt('导出加速方式', 'Acceleration')}</span>
-                    <PillSelect
-                      disabled
-                      value={hw}
-                      aria-label={tt('导出加速方式', 'Acceleration')}
-                      onChange={(val) => setHw(val as 'auto' | 'off')}
-                      options={[
-                        {
-                          value: 'auto',
-                          label: !hwPolicy
-                            ? tt('自动硬件加速（检测中）', 'Auto Hardware Acceleration (Detecting)')
-                            : hasHwEncode
-                              ? tt('自动硬件加速（显卡加速就绪）', 'Auto Hardware Acceleration (Ready)')
-                              : tt('自动（处理器兼容模式）', 'Auto (Compatibility Mode)'),
-                        },
-                        { value: 'off', label: tt('仅处理器兼容模式（最稳妥）', 'Compatibility Mode Only (Most Stable)') },
-                      ]}
-                    />
-                  </label>
-                ) : (
-                  <div className={`zrjd-export-grid-accel ${bitrateMode === 'custom' ? 'has-custom' : ''}`}>
-                    <label className="zrjd-field">
-                      <span>{tt('导出加速方式', 'Acceleration')}</span>
-                      <PillSelect
-                        disabled={isRunning}
-                        value={hw}
-                        aria-label={tt('导出加速方式', 'Acceleration')}
-                        onChange={(val) => setHw(val as 'auto' | 'off')}
-                        options={[
-                          {
-                            value: 'auto',
-                            label: !hwPolicy
-                              ? tt('自动硬件加速（检测中）', 'Auto Hardware Acceleration (Detecting)')
-                              : hasHwEncode
-                                ? tt('自动硬件加速（显卡加速就绪）', 'Auto Hardware Acceleration (Ready)')
-                                : tt('自动（处理器兼容模式）', 'Auto (Compatibility Mode)'),
-                          },
-                          { value: 'off', label: tt('仅处理器兼容模式（最稳妥）', 'Compatibility Mode Only (Most Stable)') },
-                        ]}
-                      />
-                    </label>
-
-                    <label className="zrjd-field">
-                      <span>{tt('码率设置', 'Bitrate Mode')}</span>
-                      <PillSelect
-                        disabled={isRunning}
-                        value={bitrateMode}
-                        aria-label={tt('码率设置', 'Bitrate Mode')}
-                        onChange={(val) => setBitrateMode(val as 'auto' | 'custom')}
-                        options={[
-                          { value: 'auto', label: tt('智能自动（推荐）', 'Auto (Recommended)') },
-                          { value: 'custom', label: tt('自定义码率 (Mbps)', 'Custom (Mbps)') },
-                        ]}
-                      />
-                    </label>
-
-                    {bitrateMode === 'custom' && (
-                      <label className="zrjd-field">
-                        <span>{tt('目标码率 (Mbps)', 'Target Bitrate (Mbps)')}</span>
-                        <input
-                          type="number"
-                          className="zrjd-input"
-                          min={1}
-                          max={120}
-                          step={1}
-                          disabled={isRunning}
-                          value={customBitrateMbps}
-                          onChange={(e) =>
-                            setCustomBitrateMbps(
-                              Math.max(1, Math.min(120, Number(e.target.value) || 16)),
-                            )
-                          }
-                        />
-                      </label>
-                    )}
-                  </div>
-                )}
-              </>
+              <VideoExportTab
+                videoCodec={videoCodec}
+                onVideoCodecChange={(nextCodec) => {
+                  setVideoCodec(nextCodec);
+                  const nextExt =
+                    nextCodec === 'vp8' ? 'webm' : nextCodec === 'prores' ? 'mov' : 'mp4';
+                  setOutputPath((p) => syncOutputPathExtension(p, nextExt));
+                }}
+                resolution={resolution}
+                onResolutionChange={setResolution}
+                fps={fps}
+                onFpsChange={setFps}
+                hw={hw}
+                onHwChange={setHw}
+                hwPolicy={hwPolicy}
+                hasHwEncode={hasHwEncode}
+                bitrateMode={bitrateMode}
+                onBitrateModeChange={setBitrateMode}
+                customBitrateMbps={customBitrateMbps}
+                onCustomBitrateMbpsChange={setCustomBitrateMbps}
+                isRunning={isRunning}
+                tt={tt}
+              />
             )}
 
             {tab === 'audio' && (
-              <>
-                <label className="zrjd-field">
-                  <span>{tt('音频格式', 'Audio Format')}</span>
-                  <SegmentedTabsContainer activeKey={audioCodec} className="zrjd-chip-group zrjd-seg-chip-group">
-                    <button
-                      type="button"
-                      disabled={isRunning}
-                      className={`zrjd-chip ${audioCodec === 'mp3' ? 'active' : ''}`}
-                      onClick={() => {
-                        setAudioCodec('mp3');
-                        setOutputPath((p) => syncOutputPathExtension(p, 'mp3'));
-                      }}
-                    >
-                      {tt('MP3 音轨（体积小 · 通用）', 'MP3 Audio (Compact)')}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isRunning}
-                      className={`zrjd-chip ${audioCodec === 'wav' ? 'active' : ''}`}
-                      onClick={() => {
-                        setAudioCodec('wav');
-                        setOutputPath((p) => syncOutputPathExtension(p, 'wav'));
-                      }}
-                    >
-                      {tt('WAV 无损音轨（高音质母带）', 'Lossless WAV')}
-                    </button>
-                  </SegmentedTabsContainer>
-                </label>
-              </>
+              <AudioExportTab
+                audioCodec={audioCodec}
+                onAudioCodecChange={(nextCodec) => {
+                  setAudioCodec(nextCodec);
+                  setOutputPath((p) => syncOutputPathExtension(p, nextCodec));
+                }}
+                isRunning={isRunning}
+                tt={tt}
+              />
             )}
 
             {tab === 'alpha' && (
-              <>
-                <label className="zrjd-field">
-                  <span>{tt('导出范围', 'Layer Scope')}</span>
-                  <SegmentedTabsContainer activeKey={alphaScope === 'selected' && selectedVisualItem ? 'selected' : 'all'} className="zrjd-chip-group zrjd-seg-chip-group">
-                    <button
-                      type="button"
-                      disabled={isRunning || !selectedVisualItem}
-                      className={`zrjd-chip ${alphaScope === 'selected' && selectedVisualItem ? 'active' : ''}`}
-                      onClick={() => setAlphaScope('selected')}
-                    >
-                      {selectedVisualItem
-                        ? tt('仅选中动效/文字片段：{name}', 'Selected Item Only: {name}', {
-                            name: selectedVisualItem.name,
-                          })
-                        : tt('仅选中动效/文字片段（当前未选中）', 'Selected Item Only (None Selected)')}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isRunning}
-                      className={`zrjd-chip ${alphaScope === 'all' || !selectedVisualItem ? 'active' : ''}`}
-                      onClick={() => setAlphaScope('all')}
-                    >
-                      {tt('全部透明合成层', 'All Transparent Composite Layers')}
-                    </button>
-                  </SegmentedTabsContainer>
-                </label>
-
-                <div className="zrjd-two-col">
-                  <label className="zrjd-field">
-                    <span>{tt('画面清晰度', 'Resolution')}</span>
-                    <PillSelect
-                      disabled={isRunning}
-                      value={resolution}
-                      aria-label={tt('画面清晰度', 'Resolution')}
-                      onChange={(val) => setResolution(val as ExportResolution)}
-                      options={[
-                        { value: '4k', label: tt('超高清 4K (2160p)', 'Ultra HD 4K (2160p)') },
-                        { value: '1080p', label: tt('超清 1080p（推荐）', 'Full HD (1080p)') },
-                        { value: '720p', label: tt('高清 720p', 'HD (720p)') },
-                      ]}
-                    />
-                  </label>
-
-                  <label className="zrjd-field">
-                    <span>{tt('导出帧率', 'Frame Rate')}</span>
-                    <PillSelect
-                      disabled={isRunning}
-                      value={String(fps)}
-                      aria-label={tt('导出帧率', 'Frame Rate')}
-                      onChange={(val) => setFps(Number(val))}
-                      options={FPS_OPTIONS.map((v) => ({
-                        value: String(v),
-                        label: `${v} fps`,
-                      }))}
-                    />
-                  </label>
-                </div>
-
-                <label
-                  className="zrjd-check-row"
-                  title={tt('纯透明贴纸通常无需声音', 'Transparent stickers usually do not need audio')}
-                >
-                  <input
-                    type="checkbox"
-                    disabled={isRunning}
-                    checked={alphaIncludeAudio}
-                    onChange={(e) => setAlphaIncludeAudio(e.target.checked)}
-                  />
-                  <span>{tt('同时保留声音轨道', 'Include audio track')}</span>
-                </label>
-              </>
+              <AlphaExportTab
+                alphaScope={alphaScope}
+                onAlphaScopeChange={setAlphaScope}
+                selectedVisualItem={selectedVisualItem}
+                resolution={resolution}
+                onResolutionChange={setResolution}
+                fps={fps}
+                onFpsChange={setFps}
+                alphaIncludeAudio={alphaIncludeAudio}
+                onAlphaIncludeAudioChange={setAlphaIncludeAudio}
+                isRunning={isRunning}
+                tt={tt}
+              />
             )}
 
             {tab === 'subtitles' && (
-              <>
-                <div className="zrjd-two-col">
-                  <label className="zrjd-field">
-                    <span>{tt('选择字幕轨道', 'Caption Track')}</span>
-                    <PillSelect
-                      disabled={isRunning || captionTracks.length === 0}
-                      value={subTrackId}
-                      aria-label={tt('选择字幕轨道', 'Caption Track')}
-                      onChange={(val) => setSubTrackId(val)}
-                      options={captionTracks.map((tid) => ({
-                        value: tid,
-                        label: `${timeline.tracks[tid]?.name || tid} (${tid})`,
-                      }))}
-                    />
-                  </label>
-
-                  <label className="zrjd-field">
-                    <span>{tt('文件格式', 'File Format')}</span>
-                    <PillSelect
-                      disabled={isRunning}
-                      value={subFormat}
-                      aria-label={tt('文件格式', 'File Format')}
-                      onChange={(val) => {
-                        const nextFmt = val as 'srt' | 'txt';
-                        setSubFormat(nextFmt);
-                        setOutputPath((p) => syncOutputPathExtension(p, nextFmt));
-                      }}
-                      options={[
-                        { value: 'srt', label: tt('标准字幕 (SubRip .srt)', 'SubRip (.srt)') },
-                        { value: 'txt', label: tt('纯文本稿 (.txt)', 'Plain Text (.txt)') },
-                      ]}
-                    />
-                  </label>
-                </div>
-
-                {subCueCount === 0 && (
-                  <div className="zrjd-warn-hint">
-                    {tt(
-                      '当前选中的字幕轨还没有内容，导出文件将为空；请先生成或导入字幕。',
-                      'The selected caption track currently has no cues.',
-                    )}
-                  </div>
-                )}
-              </>
+              <SubtitlesExportTab
+                timeline={timeline}
+                captionTracks={captionTracks}
+                subTrackId={subTrackId}
+                onSubTrackIdChange={setSubTrackId}
+                subFormat={subFormat}
+                onSubFormatChange={(nextFmt) => {
+                  setSubFormat(nextFmt);
+                  setOutputPath((p) => syncOutputPathExtension(p, nextFmt));
+                }}
+                subCueCount={subCueCount}
+                isRunning={isRunning}
+                tt={tt}
+              />
             )}
 
             {tab === 'fcpxml' && (
-              <>
-                <label className="zrjd-field">
-                  <span>{tt('目标剪辑软件', 'Target Software')}</span>
-                  <SegmentedTabsContainer activeKey={nleFormat} className="zrjd-chip-group zrjd-seg-chip-group">
-                    <button
-                      type="button"
-                      disabled={isRunning}
-                      className={`zrjd-chip ${nleFormat === 'fcp_xml' ? 'active' : ''}`}
-                      onClick={() => setNleFormat('fcp_xml')}
-                    >
-                      Premiere Pro / Final Cut Pro
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isRunning}
-                      className={`zrjd-chip ${nleFormat === 'fcp_xml_resolve' ? 'active' : ''}`}
-                      onClick={() => setNleFormat('fcp_xml_resolve')}
-                    >
-                      DaVinci Resolve（达芬奇）
-                    </button>
-                  </SegmentedTabsContainer>
-                </label>
-
-                <label className="zrjd-check-row">
-                  <input
-                    type="checkbox"
-                    disabled={isRunning}
-                    checked={fcpxmlIncludeAlpha}
-                    onChange={(e) => setFcpxmlIncludeAlpha(e.target.checked)}
-                  />
-                  <span>
-                    {tt(
-                      '同时导出并自动关联透明动态图层 (ProRes 4444 .mov)',
-                      'Also export & link transparent overlay (ProRes 4444 .mov)',
-                    )}
-                  </span>
-                </label>
-              </>
+              <FcpxmlExportTab
+                nleFormat={nleFormat}
+                onNleFormatChange={setNleFormat}
+                fcpxmlIncludeAlpha={fcpxmlIncludeAlpha}
+                onFcpxmlIncludeAlphaChange={setFcpxmlIncludeAlpha}
+                isRunning={isRunning}
+                tt={tt}
+              />
             )}
 
             {tab === 'jianying' && (
-              <>
-                <div className="zrjd-two-col">
-                  <label className="zrjd-field">
-                    <span>{tt('草稿名称', 'Draft Name')}</span>
-                    <input
-                      type="text"
-                      className="zrjd-input"
-                      disabled={isRunning}
-                      value={jyDraftName}
-                      onChange={(e) => setJyDraftName(e.target.value)}
-                      placeholder={tt('输入草稿显示名称', 'Draft name')}
-                    />
-                  </label>
-
-                  <label className="zrjd-field">
-                    <span>{tt('草稿库目录', 'Draft Library Location')}</span>
-                    <PillSelect
-                      disabled={isRunning}
-                      value={jyRootChoice}
-                      aria-label={tt('草稿库目录', 'Draft Library Location')}
-                      onChange={(val) => setJyRootChoice(val)}
-                      options={[
-                        {
-                          value: 'auto',
-                          label: tt('自动选择本机检测到的草稿库', 'Auto-detect Local Draft Folder'),
-                        },
-                        ...jyRoots.map((r) => ({
-                          value: r.path,
-                          label: `${r.label} ${r.exists ? tt('（已检测到）', '(Found)') : tt('（默认路径）', '(Default)')}`,
-                        })),
-                        { value: 'custom', label: tt('手动输入自定义目录…', 'Custom Folder Path…') },
-                      ]}
-                    />
-                  </label>
-                </div>
-
-                {jyRootChoice === 'custom' && (
-                  <label className="zrjd-field">
-                    <span>{tt('自定义草稿根目录', 'Custom Draft Root Directory')}</span>
-                    <input
-                      type="text"
-                      className="zrjd-input"
-                      disabled={isRunning}
-                      value={jyCustomDir}
-                      onChange={(e) => setJyCustomDir(e.target.value)}
-                      placeholder={
-                        window.zrjdApi.platform === 'darwin'
-                          ? '~/Movies/JianyingPro/User Data/Projects/com.lveditor.draft'
-                          : 'C:\\Users\\...\\JianyingPro\\User Data\\Projects\\com.lveditor.draft'
-                      }
-                    />
-                  </label>
-                )}
-
-                <div className="zrjd-warn-hint" title={tt('建议用剪映 5.9 及更早版本或 CapCut 国际版打开', 'Use Jianying <= 5.9 or CapCut international')}>
-                  {tt('兼容：剪映 6.0+ 草稿已加密', 'Jianying 6.0+ drafts are encrypted')}
-                </div>
-              </>
+              <JianyingExportTab
+                jyDraftName={jyDraftName}
+                onJyDraftNameChange={setJyDraftName}
+                jyRoots={jyRoots}
+                jyRootChoice={jyRootChoice}
+                onJyRootChoiceChange={setJyRootChoice}
+                jyCustomDir={jyCustomDir}
+                onJyCustomDirChange={setJyCustomDir}
+                platform={window.zrjdApi.platform}
+                isRunning={isRunning}
+                tt={tt}
+              />
             )}
 
             {tab !== 'jianying' && (
@@ -1395,21 +949,8 @@ export function ExportModal({
             {error && <div className="zrjd-error-box">{error}</div>}
 
             {jobState && (() => {
-              const isAudioOnlyExport =
-                jobState.format === 'audio' ||
-                jobState.codec === 'mp3' ||
-                jobState.codec === 'wav' ||
-                /\.(mp3|wav|aac|m4a|flac)$/i.test(jobState.outputPath ?? '');
-              const steps = isAudioOnlyExport
-                ? ([
-                    { idx: 2, key: 'audio-mix' as ExportStage, label: tt('1. 音轨提取与混音', '1. Audio Mix') },
-                    { idx: 3, key: 'mux-qc' as ExportStage, label: tt('2. 音频编码与保存', '2. Audio Encode & Save') },
-                  ] as const)
-                : ([
-                    { idx: 1, key: 'video-encode' as ExportStage, label: tt('1. 画面渲染编码', '1. Video Render') },
-                    { idx: 2, key: 'audio-mix' as ExportStage, label: tt('2. 音轨提取与混音', '2. Audio Mix') },
-                    { idx: 3, key: 'mux-qc' as ExportStage, label: tt('3. 最终封装与质检', '3. Final Mux & QC') },
-                  ] as const);
+              const isAudioOnlyExport = isAudioOnlyExportJob(jobState);
+              const steps = buildExportStageSteps(isAudioOnlyExport, tt);
               const rawStageIndex = progressEvent?.stageIndex ?? jobState.stageIndex ?? 1;
               const activeStageIndex =
                 jobState.status === 'completed'
@@ -1796,8 +1337,7 @@ export function ExportModal({
               {isRunning ? tt('正在导出...', 'Exporting...') : tt('开始导出', 'Start Export')}
             </button>
           </div>
-        </div>
-      </div>
+      </ModalShell>
 
       <ExportHistoryModal
         open={showHistory}

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CheckSquare, Film, Image as ImageIcon, Music, Sparkles, Square, Trash2, X } from 'lucide-react';
 import { useT } from '../i18n/locale';
+import { formatBytes } from '../utils/format';
+import { ModalShell } from './ui/ModalShell';
 
 export interface UnusedAssetItem {
   id: string;
@@ -17,14 +19,6 @@ export interface MediaCleanupModalProps {
   onCleaned: () => Promise<void> | void;
   onClose: () => void;
   onToast?: (msg: string) => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${bytes} B`;
 }
 
 export function MediaCleanupModal({
@@ -62,18 +56,6 @@ export function MediaCleanupModal({
     if (!open) return;
     void scan();
   }, [open, scan]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
 
   const pickedBytes = useMemo(
     () => (assets ?? []).filter((a) => picked.has(a.id)).reduce((s, a) => s + (a.sizeBytes || 0), 0),
@@ -128,18 +110,12 @@ export function MediaCleanupModal({
   };
 
   return (
-    <div
-      className="zrjd-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={tt('清理未用素材', 'Clean Unused Media')}
-      onClick={onClose}
+    <ModalShell
+      open={open}
+      ariaLabel={tt('清理未用素材', 'Clean Unused Media')}
+      onClose={onClose}
+      modalStyle={{ width: 'min(540px, 94vw)' }}
     >
-      <div
-        className="zrjd-modal"
-        style={{ width: 'min(540px, 94vw)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="zrjd-modal-header">
           <div
             style={{ display: 'flex', alignItems: 'center', gap: 8 }}
@@ -258,7 +234,6 @@ export function MediaCleanupModal({
             {busy ? tt('清理中…', 'Cleaning…') : tt('移除所选素材', 'Remove Selected')}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { useT } from '../i18n/locale';
+import { ModalShell } from './ui/ModalShell';
 
 export interface WindowCloseConfirmDialogProps {
   open?: boolean;
@@ -25,15 +26,7 @@ export function WindowCloseConfirmDialog({
   const [remember, setRemember] = useState(false);
 
   useEffect(() => {
-    const api = window.zrjdApi as unknown as Record<string, unknown>;
-    const subscribe = api?.onClosePrompt as
-      | ((
-          cb: (req: {
-            requestId: string;
-            reason?: 'idle' | 'saving' | 'exporting' | 'both';
-          }) => void,
-        ) => () => void)
-      | undefined;
+    const subscribe = window.zrjdApi?.onClosePrompt;
     if (typeof subscribe !== 'function') return;
     return subscribe((req) => {
       setRemember(false);
@@ -47,14 +40,7 @@ export function WindowCloseConfirmDialog({
 
   const respond = useCallback(
     (action: 'cancel' | 'hide' | 'quit') => {
-      const api = window.zrjdApi as unknown as Record<string, unknown>;
-      const sendResponse = api?.respondClosePrompt as
-        | ((payload: {
-            requestId: string;
-            action: 'cancel' | 'hide' | 'quit';
-            remember?: boolean;
-          }) => Promise<void> | void)
-        | undefined;
+      const sendResponse = window.zrjdApi?.respondClosePrompt;
       if (ipcRequest && typeof sendResponse === 'function') {
         void sendResponse({
           requestId: ipcRequest.requestId,
@@ -73,19 +59,6 @@ export function WindowCloseConfirmDialog({
     },
     [ipcRequest, isIdle, remember, onConfirmClose, onHideToBackground, onWaitOrReturn],
   );
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        respond('cancel');
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [isOpen, respond]);
 
   if (!isOpen) return null;
 
@@ -108,19 +81,13 @@ export function WindowCloseConfirmDialog({
           : tt('关闭主窗口时，您希望：', 'When closing the window:');
 
   return (
-    <div
-      className="zrjd-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={isIdle ? tt('关闭星火剪', 'Close SparkCut') : tt('确认关闭窗口', 'Confirm Window Close')}
-      style={{ zIndex: 9995 }}
-      onClick={() => respond('cancel')}
+    <ModalShell
+      open={isOpen}
+      ariaLabel={isIdle ? tt('关闭星火剪', 'Close SparkCut') : tt('确认关闭窗口', 'Confirm Window Close')}
+      onClose={() => respond('cancel')}
+      backdropStyle={{ zIndex: 9995 }}
+      modalStyle={{ width: 'min(440px, 92vw)' }}
     >
-      <div
-        className="zrjd-modal"
-        style={{ width: 'min(440px, 92vw)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="zrjd-modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {!isIdle && <AlertTriangle size={16} color="var(--cc-gold, #e6b84c)" />}
@@ -192,7 +159,6 @@ export function WindowCloseConfirmDialog({
             {isIdle ? tt('隐藏到后台', 'Hide to Background') : tt('隐藏到后台继续', 'Hide to Background')}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

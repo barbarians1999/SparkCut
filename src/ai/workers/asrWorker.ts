@@ -1,37 +1,34 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { clamp } from '../../core/math';
 import type { TranscriptWord } from '../../core/types';
+import {
+  discoverAsrEnvironment,
+  distributeSegmentWords,
+  getDefaultAsrModelDir,
+  isSpecialWhisperToken,
+  normalizeLanguage,
+  parseTimestampMs,
+  parseWhisperJsonToWords,
+  type WhisperJsonOutput,
+} from '../../media/asrCore';
 import { getPlatformAdapter } from '../../platform/index';
 import type {
   CapabilityProbeInfo,
   LocalAiCapability,
   MainToWorkerMessage,
-  WorkerToMainMessage,
 } from '../workerSupervisor';
-
-const UNAVAILABLE_MODEL_REASON =
-  '本地模型未安装，该增强功能不可用，不影响剪辑与导出';
-
-interface AsrModelEntry {
-  name: string;
-  path: string;
-  sizeBytes: number;
-}
-
-interface AsrEnvironmentInfo {
-  ready: boolean;
-  cliPath: string | null;
-  modelDir: string;
-  customModelDir?: string;
-  models: AsrModelEntry[];
-  missingCli: boolean;
-  missingModel: boolean;
-  message: string;
-}
+import {
+  createWorkerAbortError,
+  killWorkerProcessTree,
+  registerWorkerLifecycle,
+  resolveFfmpegSafe,
+  sendWorkerMsg,
+  UNAVAILABLE_MODEL_REASON,
+} from './workerRuntime';
 
 interface ActiveWorkerJob {
   abortController: AbortController;
@@ -40,40 +37,6 @@ interface ActiveWorkerJob {
 }
 
 const activeJobs = new Map<string, ActiveWorkerJob>();
-
-function sendMsg(msg: WorkerToMainMessage): void {
-  if (typeof process.send === 'function') {
-    process.send(msg);
-  }
-}
-
-function createAbortError(message = '离线语音识别已取消'): Error {
-  const err = new Error(message);
-  err.name = 'AbortError';
-  return err;
-}
-
-function killProcessTree(proc: ChildProcess | null): void {
-  if (!proc) return;
-  try {
-    if (proc.exitCode === null && proc.signalCode === null && !proc.killed) {
-      proc.kill('SIGKILL');
-    }
-  } catch {
-    // ignore
-  }
-  if (process.platform === 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
-    try {
-      const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      killer.unref();
-    } catch {
-      // ignore
-    }
-  }
-}
 
 async function cleanupFiles(paths: Iterable<string>): Promise<void> {
   await Promise.all(
@@ -85,205 +48,6 @@ async function cleanupFiles(paths: Iterable<string>): Promise<void> {
   );
 }
 
-function getDefaultAsrModelDir(): string {
-  const dataDir = getPlatformAdapter().getDataDir();
-  return path.join(dataDir, 'models', 'asr');
-}
-
-function findExecutableInPath(names: readonly string[]): string | null {
-  const rawPath = process.env.PATH ?? process.env.Path ?? '';
-  const sep = process.platform === 'win32' ? ';' : ':';
-  for (const dir of rawPath.split(sep)) {
-    const trimmed = dir.trim();
-    if (!trimmed) continue;
-    for (const exe of names) {
-      const candidate = path.join(trimmed, exe);
-      if (existsSync(candidate)) {
-        try {
-          if (statSync(candidate).isFile()) return path.normalize(candidate);
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-  return null;
-}
-
-function findLocalAsrCli(customCliPath?: string): string | null {
-  const envOverride =
-    process.env.ZUOREN_WHISPER_BIN?.trim() ||
-    process.env.ZRJD2_WHISPER_CLI_PATH?.trim();
-  const candidates = [customCliPath?.trim(), envOverride].filter((v): v is string => Boolean(v));
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      try {
-        if (statSync(candidate).isFile()) return path.normalize(candidate);
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  const exeNames =
-    process.platform === 'win32'
-      ? ['whisper-cli.exe', 'main.exe', 'whisper.exe']
-      : ['whisper-cli', 'main', 'whisper'];
-
-  const dataDir = getPlatformAdapter().getDataDir();
-  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
-  const searchDirs = [
-    path.join(dataDir, 'models', 'asr'),
-    path.join(dataDir, 'bin'),
-    ...(resourcesPath ? [path.join(resourcesPath, 'bin', process.platform)] : []),
-    path.resolve(process.cwd(), 'resources', 'bin', process.platform),
-    path.resolve(process.cwd(), 'assets', 'bin', process.platform),
-  ];
-
-  for (const dir of searchDirs) {
-    for (const exe of exeNames) {
-      const candidate = path.join(dir, exe);
-      if (existsSync(candidate)) {
-        try {
-          if (statSync(candidate).isFile()) return path.normalize(candidate);
-        } catch {
-          // ignore
-        }
-      }
-    }
-  }
-
-  return findExecutableInPath(exeNames);
-}
-
-const PREFERRED_MODEL_ORDER = [
-  'ggml-large-v3-turbo',
-  'ggml-medium',
-  'ggml-small',
-  'ggml-base',
-  'ggml-tiny',
-];
-
-function scoreModelName(fileName: string): number {
-  const lower = fileName.toLowerCase();
-  for (let i = 0; i < PREFERRED_MODEL_ORDER.length; i += 1) {
-    if (lower.includes(PREFERRED_MODEL_ORDER[i]!)) return i;
-  }
-  return PREFERRED_MODEL_ORDER.length;
-}
-
-function scanModelDir(dir: string): AsrModelEntry[] {
-  if (!dir || !existsSync(dir)) return [];
-  const entries: AsrModelEntry[] = [];
-  try {
-    for (const dirent of readdirSync(dir, { withFileTypes: true })) {
-      if (!dirent.isFile()) continue;
-      if (!dirent.name.toLowerCase().endsWith('.bin')) continue;
-      const fullPath = path.join(dir, dirent.name);
-      try {
-        const st = statSync(fullPath);
-        if (st.size > 1024 * 1024) {
-          entries.push({
-            name: dirent.name,
-            path: path.normalize(fullPath),
-            sizeBytes: st.size,
-          });
-        }
-      } catch {
-        // ignore
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return entries.sort(
-    (a, b) => scoreModelName(a.name) - scoreModelName(b.name) || a.name.localeCompare(b.name),
-  );
-}
-
-function discoverAsrEnvironment(opts?: {
-  customModelDir?: string;
-  cliPath?: string;
-}): AsrEnvironmentInfo {
-  const defaultDir = getDefaultAsrModelDir();
-  if (process.env.ZUOREN_DISABLE_LOCAL_AI === '1') {
-    return {
-      ready: false,
-      cliPath: null,
-      modelDir: opts?.customModelDir?.trim()
-        ? path.normalize(opts.customModelDir.trim())
-        : defaultDir,
-      models: [],
-      missingCli: true,
-      missingModel: true,
-      message: UNAVAILABLE_MODEL_REASON,
-    };
-  }
-
-  const envModel = process.env.ZUOREN_WHISPER_MODEL?.trim();
-  const customDir = opts?.customModelDir?.trim() || process.env.ZRJD2_ASR_MODEL_DIR?.trim();
-  const dirsToScan = [
-    ...(customDir ? [path.normalize(customDir)] : []),
-    defaultDir,
-  ];
-  const seenPaths = new Set<string>();
-  const models: AsrModelEntry[] = [];
-
-  if (envModel && existsSync(envModel)) {
-    try {
-      const st = statSync(envModel);
-      if (st.isFile()) {
-        const norm = path.normalize(envModel);
-        seenPaths.add(norm);
-        models.push({
-          name: path.basename(norm),
-          path: norm,
-          sizeBytes: st.size,
-        });
-      } else if (st.isDirectory()) {
-        dirsToScan.unshift(path.normalize(envModel));
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  for (const dir of dirsToScan) {
-    for (const m of scanModelDir(dir)) {
-      if (!seenPaths.has(m.path)) {
-        seenPaths.add(m.path);
-        models.push(m);
-      }
-    }
-  }
-
-  const cliPath = findLocalAsrCli(opts?.cliPath);
-  const missingCli = !cliPath;
-  const missingModel = models.length === 0;
-  const ready = !missingCli && !missingModel;
-  const activeModelDir = customDir ? path.normalize(customDir) : defaultDir;
-
-  let message = '本机离线语音识别环境已就绪。';
-  if (missingCli && missingModel) {
-    message = `尚未安装离线语音识别程序和语音模型包。请将识别程序（${process.platform === 'win32' ? 'whisper-cli.exe' : 'whisper-cli'}）以及离线语音模型（如 ggml-small.bin）放入：${activeModelDir}`;
-  } else if (missingCli) {
-    message = `已找到语音模型，但缺少离线识别程序（${process.platform === 'win32' ? 'whisper-cli.exe' : 'whisper-cli'}）。请将程序放到：${activeModelDir}`;
-  } else if (missingModel) {
-    message = `尚未放入离线语音模型包（ggml-*.bin）。请将离线模型文件放入：${activeModelDir}，或在工作台选择已有模型文件夹。`;
-  }
-
-  return {
-    ready,
-    cliPath,
-    modelDir: activeModelDir,
-    ...(customDir ? { customModelDir: path.normalize(customDir) } : {}),
-    models,
-    missingCli,
-    missingModel,
-    message,
-  };
-}
-
 function probeCapability(): Partial<Record<LocalAiCapability, CapabilityProbeInfo>> {
   const env = discoverAsrEnvironment();
   return {
@@ -291,136 +55,6 @@ function probeCapability(): Partial<Record<LocalAiCapability, CapabilityProbeInf
       ? { available: true }
       : { available: false, reason: UNAVAILABLE_MODEL_REASON },
   };
-}
-
-function normalizeLanguage(language?: string): string {
-  const raw = (language ?? 'zh').trim().toLowerCase();
-  if (!raw || raw === 'auto' || raw === 'autodetect') return 'auto';
-  if (raw.startsWith('zh') || raw === 'cmn' || raw === 'yue') return 'zh';
-  if (raw.startsWith('en')) return 'en';
-  return raw.slice(0, 4);
-}
-
-interface WhisperJsonToken {
-  text?: string;
-  offsets?: { from?: number; to?: number };
-}
-
-interface WhisperJsonSegment {
-  text?: string;
-  offsets?: { from?: number; to?: number };
-  tokens?: WhisperJsonToken[];
-}
-
-interface WhisperJsonOutput {
-  transcription?: WhisperJsonSegment[];
-}
-
-function isSpecialWhisperToken(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return true;
-  if (trimmed.startsWith('[') && trimmed.endsWith(']')) return true;
-  if (trimmed.startsWith('<|') && trimmed.endsWith('|>')) return true;
-  return false;
-}
-
-function distributeSegmentWords(segText: string, fromMs: number, toMs: number): TranscriptWord[] {
-  const clean = segText.trim();
-  if (!clean || isSpecialWhisperToken(clean)) return [];
-  const start = Math.max(0, Math.round(fromMs));
-  const end = Math.max(start + 40, Math.round(toMs));
-  const tokens =
-    clean.match(
-      /[\u4e00-\u9fff\u3400-\u4dbf][，。！？；：、,.!?;:]*|[A-Za-z0-9'-]+[，。！？；：、,.!?;:]*/g,
-    ) ?? [clean];
-  const totalChars = tokens.reduce((s, tk) => s + Math.max(1, tk.length), 0);
-  const span = Math.max(40, end - start);
-  let cursor = start;
-  const out: TranscriptWord[] = [];
-  for (let i = 0; i < tokens.length; i += 1) {
-    const tk = tokens[i]!;
-    const share = (Math.max(1, tk.length) / Math.max(1, totalChars)) * span;
-    const wStart = Math.round(cursor);
-    const wEnd = i === tokens.length - 1 ? end : Math.max(wStart + 20, Math.round(cursor + share));
-    out.push({
-      id: `w-${randomUUID().slice(0, 8)}`,
-      text: tk,
-      start: wStart,
-      end: wEnd,
-    });
-    cursor += share;
-  }
-  return out;
-}
-
-function parseWhisperJsonToWords(
-  parsed: WhisperJsonOutput,
-  offsetMs = 0,
-): { text: string; words: TranscriptWord[] } {
-  const segments = Array.isArray(parsed.transcription) ? parsed.transcription : [];
-  const words: TranscriptWord[] = [];
-  const lines: string[] = [];
-
-  for (const seg of segments) {
-    const segText = (seg.text ?? '').trim();
-    if (!segText || isSpecialWhisperToken(segText)) continue;
-    lines.push(segText);
-
-    const tokens = Array.isArray(seg.tokens) ? seg.tokens : [];
-    const hasBrokenUtf8 = tokens.some((tk) => (tk.text ?? '').includes('\uFFFD'));
-    const validTokens = !hasBrokenUtf8
-      ? tokens.filter(
-          (tk) =>
-            typeof tk.text === 'string' &&
-            !isSpecialWhisperToken(tk.text) &&
-            tk.offsets &&
-            typeof tk.offsets.from === 'number' &&
-            typeof tk.offsets.to === 'number',
-        )
-      : [];
-
-    if (validTokens.length > 0) {
-      for (const tk of validTokens) {
-        const rawText = (tk.text ?? '').trim();
-        if (!rawText) continue;
-        if (/^[，。！？；：、,.!?;:]+$/.test(rawText) && words.length > 0) {
-          const prev = words[words.length - 1]!;
-          prev.text += rawText;
-          prev.end = Math.max(prev.end, Math.round((tk.offsets!.to ?? 0) + offsetMs));
-          continue;
-        }
-        const wStart = Math.max(0, Math.round((tk.offsets!.from ?? 0) + offsetMs));
-        const wEnd = Math.max(wStart + 20, Math.round((tk.offsets!.to ?? 0) + offsetMs));
-        words.push({
-          id: `w-${randomUUID().slice(0, 8)}`,
-          text: rawText,
-          start: wStart,
-          end: wEnd,
-        });
-      }
-    } else if (
-      seg.offsets &&
-      typeof seg.offsets.from === 'number' &&
-      typeof seg.offsets.to === 'number'
-    ) {
-      words.push(
-        ...distributeSegmentWords(segText, seg.offsets.from + offsetMs, seg.offsets.to + offsetMs),
-      );
-    }
-  }
-
-  return { text: lines.join('\n'), words };
-}
-
-function parseTimestampMs(raw: string): number {
-  const m = /^(\d{2}):(\d{2}):(\d{2})[.,](\d{3})$/.exec(raw.trim());
-  if (!m) return 0;
-  return (
-    Number(m[1]) * 3_600_000 +
-    Number(m[2]) * 60_000 +
-    Number(m[3]) * 1000 +
-    Number(m[4])
-  );
 }
 
 function extractWav16kMono(
@@ -432,7 +66,7 @@ function extractWav16kMono(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     if (job.abortController.signal.aborted) {
-      reject(createAbortError());
+      reject(createWorkerAbortError('离线语音识别已取消'));
       return;
     }
     const args: string[] = ['-nostdin', '-hide_banner', '-loglevel', 'error', '-y'];
@@ -457,7 +91,7 @@ function extractWav16kMono(
     let stderr = '';
     let settled = false;
 
-    const onAbort = () => killProcessTree(proc);
+    const onAbort = () => killWorkerProcessTree(proc);
     job.abortController.signal.addEventListener('abort', onAbort, { once: true });
 
     proc.stderr?.on('data', (chunk: Buffer) => {
@@ -476,7 +110,7 @@ function extractWav16kMono(
       job.proc = null;
       job.abortController.signal.removeEventListener('abort', onAbort);
       if (job.abortController.signal.aborted) {
-        reject(createAbortError());
+        reject(createWorkerAbortError('离线语音识别已取消'));
         return;
       }
       if (code !== 0) {
@@ -502,7 +136,7 @@ function runWhisperProcess(
 ): Promise<{ jsonPath: string; streamedWords: TranscriptWord[]; streamedText: string }> {
   return new Promise((resolve, reject) => {
     if (job.abortController.signal.aborted) {
-      reject(createAbortError());
+      reject(createWorkerAbortError('离线语音识别已取消'));
       return;
     }
     const args = [
@@ -511,7 +145,7 @@ function runWhisperProcess(
       '-f',
       wavPath,
       '-t',
-      String(Math.max(1, Math.min(16, Math.round(threads)))),
+      String(clamp(Math.round(threads), 1, 16)),
       '-l',
       language,
       '-ojf',
@@ -548,7 +182,7 @@ function runWhisperProcess(
     const handleLine = (line: string) => {
       const progMatch = /progress\s*=\s*(\d+(?:\.\d+)?)%/i.exec(line);
       if (progMatch) {
-        const pct = Math.max(0, Math.min(100, Math.round(Number(progMatch[1]))));
+        const pct = clamp(Math.round(Number(progMatch[1])), 0, 100);
         if (pct >= latestPct) {
           latestPct = pct;
           streamDirty = true;
@@ -585,7 +219,7 @@ function runWhisperProcess(
       }
     };
 
-    const onAbort = () => killProcessTree(proc);
+    const onAbort = () => killWorkerProcessTree(proc);
     job.abortController.signal.addEventListener('abort', onAbort, { once: true });
 
     proc.stdout?.on('data', (c: Buffer) => consumeChunk(c, false));
@@ -606,7 +240,7 @@ function runWhisperProcess(
       job.abortController.signal.removeEventListener('abort', onAbort);
       if (lineBuf.trim()) handleLine(lineBuf);
       if (job.abortController.signal.aborted) {
-        reject(createAbortError());
+        reject(createWorkerAbortError('离线语音识别已取消'));
         return;
       }
       if (code !== 0) {
@@ -677,14 +311,16 @@ async function runTranscribe(
   activeJobs.set(requestId, job);
 
   const emitProgress = (event: Record<string, unknown>) => {
-    sendMsg({ kind: 'progress', requestId, event });
+    sendWorkerMsg({ kind: 'progress', requestId, event });
   };
 
   try {
-    const ffmpegPath =
-      typeof options.ffmpegPath === 'string' && options.ffmpegPath
-        ? options.ffmpegPath
-        : await adapter.findFfmpeg();
+    const ffmpegPath = await resolveFfmpegSafe(
+      typeof options.ffmpegPath === 'string' ? options.ffmpegPath : undefined,
+    );
+    if (!ffmpegPath) {
+      throw new Error('找不到 FFmpeg 可执行文件');
+    }
 
     emitProgress({
       requestId,
@@ -713,7 +349,7 @@ async function runTranscribe(
     const threads =
       typeof options.threads === 'number'
         ? options.threads
-        : Math.min(8, Math.max(2, os.cpus().length - 1));
+        : clamp(os.cpus().length - 1, 2, 8);
     const tryGpuFirst = options.useGpu !== false;
 
     let runRes: { jsonPath: string; streamedWords: TranscriptWord[]; streamedText: string };
@@ -848,8 +484,8 @@ async function handleRun(
 
 function shutdownWorker(): void {
   for (const job of activeJobs.values()) {
-    job.abortController.abort(createAbortError());
-    killProcessTree(job.proc);
+    job.abortController.abort(createWorkerAbortError('离线语音识别已取消'));
+    killWorkerProcessTree(job.proc);
     void cleanupFiles(job.tempFiles);
   }
   activeJobs.clear();
@@ -861,15 +497,15 @@ process.on('message', (raw: unknown) => {
   const msg = raw as MainToWorkerMessage;
 
   if (msg.kind === 'ping') {
-    sendMsg({ kind: 'pong', id: msg.id, capabilities: probeCapability() });
+    sendWorkerMsg({ kind: 'pong', id: msg.id, capabilities: probeCapability() });
     return;
   }
 
   if (msg.kind === 'cancel') {
     const job = activeJobs.get(msg.requestId);
     if (job) {
-      job.abortController.abort(createAbortError());
-      killProcessTree(job.proc);
+      job.abortController.abort(createWorkerAbortError('离线语音识别已取消'));
+      killWorkerProcessTree(job.proc);
       void cleanupFiles(job.tempFiles);
     }
     return;
@@ -883,10 +519,10 @@ process.on('message', (raw: unknown) => {
   if (msg.kind === 'run') {
     void handleRun(msg.requestId, msg.action, msg.payload, msg.tempDir)
       .then((data) => {
-        sendMsg({ kind: 'result', requestId: msg.requestId, ok: true, data });
+        sendWorkerMsg({ kind: 'result', requestId: msg.requestId, ok: true, data });
       })
       .catch((err) => {
-        sendMsg({
+        sendWorkerMsg({
           kind: 'result',
           requestId: msg.requestId,
           ok: false,
@@ -899,7 +535,6 @@ process.on('message', (raw: unknown) => {
   }
 });
 
-process.on('SIGTERM', shutdownWorker);
-process.on('SIGINT', shutdownWorker);
+registerWorkerLifecycle(shutdownWorker);
 
-sendMsg({ kind: 'ready', pid: process.pid, capabilities: probeCapability() });
+sendWorkerMsg({ kind: 'ready', pid: process.pid, capabilities: probeCapability() });

@@ -7,6 +7,7 @@ import { initLocale } from './i18n/locale';
 import { initPrismMotion } from './theme/prismMotion';
 import { initSkins } from './theme/skins';
 import './styles.css';
+import './styles/timeline.css';
 import './theme/skin-themes.css';
 
 initSkins();

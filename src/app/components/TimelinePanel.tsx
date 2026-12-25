@@ -49,6 +49,7 @@ import {
 } from 'lucide-react';
 import { ASPECT_PRESETS } from '../../core/catalogs';
 import { PillSelect } from './ui/PillSelect';
+import { ModalShell } from './ui/ModalShell';
 import type {
   DragCollisionMode,
   Marker,
@@ -67,6 +68,10 @@ import { useT } from '../i18n/locale';
 import { SegmentedTabsContainer } from './ui/SegmentedTabs';
 import { formatShortcutForDisplay } from '../shortcuts';
 import { setPlaybackActivity, usePlaybackBusy } from '../renderer/playbackActivity';
+import {
+  getPlayheadFrame as getStorePlayheadFrame,
+  subscribePlayhead,
+} from '../renderer/playheadStore';
 import { formatAspectLabel } from '../utils/format';
 import { frameToCueStartMs } from '../utils/subtitleListUtils';
 import { ClipContextMenu } from './timeline/ClipContextMenu';
@@ -79,6 +84,10 @@ import {
   TimelineSpeedPopover,
 } from './timeline/TimelineSpeedPopover';
 import { TimelineTabs } from './timeline/TimelineTabs';
+import {
+  TimelinePlayheadOverlay,
+  TimelineTimecodeReadout,
+} from './timeline/TimelinePlayheadOverlay';
 import { TrackContextMenu } from './timeline/TrackContextMenu';
 import { TransitionContextMenu } from './timeline/TransitionContextMenu';
 import {
@@ -121,7 +130,7 @@ import {
 
 export interface TimelinePanelProps {
   timeline: TimelineDoc;
-  playheadFrame: number;
+  playheadFrame?: number;
   isPlaying?: boolean;
   totalFrames: number;
   selectedItemId: string | null;
@@ -201,813 +210,6 @@ export interface TimelinePanelProps {
   audioSeekSeq?: number;
   onSwitchAudioMeterDock?: () => void;
 }
-
-const P2_STYLE_ELEMENT_ID = 'zrjd-timeline-p2-styles';
-
-const TIMELINE_P2_CSS = `
-.zrjd-timeline-pane {
-  position: relative;
-}
-.zrjd-timeline-tabs {
-  height: 28px;
-  min-height: 28px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 10px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--cc-tl-side-panel, var(--bg-panel));
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.zrjd-timeline-tabs::-webkit-scrollbar {
-  display: none;
-}
-.zrjd-tl-tabs-scroll {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 1 1 0;
-  min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.zrjd-tl-tabs-scroll::-webkit-scrollbar {
-  display: none;
-}
-.zrjd-tl-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 11px;
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.zrjd-tl-tab:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-.zrjd-tl-tab.is-active {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--text-primary);
-  font-weight: 600;
-}
-.zrjd-tl-tab-name {
-  max-width: 150px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.zrjd-tl-tab-ratio {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  padding: 0 4px;
-  border-radius: 3px;
-  background: var(--cc-inset, #141519);
-  color: var(--text-muted);
-}
-.zrjd-tl-tab-rename {
-  width: 110px;
-  height: 18px;
-  padding: 0 4px;
-  font-size: 11px;
-}
-.zrjd-tl-breadcrumb-btn {
-  height: 22px !important;
-  padding: 0 8px !important;
-  font-size: 11px !important;
-  border-color: var(--accent) !important;
-  background: var(--accent-soft) !important;
-  color: var(--text-primary) !important;
-  flex-shrink: 0;
-}
-.zrjd-tl-draft-menu-wrap {
-  position: relative;
-  flex-shrink: 0;
-}
-.zrjd-tl-draft-trigger {
-  height: 22px !important;
-  padding: 0 8px !important;
-  font-size: 11px !important;
-}
-.zrjd-tl-draft-popover {
-  position: absolute;
-  right: 0;
-  top: 26px;
-  z-index: 2150;
-  min-width: 185px;
-}
-.zrjd-timeline-toolbar .zrjd-btn-group {
-  height: 32px;
-  min-height: 32px;
-  box-sizing: border-box;
-  display: inline-flex;
-  align-items: center;
-}
-.zrjd-timeline-toolbar .zrjd-btn-group .zrjd-btn,
-.zrjd-timeline-toolbar .zrjd-btn-group .zrjd-icon-btn {
-  height: 30px;
-}
-.zrjd-timeline-toolbar .zrjd-tl-zoom > .zrjd-icon-btn {
-  height: 32px;
-  width: 32px;
-}
-.zrjd-tl-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-}
-.zrjd-tl-core-groups {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-.zrjd-tl-overflow-item {
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-}
-.zrjd-tl-overflow-item.is-collapsed {
-  display: none;
-}
-.zrjd-tl-add-track-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  height: 32px;
-  flex-shrink: 0;
-}
-.zrjd-tl-tool-btn.is-active {
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-:not(.zrjd-seg-tabs-container.has-indicator) > .zrjd-tl-tool-btn.is-active {
-  background: var(--accent-soft) !important;
-  color: var(--accent) !important;
-  font-weight: 600;
-}
-.zrjd-track-headers {
-  width: 176px;
-  min-width: 176px;
-  scrollbar-width: none;
-}
-.zrjd-track-headers::-webkit-scrollbar {
-  display: none;
-}
-.zrjd-track-header {
-  position: relative;
-  box-sizing: border-box;
-  padding: 0 6px;
-  gap: 4px;
-  cursor: pointer;
-  transition: background 0.1s;
-}
-.zrjd-track-header.is-selected {
-  background: var(--accent-soft);
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-.zrjd-track-head-left {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  flex: 1;
-}
-.zrjd-track-reorder-btns {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  flex-shrink: 0;
-}
-.zrjd-track-step-btn {
-  width: 14px;
-  height: 12px;
-  padding: 0;
-  border: none;
-  border-radius: 2px;
-  background: transparent;
-  color: var(--text-muted);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-.zrjd-track-step-btn:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-}
-.zrjd-track-step-btn:disabled {
-  opacity: 0.28;
-  cursor: default;
-}
-.zrjd-track-name-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  min-width: 0;
-  max-width: 68px;
-  padding: 2px 5px;
-  border-radius: 4px;
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-weight: 700;
-  color: var(--text-primary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.zrjd-track-name-badge.is-video {
-  background: color-mix(in srgb, var(--cc-track-video, #5ac8fa) 22%, transparent);
-  color: var(--cc-track-video, #5ac8fa);
-}
-.zrjd-track-name-badge.is-audio {
-  background: color-mix(in srgb, var(--cc-track-audio-a1, #30d158) 22%, transparent);
-  color: var(--cc-track-audio-a1, #30d158);
-}
-.zrjd-track-name-badge.is-caption {
-  background: color-mix(in srgb, var(--cc-track-caption, #bf5af2) 22%, transparent);
-  color: var(--cc-track-caption, #bf5af2);
-}
-.zrjd-track-name-badge.is-text {
-  background: color-mix(in srgb, var(--cc-clip-text, #563f73) 34%, transparent);
-  color: #e9d5ff;
-}
-.zrjd-track-name-badge.is-effect {
-  background: color-mix(in srgb, var(--cc-clip-mg, #6e3a50) 36%, transparent);
-  color: #fbcfe8;
-}
-.zrjd-track-rename-input {
-  width: 66px;
-  height: 20px;
-  padding: 0 4px;
-  font-size: 11px;
-}
-.zrjd-track-resize-handle {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -2px;
-  height: 4px;
-  cursor: ns-resize;
-  z-index: 4;
-}
-.zrjd-track-resize-handle:hover {
-  background: var(--accent);
-}
-.zrjd-mini-btn.is-solo-active {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-.zrjd-mini-btn.is-star-active {
-  color: var(--cc-gold, #e6b84c);
-}
-.zrjd-track-lane.is-locked {
-  background-image: repeating-linear-gradient(
-    -45deg,
-    rgba(255, 255, 255, 0.025) 0 6px,
-    transparent 6px 12px
-  );
-}
-.zrjd-track-lane.is-drop-target {
-  background-color: var(--accent-soft);
-}
-.zrjd-new-track-drop {
-  height: 20px;
-  min-height: 20px;
-  display: flex;
-  align-items: center;
-  padding: 0 12px;
-  border-bottom: 1px dashed transparent;
-  font-size: 10.5px;
-  color: transparent;
-  transition: background 0.12s, border-color 0.12s, color 0.12s, height 0.12s;
-  user-select: none;
-}
-.zrjd-new-track-drop.is-armed {
-  border-color: rgba(var(--cc-accent-rgb, 59, 158, 255), 0.25);
-  color: var(--text-muted);
-}
-.zrjd-new-track-drop.is-drag-over {
-  height: 28px;
-  min-height: 28px;
-  background: var(--accent-soft);
-  border-color: var(--accent);
-  color: var(--text-primary);
-}
-.zrjd-new-track-header-spacer {
-  height: 20px;
-  min-height: 20px;
-  border-bottom: 1px solid transparent;
-}
-.zrjd-clip.is-disabled {
-  opacity: 0.45;
-  filter: saturate(0.35);
-}
-.zrjd-clip.is-blade-mode {
-  cursor: crosshair;
-}
-.zrjd-clip.is-slip-mode {
-  cursor: ew-resize;
-}
-.zrjd-clip-group-tag {
-  font-size: 9px;
-  font-weight: 700;
-  padding: 0 4px;
-  border-radius: 3px;
-  background: rgba(255, 255, 255, 0.2);
-  color: #fff;
-  flex-shrink: 0;
-}
-.zrjd-clip-badges {
-  position: absolute;
-  left: 6px;
-  bottom: 2px;
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  pointer-events: none;
-  max-width: calc(100% - 12px);
-  overflow: hidden;
-}
-.zrjd-clip-badge {
-  font-size: 9px;
-  line-height: 1.25;
-  padding: 0 4px;
-  border-radius: 3px;
-  background: rgba(0, 0, 0, 0.55);
-  color: #f8fafc;
-  white-space: nowrap;
-}
-.zrjd-clip-badge.is-speed {
-  color: #fde047;
-}
-.zrjd-clip-badge.is-kf {
-  color: #67e8f9;
-}
-.zrjd-clip-badge.is-lut {
-  color: #fda4af;
-}
-.zrjd-clip-badge.is-mask {
-  color: #c4b5fd;
-}
-.zrjd-transition-pill {
-  pointer-events: auto;
-  cursor: pointer;
-}
-.zrjd-transition-pill.is-selected {
-  outline: 2px solid var(--accent);
-}
-.zrjd-marker-pin {
-  width: 9px;
-  height: 9px;
-  cursor: pointer;
-  z-index: 6;
-}
-.zrjd-marker-range-bar {
-  position: absolute;
-  top: 2px;
-  height: 4px;
-  border-radius: 2px;
-  opacity: 0.85;
-  cursor: pointer;
-  z-index: 5;
-}
-.zrjd-marquee-box {
-  position: absolute;
-  border: 1.5px solid var(--accent);
-  background: rgba(var(--cc-accent-rgb, 59, 158, 255), 0.16);
-  pointer-events: none;
-  z-index: 15;
-}
-.zrjd-snap-guide {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  background: #22d3ee;
-  box-shadow: 0 0 6px rgba(34, 211, 238, 0.75);
-  pointer-events: none;
-  z-index: 14;
-}
-.zrjd-linkage-svg {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  z-index: 12;
-  overflow: visible;
-}
-.zrjd-tl-menu {
-  min-width: 196px;
-  max-height: calc(100vh - 24px);
-  overflow-y: auto;
-  padding: 5px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.zrjd-tl-menu-title {
-  padding: 4px 8px;
-  font-size: 11px;
-  font-weight: 700;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.zrjd-tl-menu-sep {
-  height: 1px;
-  background: var(--border-subtle);
-  margin: 3px 6px;
-}
-.zrjd-tl-menu-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  padding: 6px 8px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-primary);
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-}
-.zrjd-tl-menu-item:hover:not(:disabled) {
-  background: var(--bg-hover);
-}
-.zrjd-tl-menu-item:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-.zrjd-tl-menu-item.is-danger:not(:disabled) {
-  color: var(--danger);
-}
-.zrjd-tl-menu-item.is-sub {
-  padding-left: 22px;
-  font-size: 11.5px;
-}
-.zrjd-tl-menu-item.is-active {
-  background: var(--accent-soft);
-}
-.zrjd-tl-menu-label {
-  flex: 1;
-  white-space: nowrap;
-}
-.zrjd-tl-menu-shortcut {
-  font-family: var(--font-mono);
-  font-size: 10px;
-  color: var(--text-muted);
-}
-.zrjd-tl-menu-check {
-  color: var(--accent);
-}
-.zrjd-tl-menu-s-badge {
-  width: 13px;
-  text-align: center;
-  font-size: 11px;
-  font-weight: 700;
-}
-.zrjd-tl-menu-submenu {
-  max-height: 180px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding: 2px 0;
-}
-.zrjd-tl-menu-speed-row,
-.zrjd-track-height-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 8px;
-  flex-wrap: wrap;
-}
-.zrjd-track-height-label {
-  font-size: 11px;
-  color: var(--text-muted);
-  margin-right: 4px;
-}
-.zrjd-slip-two-up {
-  position: fixed;
-  top: 72px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 2200;
-  padding: 10px 12px;
-  width: 390px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  pointer-events: none;
-}
-.zrjd-slip-two-up-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 12px;
-}
-.zrjd-slip-two-up-name {
-  flex: 1;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.zrjd-slip-two-up-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-.zrjd-slip-two-up-frame {
-  margin: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.zrjd-slip-two-up-media {
-  height: 98px;
-  border-radius: 6px;
-  background: #090a0d;
-  border: 1px solid var(--border-subtle);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-}
-.zrjd-slip-two-up-media video,
-.zrjd-slip-two-up-canvas {
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-}
-.zrjd-slip-two-up-audio {
-  font-size: 22px;
-  color: var(--cc-track-audio-a1, #30d158);
-  letter-spacing: 4px;
-}
-.zrjd-slip-two-up-cap {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 10.5px;
-  color: var(--text-secondary);
-}
-.zrjd-slip-two-up-cap b {
-  font-family: var(--font-mono);
-  color: var(--text-primary);
-}
-.zrjd-slip-two-up-limit {
-  font-size: 11px;
-  color: var(--warn);
-  text-align: center;
-}
-.zrjd-caption-lane-inner {
-  position: relative;
-  width: 100%;
-  height: 100%;
-}
-.zrjd-caption-empty-hint {
-  position: sticky;
-  left: 12px;
-  display: inline-flex;
-  align-items: center;
-  height: 100%;
-  padding: 0 10px;
-  font-size: 11px;
-  color: var(--text-muted);
-  pointer-events: none;
-}
-.zrjd-caption-track-cue {
-  cursor: grab;
-  user-select: none;
-  overflow: hidden;
-}
-.zrjd-caption-cue-text {
-  flex: 1;
-  min-width: 0;
-  padding: 0 7px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.zrjd-caption-track-cue[data-compact-cue='true'] .zrjd-caption-cue-text {
-  padding: 0 2px;
-}
-.zrjd-caption-cue-handle {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 6px;
-  cursor: ew-resize;
-}
-.zrjd-caption-cue-handle.left { left: 0; }
-.zrjd-caption-cue-handle.right { right: 0; }
-.zrjd-caption-cue-handle:hover {
-  background: rgba(255, 255, 255, 0.25);
-}
-.zrjd-caption-inline-input {
-  width: 100%;
-  height: 22px;
-  background: var(--cc-bg, #101114);
-  color: var(--text-primary);
-  border: 1px solid var(--accent);
-  border-radius: 3px;
-  padding: 0 4px;
-  font-size: 11px;
-}
-.zrjd-marker-popover {
-  width: 268px;
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.zrjd-marker-pop-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-.zrjd-marker-pop-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  font-weight: 600;
-}
-.zrjd-marker-pop-title small {
-  font-family: var(--font-mono);
-  color: var(--text-muted);
-}
-.zrjd-marker-note-input {
-  width: 100%;
-  box-sizing: border-box;
-  font-size: 12px;
-}
-.zrjd-marker-color-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.zrjd-marker-swatch {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  border: 2px solid transparent;
-  cursor: pointer;
-  padding: 0;
-}
-.zrjd-marker-swatch.is-active {
-  border-color: var(--text-strong);
-  transform: scale(1.1);
-}
-.zrjd-marker-dur-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--text-secondary);
-}
-.zrjd-marker-dur-input {
-  width: 64px;
-}
-.zrjd-marker-pop-actions {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-}
-html[data-skin='constructivism'] :is(
-  .zrjd-tl-tab,
-  .zrjd-tl-tab-ratio,
-  .zrjd-track-name-badge,
-  .zrjd-clip-badge,
-  .zrjd-tl-menu-item,
-  .zrjd-slip-two-up-media
-) {
-  border-radius: 0 !important;
-}
-html[data-skin='prism'] .zrjd-timeline-tabs {
-  height: 34px;
-  min-height: 34px;
-  padding: 4px 10px 2px;
-  border-bottom: none;
-  background: var(--cc-panel);
-}
-html[data-skin='prism'] .zrjd-tl-tabs-scroll {
-  flex: 0 1 auto;
-  margin-right: auto;
-  gap: 4px;
-  padding: 2px;
-  border-radius: 999px;
-  background: var(--cc-inset);
-}
-html[data-skin='prism'] .zrjd-tl-tab {
-  height: 24px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: none;
-  transition: transform 0.3s var(--cc-spring-pop), scale 0.3s var(--cc-spring-pop), background-color 0.16s ease, color 0.16s ease;
-}
-html[data-skin='prism'] .zrjd-tl-tab:hover:not(.is-active) {
-  background: rgba(var(--cc-ink-rgb), 0.08);
-  color: var(--cc-text-strong);
-}
-html[data-skin='prism'] .zrjd-tl-tab:active {
-  scale: var(--cc-motion-press-scale);
-}
-html[data-skin='prism'] .zrjd-tl-tabs-scroll.has-indicator > .zrjd-tl-tab.is-active {
-  background: transparent !important;
-  border-color: transparent !important;
-  color: var(--cc-heading-ink) !important;
-  font-weight: 600;
-}
-html[data-skin='prism'] .zrjd-tl-tabs-scroll.has-indicator > .zrjd-tl-tab.is-active .zrjd-tl-tab-ratio {
-  background: rgba(255, 255, 255, 0.22);
-  color: var(--cc-heading-ink);
-}
-html[data-skin='prism'] .zrjd-tl-tab-ratio {
-  border-radius: 999px;
-  padding: 1px 6px;
-}
-html[data-skin='prism'] .zrjd-tl-breadcrumb-btn {
-  height: 24px !important;
-  border: none !important;
-  background: var(--cc-accent-soft) !important;
-  color: var(--cc-accent) !important;
-}
-html[data-skin='prism'] .zrjd-tl-draft-trigger {
-  height: 24px !important;
-  border: none !important;
-}
-html[data-skin='prism'] .zrjd-tl-tool-group .zrjd-btn-group-divider {
-  display: none;
-}
-html[data-skin='prism'] .zrjd-tl-tool-group.has-indicator > .zrjd-tl-tool-btn.is-active {
-  background: transparent !important;
-  color: var(--cc-heading-ink) !important;
-}
-html[data-skin='prism'] .zrjd-track-headers {
-  width: 182px;
-  min-width: 182px;
-  background: var(--cc-panel);
-}
-html[data-skin='prism'] .zrjd-track-header {
-  border-bottom: none;
-  margin: 1px 0;
-  padding: 0 6px;
-  border-radius: 10px;
-  transition: background-color 0.18s ease, transform 0.28s var(--cc-spring-pop);
-}
-html[data-skin='prism'] .zrjd-track-name-badge {
-  flex-shrink: 0;
-  border-radius: 6px;
-}
-html[data-skin='prism'] .zrjd-track-header:hover:not(.is-selected) {
-  background: rgba(var(--cc-ink-rgb), 0.045);
-}
-html[data-skin='prism'] .zrjd-track-header.is-selected {
-  background: var(--cc-accent-soft);
-  box-shadow: none;
-}
-html[data-skin='prism'] .zrjd-tl-menu-sep {
-  height: 4px;
-  background: transparent;
-  margin: 2px 0;
-}
-html[data-skin='prism'] .zrjd-tl-menu-item {
-  border-radius: 999px;
-  transition: background-color 0.14s ease, transform 0.24s var(--cc-spring-pop), scale 0.24s var(--cc-spring-pop), color 0.14s ease;
-}
-html[data-skin='prism'] .zrjd-tl-menu-item:hover:not(:disabled) {
-  background: var(--cc-accent-soft);
-  color: var(--cc-text-strong);
-}
-html[data-skin='prism'] .zrjd-tl-menu-item:active:not(:disabled) {
-  scale: 0.97;
-}
-html[data-skin='prism'] .zrjd-slip-two-up-media {
-  border: none;
-  border-radius: 10px;
-}
-html[data-skin='prism'] .zrjd-caption-inline-input {
-  border: none;
-  border-radius: 6px;
-  box-shadow: 0 0 0 2px rgba(var(--cc-accent-rgb), 0.45);
-}
-`;
 
 const EMPTY_SNAP_TARGETS: readonly number[] = [];
 
@@ -1167,6 +369,53 @@ export function TimelinePanel({
   const lanesRef = useRef<HTMLDivElement | null>(null);
   const addTrackWrapRef = useRef<HTMLDivElement | null>(null);
   const moreMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const activeWindowDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activeWindowDragCleanupRef.current?.();
+      activeWindowDragCleanupRef.current = null;
+    };
+  }, []);
+
+  const attachWindowDragListeners = useCallback(
+    (
+      onMove: (ev: MouseEvent) => void,
+      onComplete: () => void | Promise<void>,
+      onUnmountCancel?: () => void,
+    ) => {
+      activeWindowDragCleanupRef.current?.();
+      let cleaned = false;
+      const removeListeners = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onEnd);
+        window.removeEventListener('blur', onEnd);
+      };
+      const onEnd = () => {
+        if (cleaned) return;
+        cleaned = true;
+        removeListeners();
+        if (activeWindowDragCleanupRef.current === unmountCleanup) {
+          activeWindowDragCleanupRef.current = null;
+        }
+        void onComplete();
+      };
+      const unmountCleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        removeListeners();
+        if (activeWindowDragCleanupRef.current === unmountCleanup) {
+          activeWindowDragCleanupRef.current = null;
+        }
+        onUnmountCancel?.();
+      };
+      activeWindowDragCleanupRef.current = unmountCleanup;
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onEnd);
+      window.addEventListener('blur', onEnd);
+    },
+    [],
+  );
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [moreMenuPos, setMoreMenuPos] = useState({ left: 0, top: 0 });
@@ -1251,17 +500,6 @@ export function TimelinePanel({
     ro.observe(toolbar);
     return () => ro.disconnect();
   }, [onOpenSceneDetect, onOpenTranscriptWorkspace, onSetAspectRatio]);
-
-  // Inject Phase 2 styles once cleanly without editing external CSS files
-  useLayoutEffect(() => {
-    if (typeof document === 'undefined') return;
-    if (!document.getElementById(P2_STYLE_ELEMENT_ID)) {
-      const style = document.createElement('style');
-      style.id = P2_STYLE_ELEMENT_ID;
-      style.textContent = TIMELINE_P2_CSS;
-      document.head.appendChild(style);
-    }
-  }, []);
 
   // Tool mode state (select | blade | ripple | slip)
   const [internalTool, setInternalTool] = useState<TimelineToolMode>('select');
@@ -1629,8 +867,25 @@ export function TimelinePanel({
   const pxPerFrame = zoomPxPerSec / fps;
   const minTimelineFrames = Math.max(totalFrames + fps * 10, fps * 30);
   const laneWidthPx = Math.max(900, Math.round(minTimelineFrames * pxPerFrame));
-  const playheadFrameRef = useRef(playheadFrame);
-  playheadFrameRef.current = playheadFrame;
+  const playheadFrameRef = useRef(playheadFrame ?? getStorePlayheadFrame());
+  if (playheadFrame !== undefined) {
+    playheadFrameRef.current = playheadFrame;
+  }
+  useEffect(() => {
+    if (playheadFrame !== undefined) {
+      playheadFrameRef.current = playheadFrame;
+      return;
+    }
+    playheadFrameRef.current = getStorePlayheadFrame();
+    return subscribePlayhead(() => {
+      playheadFrameRef.current = getStorePlayheadFrame();
+    });
+  }, [playheadFrame]);
+  const getPlayheadFrameLive = useCallback(
+    () => (playheadFrame !== undefined ? playheadFrame : getStorePlayheadFrame()),
+    [playheadFrame],
+  );
+  const playheadScrollSyncRef = useRef<(() => void) | null>(null);
   const pxPerFrameRef = useRef(pxPerFrame);
   pxPerFrameRef.current = pxPerFrame;
   const zoomPxPerSecRef = useRef(zoomPxPerSec);
@@ -1653,12 +908,13 @@ export function TimelinePanel({
   const userScrolledDuringPlayRef = useRef(false);
   const lastProgramScrollAtRef = useRef(0);
   const prevIsPlayingRef = useRef(isPlaying);
-  const prevPlayheadForScrollRef = useRef(playheadFrame);
+  const prevPlayheadForScrollRef = useRef(playheadFrame ?? getStorePlayheadFrame());
   const lanesClientWidthRef = useRef(0);
 
   // Align horizontal scroll to restored playhead when opening a project or switching timelines
   useLayoutEffect(() => {
-    const frame = playheadFrameRef.current;
+    const frame = playheadFrame !== undefined ? playheadFrame : getStorePlayheadFrame();
+    playheadFrameRef.current = frame;
     const curPxPerFrame = pxPerFrameRef.current;
     const alignScroll = (): boolean => {
       const el = lanesRef.current;
@@ -1678,6 +934,7 @@ export function TimelinePanel({
       prevPlayheadForScrollRef.current = frame;
       playheadAnchorSessionRef.current = null;
       userScrolledDuringPlayRef.current = false;
+      playheadScrollSyncRef.current?.();
       return true;
     };
 
@@ -1737,6 +994,7 @@ export function TimelinePanel({
       lastProgramScrollAtRef.current = performance.now();
       el.scrollLeft = 0;
       lastKnownScrollLeftRef.current = 0;
+      playheadScrollSyncRef.current?.();
       return;
     }
 
@@ -1756,6 +1014,7 @@ export function TimelinePanel({
     lastProgramScrollAtRef.current = performance.now();
     el.scrollLeft = nextScrollLeft;
     lastKnownScrollLeftRef.current = el.scrollLeft;
+    playheadScrollSyncRef.current?.();
 
     if (isPlayingRef.current && anchor.source === 'cursor') {
       const playheadPx = playheadFrameRef.current * nextPxPerFrame;
@@ -1802,23 +1061,24 @@ export function TimelinePanel({
     [markZoomActivity, onZoomChange],
   );
 
-  // Page-follow playback + auto-locate when jumping outside viewport
-  useEffect(() => {
+  // Page-follow playback + auto-locate when jumping outside viewport (imperative store subscription, zero React re-renders)
+  const syncAutoScrollFollow = useCallback((nextFrame: number) => {
     const el = lanesRef.current;
     const wasPlaying = prevIsPlayingRef.current;
     const prevFrame = prevPlayheadForScrollRef.current;
-    prevIsPlayingRef.current = isPlaying;
-    prevPlayheadForScrollRef.current = playheadFrame;
+    const curIsPlaying = isPlayingRef.current;
+    prevIsPlayingRef.current = curIsPlaying;
+    prevPlayheadForScrollRef.current = nextFrame;
     if (!el) return;
-    if (isPlaying === wasPlaying && playheadFrame === prevFrame) return;
+    if (curIsPlaying === wasPlaying && nextFrame === prevFrame) return;
 
     const viewW = lanesClientWidthRef.current || el.clientWidth;
     if (viewW <= 0) return;
-    const playheadPx = playheadFrame * pxPerFrame;
+    const playheadPx = nextFrame * pxPerFrameRef.current;
     const leftEdge = el.scrollLeft;
     const rightEdge = leftEdge + Math.max(40, viewW - 24);
 
-    if (isPlaying) {
+    if (curIsPlaying) {
       if (isScrubbingRulerRef.current) return;
       if (!wasPlaying) {
         userScrolledDuringPlayRef.current = false;
@@ -1827,6 +1087,7 @@ export function TimelinePanel({
           el.scrollLeft = Math.max(0, playheadPx - 24);
           lastKnownScrollLeftRef.current = el.scrollLeft;
           playheadAnchorSessionRef.current = null;
+          playheadScrollSyncRef.current?.();
         }
         return;
       }
@@ -1839,26 +1100,39 @@ export function TimelinePanel({
       }
       if (playheadPx >= rightEdge || playheadPx < leftEdge) {
         lastProgramScrollAtRef.current = performance.now();
-        const movingLeft = playheadFrame < prevFrame && playheadPx < leftEdge;
+        const movingLeft = nextFrame < prevFrame && playheadPx < leftEdge;
         el.scrollLeft = movingLeft
           ? Math.max(0, playheadPx - Math.max(24, viewW - 48))
           : Math.max(0, playheadPx - 24);
         lastKnownScrollLeftRef.current = el.scrollLeft;
         playheadAnchorSessionRef.current = null;
+        playheadScrollSyncRef.current?.();
       }
       return;
     }
 
     userScrolledDuringPlayRef.current = false;
-    if (!isScrubbingRulerRef.current && Math.abs(playheadFrame - prevFrame) > 1) {
+    if (!isScrubbingRulerRef.current && Math.abs(nextFrame - prevFrame) > 1) {
       if (playheadPx < leftEdge || playheadPx > leftEdge + viewW - 12) {
         lastProgramScrollAtRef.current = performance.now();
         el.scrollLeft = Math.max(0, playheadPx - Math.min(80, viewW * 0.25));
         lastKnownScrollLeftRef.current = el.scrollLeft;
         playheadAnchorSessionRef.current = null;
+        playheadScrollSyncRef.current?.();
       }
     }
-  }, [isPlaying, playheadFrame, pxPerFrame]);
+  }, []);
+
+  useEffect(() => {
+    if (playheadFrame !== undefined) {
+      syncAutoScrollFollow(playheadFrame);
+      return;
+    }
+    syncAutoScrollFollow(getStorePlayheadFrame());
+    return subscribePlayhead(() => {
+      syncAutoScrollFollow(getStorePlayheadFrame());
+    });
+  }, [isPlaying, playheadFrame, pxPerFrame, syncAutoScrollFollow]);
 
   const notify = useCallback(
     (msg: string) => {
@@ -1998,8 +1272,6 @@ export function TimelinePanel({
       });
     };
     const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
       if (scrubRafRef.current !== null) {
         cancelAnimationFrame(scrubRafRef.current);
         scrubRafRef.current = null;
@@ -2007,8 +1279,7 @@ export function TimelinePanel({
       isScrubbingRulerRef.current = false;
       setPlaybackActivity({ scrubbing: false });
     };
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    attachWindowDragListeners(onMove, onUp, onUp);
   };
 
   // ── Explicit Separation: rAF-coalesced Ctrl+Wheel Zoom & Shift+Wheel Horizontal Scroll ──
@@ -2253,13 +1524,14 @@ export function TimelinePanel({
   const handleTrimEdgeToPlayhead = useCallback(
     async (side: 'left' | 'right', anchorId?: string) => {
       if (disabled) return;
+      const curPlayhead = getPlayheadFrameLive();
       const targetId = anchorId ?? effectiveSelectedIds[0];
       const item = targetId
         ? timeline.items[targetId]
         : Object.values(timeline.items).find(
             (it) =>
-              playheadFrame > it.startFrame &&
-              playheadFrame < it.startFrame + it.durationInFrames &&
+              curPlayhead > it.startFrame &&
+              curPlayhead < it.startFrame + it.durationInFrames &&
               !timeline.tracks[it.track]?.locked,
           );
       if (!item) return;
@@ -2268,7 +1540,7 @@ export function TimelinePanel({
         return;
       }
       const end = item.startFrame + item.durationInFrames;
-      if (playheadFrame <= item.startFrame || playheadFrame >= end) {
+      if (curPlayhead <= item.startFrame || curPlayhead >= end) {
         notify(tt('请先将播放头移动到片段内部', 'Move playhead inside the clip first'));
         return;
       }
@@ -2278,20 +1550,20 @@ export function TimelinePanel({
         await runTool('edit_timeline_ops', {
           action: side === 'left' ? 'trim_left' : 'trim_right',
           itemId: item.id,
-          atFrame: playheadFrame,
+          atFrame: curPlayhead,
           ripple: shouldRipple,
         });
         return;
       }
       if (side === 'left') {
-        const nextDur = end - playheadFrame;
-        await onUpdateItemTiming(item.id, { startFrame: playheadFrame, durationInFrames: nextDur });
+        const nextDur = end - curPlayhead;
+        await onUpdateItemTiming(item.id, { startFrame: curPlayhead, durationInFrames: nextDur });
       } else {
-        const nextDur = playheadFrame - item.startFrame;
+        const nextDur = curPlayhead - item.startFrame;
         await onUpdateItemTiming(item.id, { durationInFrames: nextDur });
       }
     },
-    [disabled, effectiveSelectedIds, mainTrackMagnet, notify, onRunTool, onUpdateItemTiming, playheadFrame, runTool, timeline, tt],
+    [disabled, effectiveSelectedIds, getPlayheadFrameLive, mainTrackMagnet, notify, onRunTool, onUpdateItemTiming, runTool, timeline, tt],
   );
 
   const handleGroupSelection = useCallback(
@@ -2326,7 +1598,7 @@ export function TimelinePanel({
   const handleAddMarker = useCallback(
     async (openEditor: boolean) => {
       if (disabled || !onRunTool) return;
-      const frame = Math.max(0, Math.round(playheadFrame));
+      const frame = Math.max(0, Math.round(getPlayheadFrameLive()));
       await runTool('manage_markers', {
         action: 'create',
         fromFrame: frame,
@@ -2351,7 +1623,7 @@ export function TimelinePanel({
         });
       }
     },
-    [disabled, onRunTool, playheadFrame, runTool, tt],
+    [disabled, getPlayheadFrameLive, onRunTool, runTool, tt],
   );
 
   // Sync pending marker popover with newly created server marker
@@ -2408,12 +1680,7 @@ export function TimelinePanel({
         lastKnownScrollLeftRef.current = container.scrollLeft;
         playheadAnchorSessionRef.current = null;
       };
-      const onUp = () => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
-      };
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      attachWindowDragListeners(onMove, () => {});
       return;
     }
 
@@ -2459,8 +1726,6 @@ export function TimelinePanel({
     };
 
     const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
       if (marqueeRafRef.current !== null) {
         cancelAnimationFrame(marqueeRafRef.current);
         marqueeRafRef.current = null;
@@ -2473,8 +1738,12 @@ export function TimelinePanel({
       }
     };
 
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    attachWindowDragListeners(onMove, onUp, () => {
+      if (marqueeRafRef.current !== null) {
+        cancelAnimationFrame(marqueeRafRef.current);
+        marqueeRafRef.current = null;
+      }
+    });
   };
 
   // ── Clip Pointer Down (Select, Blade Split, Slip, Group/Linkage Move, Trim/Ripple) ──
@@ -2585,14 +1854,15 @@ export function TimelinePanel({
       };
 
       const onUp = () => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
         if (dragRafRef.current !== null) {
           cancelAnimationFrame(dragRafRef.current);
           dragRafRef.current = null;
         }
         setSlipPreview(null);
-        if (slipScrubActive) setPlaybackActivity({ scrubbing: false });
+        if (slipScrubActive) {
+          slipScrubActive = false;
+          setPlaybackActivity({ scrubbing: false });
+        }
         if (!slipMoved) return;
         const clamped = clampSlipSourceFrame(item, latestDeltaFrames);
         if (clamped.appliedDelta !== 0 && onRunTool) {
@@ -2608,8 +1878,16 @@ export function TimelinePanel({
         }
       };
 
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      attachWindowDragListeners(onMove, onUp, () => {
+        if (dragRafRef.current !== null) {
+          cancelAnimationFrame(dragRafRef.current);
+          dragRafRef.current = null;
+        }
+        if (slipScrubActive) {
+          slipScrubActive = false;
+          setPlaybackActivity({ scrubbing: false });
+        }
+      });
       return;
     }
 
@@ -2670,7 +1948,7 @@ export function TimelinePanel({
     const excludeSet = new Set(origMap.keys());
     const sortedSnapFrames = timelineIndices.sortedSnapFrames;
     const snapFrameCounts = timelineIndices.snapFrameCounts;
-    const safePlayheadSnap = Math.max(0, Math.round(playheadFrame));
+    const safePlayheadSnap = Math.max(0, Math.round(getPlayheadFrameLive()));
 
     let latestOverrides: Record<string, { track?: TrackId; startFrame: number; durationInFrames: number }> = {
       [item.id]: { track: item.track, startFrame: origStart, durationInFrames: origDur },
@@ -2926,8 +2204,6 @@ export function TimelinePanel({
     };
 
     const onUp = async () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
       if (dragRafRef.current !== null) {
         cancelAnimationFrame(dragRafRef.current);
         dragRafRef.current = null;
@@ -2936,7 +2212,10 @@ export function TimelinePanel({
       setSnapGuideFrame(null);
       setForbiddenDropState(null);
       setTrimTooltip(null);
-      if (dragScrubActive) setPlaybackActivity({ scrubbing: false });
+      if (dragScrubActive) {
+        dragScrubActive = false;
+        setPlaybackActivity({ scrubbing: false });
+      }
 
       if (latestForbidden) {
         if (latestForbidden.reason === 'locked') {
@@ -3102,8 +2381,16 @@ export function TimelinePanel({
       }
     };
 
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    attachWindowDragListeners(onMove, onUp, () => {
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      if (dragScrubActive) {
+        dragScrubActive = false;
+        setPlaybackActivity({ scrubbing: false });
+      }
+    });
   };
 
   // ── In-Track Fine Control: Fade-In / Fade-Out Dot Drag ──
@@ -3145,8 +2432,6 @@ export function TimelinePanel({
     };
 
     const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
       setFadeDragPreview(null);
       const prevFrames = side === 'in' ? origFadeIn : origFadeOut;
       if (latestFrames !== prevFrames && onRunTool) {
@@ -3161,8 +2446,7 @@ export function TimelinePanel({
       }
     };
 
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    attachWindowDragListeners(onMove, onUp);
   };
 
   // ── In-Track Fine Control: Volume Line Drag ──
@@ -3199,8 +2483,6 @@ export function TimelinePanel({
     };
 
     const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
       setVolumeDragPreview(null);
       if (Math.abs(latestVol - origVol) >= 0.005 && onRunTool) {
         void runTool('edit_item', {
@@ -3209,8 +2491,7 @@ export function TimelinePanel({
       }
     };
 
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mouseup', onUp);
+    attachWindowDragListeners(onMove, onUp);
   };
 
   // ── Drop asset from Library onto existing track (NEVER auto-creates tracks) ──
@@ -3639,7 +2920,7 @@ export function TimelinePanel({
                 if (effectiveSelectedIds[0] && onRunTool) {
                   void runTool('split_item', {
                     itemId: effectiveSelectedIds[0],
-                    atFrame: playheadFrame,
+                    atFrame: getPlayheadFrameLive(),
                   });
                 } else {
                   void onSplitAtPlayhead();
@@ -4317,6 +3598,11 @@ export function TimelinePanel({
 
         {/* Zoom Controls */}
         <div className="zrjd-tl-zoom" ref={zoomBarRef}>
+          <TimelineTimecodeReadout
+            fps={fps}
+            totalFrames={totalFrames}
+            playheadFrameOverride={playheadFrame}
+          />
           <button
             type="button"
             className="zrjd-icon-btn zrjd-btn-sm"
@@ -4574,12 +3860,7 @@ export function TimelinePanel({
                       );
                       setCustomHeights((prev) => ({ ...prev, [trackId]: nextH }));
                     };
-                    const onUp = () => {
-                      window.removeEventListener('mousemove', onMove);
-                      window.removeEventListener('mouseup', onUp);
-                    };
-                    window.addEventListener('mousemove', onMove);
-                    window.addEventListener('mouseup', onUp);
+                    attachWindowDragListeners(onMove, () => {});
                   }}
                   onDoubleClick={(e) => {
                     e.stopPropagation();
@@ -4597,70 +3878,78 @@ export function TimelinePanel({
           <div className="zrjd-explicit-track-header-spacer" aria-hidden="true" />
         </div>
 
-        {/* Scrollable Virtualized Track Lanes */}
-        <ViewportTrackCanvas
-          lanesRef={lanesRef}
-          headersRef={headersRef}
-          timeline={timeline}
-          indices={timelineIndices}
-          laneWidthPx={laneWidthPx}
-          minTimelineFrames={minTimelineFrames}
-          totalTrackBottomPx={trackRowLayout.totalBottom}
-          fps={fps}
-          zoomPxPerSec={zoomPxPerSec}
-          pxPerFrame={pxPerFrame}
-          playheadFrame={playheadFrame}
-          isPlaying={isPlaying}
-          previewAxis={previewAxis}
-          previewAxisHoverFrame={previewAxisHoverFrame}
-          customHeights={customHeights}
-          disabled={disabled}
-          activeTool={activeTool}
-          effectiveSelectedIdSet={effectiveSelectedIdSet}
-          selectedTransitionId={effectiveSelectedTransitionId}
-          selectedCueId={selectedCueId}
-          snapping={snapping}
-          snapTargets={baseSnapTargets}
-          getPlayheadFrame={getPlayheadFrame}
-          dragPreview={dragPreview}
-          dragCollisionMode={dragCollisionMode}
-          dropHoverTrackId={dropHoverTrackId}
-          forbiddenDropState={forbiddenDropState}
-          altDropClipId={altDropClipId}
-          fadeDragPreview={fadeDragPreview}
-          volumeDragPreview={volumeDragPreview}
-          snapGuideFrame={snapGuideFrame}
-          marqueeBox={marqueeBox}
-          linkageLines={linkageLines}
-          decodeBaseUrl={decodeBaseUrl}
-          decodeToken={decodeToken}
-          kindLabel={kindLabel}
-          frameFromClientX={frameFromClientX}
-          onLanesScroll={handleLanesScroll}
-          onMouseLeave={handleLanesMouseLeave}
-          onCanvasMouseDown={handleLanesCanvasMouseDown}
-          onCanvasMouseMove={handleCanvasMouseMove}
-          onRulerMouseDown={handleRulerMouseDown}
-          onSeekFrame={onSeekFrame}
-          onOpenMarkerPopover={handleOpenMarkerPopover}
-          onSetDropHoverTrackId={setDropHoverTrackId}
-          onSetForbiddenDropState={setForbiddenDropState}
-          onSetAltDropClipId={setAltDropClipId}
-          onDropAssetOnTrack={handleDropAssetOnTrack}
-          onClipMouseDown={handleClipMouseDown}
-          onFadeDotMouseDown={handleFadeDotMouseDown}
-          onVolumeLineMouseDown={handleVolumeLineMouseDown}
-          onClipContextMenu={handleClipContextMenu}
-          onClipDoubleClick={handleClipDoubleClick}
-          onTransitionMouseDown={handleTransitionMouseDown}
-          onTransitionContextMenu={handleTransitionContextMenu}
-          onSelectCue={handleSelectCue}
-          onApplyEffect={onApplyEffect}
-          onSnapGuideChange={setSnapGuideFrame}
-          onRunTool={onRunTool}
-          onCreateTrack={handleCreateTrack}
-          onNotify={notify}
-        />
+        {/* Scrollable Virtualized Track Lanes + Independent Playhead Overlay */}
+        <div className="zrjd-lanes-overlay-wrap">
+          <TimelinePlayheadOverlay
+            pxPerFrame={pxPerFrame}
+            lanesRef={lanesRef}
+            scrollSyncRef={playheadScrollSyncRef}
+            playheadFrameOverride={playheadFrame}
+          />
+          <ViewportTrackCanvas
+            lanesRef={lanesRef}
+            headersRef={headersRef}
+            timeline={timeline}
+            indices={timelineIndices}
+            laneWidthPx={laneWidthPx}
+            minTimelineFrames={minTimelineFrames}
+            totalTrackBottomPx={trackRowLayout.totalBottom}
+            fps={fps}
+            zoomPxPerSec={zoomPxPerSec}
+            pxPerFrame={pxPerFrame}
+            playheadFrame={0}
+            isPlaying={isPlaying}
+            previewAxis={previewAxis}
+            previewAxisHoverFrame={previewAxisHoverFrame}
+            customHeights={customHeights}
+            disabled={disabled}
+            activeTool={activeTool}
+            effectiveSelectedIdSet={effectiveSelectedIdSet}
+            selectedTransitionId={effectiveSelectedTransitionId}
+            selectedCueId={selectedCueId}
+            snapping={snapping}
+            snapTargets={baseSnapTargets}
+            getPlayheadFrame={getPlayheadFrame}
+            dragPreview={dragPreview}
+            dragCollisionMode={dragCollisionMode}
+            dropHoverTrackId={dropHoverTrackId}
+            forbiddenDropState={forbiddenDropState}
+            altDropClipId={altDropClipId}
+            fadeDragPreview={fadeDragPreview}
+            volumeDragPreview={volumeDragPreview}
+            snapGuideFrame={snapGuideFrame}
+            marqueeBox={marqueeBox}
+            linkageLines={linkageLines}
+            decodeBaseUrl={decodeBaseUrl}
+            decodeToken={decodeToken}
+            kindLabel={kindLabel}
+            frameFromClientX={frameFromClientX}
+            onLanesScroll={handleLanesScroll}
+            onMouseLeave={handleLanesMouseLeave}
+            onCanvasMouseDown={handleLanesCanvasMouseDown}
+            onCanvasMouseMove={handleCanvasMouseMove}
+            onRulerMouseDown={handleRulerMouseDown}
+            onSeekFrame={onSeekFrame}
+            onOpenMarkerPopover={handleOpenMarkerPopover}
+            onSetDropHoverTrackId={setDropHoverTrackId}
+            onSetForbiddenDropState={setForbiddenDropState}
+            onSetAltDropClipId={setAltDropClipId}
+            onDropAssetOnTrack={handleDropAssetOnTrack}
+            onClipMouseDown={handleClipMouseDown}
+            onFadeDotMouseDown={handleFadeDotMouseDown}
+            onVolumeLineMouseDown={handleVolumeLineMouseDown}
+            onClipContextMenu={handleClipContextMenu}
+            onClipDoubleClick={handleClipDoubleClick}
+            onTransitionMouseDown={handleTransitionMouseDown}
+            onTransitionContextMenu={handleTransitionContextMenu}
+            onSelectCue={handleSelectCue}
+            onApplyEffect={onApplyEffect}
+            onSnapGuideChange={setSnapGuideFrame}
+            onRunTool={onRunTool}
+            onCreateTrack={handleCreateTrack}
+            onNotify={notify}
+          />
+        </div>
         {audioMeterVisible && (
           <div className="zrjd-audio-meter-dock is-timeline" data-audio-meter-dock="timeline">
             <AudioLevelMeter
@@ -4741,6 +4030,7 @@ export function TimelinePanel({
 
       {/* Track Context Menu */}
       {trackMenu && timeline.tracks[trackMenu.trackId] && (() => {
+        const menuPlayheadFrame = getPlayheadFrameLive();
         const tid = trackMenu.trackId;
         const cfg = timeline.tracks[tid]!;
         const kind = trackKindOfTimeline(timeline, tid);
@@ -4748,8 +4038,8 @@ export function TimelinePanel({
         const itemsOnTrack = (timeline.itemOrderByTrack[tid] ?? [])
           .map((id) => timeline.items[id])
           .filter((it): it is TimelineItem => Boolean(it));
-        const hasLeft = itemsOnTrack.some((it) => it.startFrame < playheadFrame);
-        const hasRight = itemsOnTrack.some((it) => it.startFrame + it.durationInFrames > playheadFrame);
+        const hasLeft = itemsOnTrack.some((it) => it.startFrame < menuPlayheadFrame);
+        const hasRight = itemsOnTrack.some((it) => it.startFrame + it.durationInFrames > menuPlayheadFrame);
         const rowH = customHeights[tid] ?? getTrackHeightPx(timeline, tid);
 
         return (
@@ -4777,8 +4067,9 @@ export function TimelinePanel({
             onInsert={
               onRunTool || onInsertAudioAtTrack || onAddAssetToTrack
                 ? () => {
+                    const insertFrame = getPlayheadFrameLive();
                     if (kind === 'caption') {
-                      const cueStartMs = frameToCueStartMs(playheadFrame, fps);
+                      const cueStartMs = frameToCueStartMs(insertFrame, fps);
                       void runTool('edit_captions', {
                         action: 'cue_add',
                         captionTrackId: tid,
@@ -4790,13 +4081,13 @@ export function TimelinePanel({
                       });
                     } else if (kind === 'audio') {
                       if (onInsertAudioAtTrack) {
-                        void onInsertAudioAtTrack(tid, playheadFrame);
+                        void onInsertAudioAtTrack(tid, insertFrame);
                       } else if (
                         selectedLibraryAssetId &&
                         project?.media[selectedLibraryAssetId]?.kind === 'audio' &&
                         onAddAssetToTrack
                       ) {
-                        void onAddAssetToTrack(selectedLibraryAssetId, tid, playheadFrame);
+                        void onAddAssetToTrack(selectedLibraryAssetId, tid, insertFrame);
                       }
                     } else if (kind === 'video') {
                       void runTool('edit_item', {
@@ -4804,7 +4095,7 @@ export function TimelinePanel({
                           {
                             type: 'text',
                             track: tid,
-                            startFrame: playheadFrame,
+                            startFrame: insertFrame,
                             text: tt('标题文字', 'Title'),
                           },
                         ],
@@ -4815,16 +4106,18 @@ export function TimelinePanel({
             }
             onTighten={() => void runTool('edit_track', { action: 'tighten', trackId: tid })}
             onSelectAll={() => commitSelection(itemsOnTrack.map((i) => i.id))}
-            onSelectLeft={() =>
-              commitSelection(itemsOnTrack.filter((i) => i.startFrame < playheadFrame).map((i) => i.id))
-            }
-            onSelectRight={() =>
+            onSelectLeft={() => {
+              const curFrame = getPlayheadFrameLive();
+              commitSelection(itemsOnTrack.filter((i) => i.startFrame < curFrame).map((i) => i.id));
+            }}
+            onSelectRight={() => {
+              const curFrame = getPlayheadFrameLive();
               commitSelection(
                 itemsOnTrack
-                  .filter((i) => i.startFrame + i.durationInFrames > playheadFrame)
+                  .filter((i) => i.startFrame + i.durationInFrames > curFrame)
                   .map((i) => i.id),
-              )
-            }
+              );
+            }}
             onClearTrack={() => {
               if (kind === 'caption') {
                 void runTool('edit_captions', {
@@ -4869,6 +4162,7 @@ export function TimelinePanel({
 
       {/* Clip Context Menu */}
       {clipMenu && (() => {
+        const menuPlayheadFrame = getPlayheadFrameLive();
         const selectedLibAsset = selectedLibraryAssetId
           ? project?.media[selectedLibraryAssetId]
           : undefined;
@@ -4881,7 +4175,7 @@ export function TimelinePanel({
           item={clipMenu.item}
           timeline={timeline}
           selectedIds={effectiveSelectedIds}
-          playheadFrame={playheadFrame}
+          playheadFrame={menuPlayheadFrame}
           x={clipMenu.x}
           y={clipMenu.y}
           canPaste={Boolean(canPaste)}
@@ -4905,7 +4199,7 @@ export function TimelinePanel({
           }
           onSplit={() => {
             if (onRunTool) {
-              void runTool('split_item', { itemId: clipMenu.item.id, atFrame: playheadFrame });
+              void runTool('split_item', { itemId: clipMenu.item.id, atFrame: getPlayheadFrameLive() });
             } else {
               void onSplitAtPlayhead();
             }
@@ -5065,14 +4359,10 @@ export function TimelinePanel({
 
       {/* Non-Empty Track Delete Confirmation Dialog */}
       {deleteConfirmTrack && (
-        <div
-          className="zrjd-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={tt('确认删除轨道', 'Confirm Track Deletion')}
-          onClick={() => setDeleteConfirmTrack(null)}
+        <ModalShell
+          ariaLabel={tt('确认删除轨道', 'Confirm Track Deletion')}
+          onClose={() => setDeleteConfirmTrack(null)}
         >
-          <div className="zrjd-modal" onClick={(e) => e.stopPropagation()}>
             <div className="zrjd-modal-header">
               <h3>{tt('确认删除轨道', 'Confirm Track Deletion')}</h3>
             </div>
@@ -5108,8 +4398,7 @@ export function TimelinePanel({
                 {tt('确定删除', 'Delete Track')}
               </button>
             </div>
-          </div>
-        </div>
+        </ModalShell>
       )}
     </section>
   );

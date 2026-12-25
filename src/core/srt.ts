@@ -63,7 +63,7 @@ export function parseSrt(source: string): TranscriptWord[] {
   return cues.sort((a, b) => a.start - b.start || a.end - b.end);
 }
 
-function formatTimecode(ms: number): string {
+export function formatSrtTime(ms: number): string {
   const clamped = Math.max(0, Math.round(ms));
   const hours = Math.floor(clamped / 3_600_000);
   const minutes = Math.floor((clamped % 3_600_000) / 60_000);
@@ -74,6 +74,6 @@ function formatTimecode(ms: number): string {
 
 export function formatSrt(cues: readonly Pick<TranscriptWord, 'text' | 'start' | 'end'>[]): string {
   return cues
-    .map((cue, index) => `${index + 1}\n${formatTimecode(cue.start)} --> ${formatTimecode(cue.end)}\n${cue.text}`)
+    .map((cue, index) => `${index + 1}\n${formatSrtTime(cue.start)} --> ${formatSrtTime(cue.end)}\n${cue.text}`)
     .join('\n\n');
 }

@@ -438,6 +438,7 @@ export class AudioPlaybackEngine {
   private prebufferTimer: ReturnType<typeof setTimeout> | null = null;
   private prebufferSeq = 0;
   private prebufferInFlight: Promise<void> | null = null;
+  private prebufferAbortController: AbortController | null = null;
 
   // Master clock anchors: mediaTimeSec = anchorMediaSec + (audioCtx.currentTime - anchorCtxTime) * rate
   private anchorMediaSec = 0;
@@ -449,7 +450,9 @@ export class AudioPlaybackEngine {
   private prefetchingWindowStart: number | null = null;
   private lastShuttleEdgeFadedAtSec: number | null = null;
   private playGeneration = 0;
+  private playAbortController: AbortController | null = null;
   private playToken = 0;
+  private disposed = false;
   private muted = false;
   private gainNode: GainNode | null = null;
   private splitterNode: ChannelSplitterNode | null = null;
@@ -565,8 +568,7 @@ export class AudioPlaybackEngine {
       if (structuralChanged) {
         const cur = Math.max(0, Math.min(this.totalDurationSec, this.getCurrentTimeSec()));
         this.stopSources();
-        this.playGeneration += 1;
-        const gen = this.playGeneration;
+        const gen = this.bumpPlayGeneration();
         const token = this.playToken;
         this.clockAnchored = false;
         this.anchorMediaSec = cur;
@@ -628,8 +630,7 @@ export class AudioPlaybackEngine {
     if (changed && this.playing) {
       const cur = Math.max(0, Math.min(this.totalDurationSec, this.getCurrentTimeSec()));
       this.stopSources();
-      this.playGeneration += 1;
-      const gen = this.playGeneration;
+      const gen = this.bumpPlayGeneration();
       const token = this.playToken;
       this.clockAnchored = false;
       this.anchorMediaSec = cur;
@@ -723,12 +724,31 @@ export class AudioPlaybackEngine {
     return Math.max(0, Math.min(this.totalDurationSec, this.anchorMediaSec + elapsed * rate));
   }
 
+  private bumpPlayGeneration(): number {
+    this.playGeneration += 1;
+    if (this.playAbortController) {
+      this.playAbortController.abort();
+      this.playAbortController = null;
+    }
+    return this.playGeneration;
+  }
+
+  private getPlayAbortSignal(gen: number): AbortSignal | undefined {
+    if (gen !== this.playGeneration || this.disposed) {
+      return AbortSignal.abort();
+    }
+    if (!this.playAbortController) {
+      this.playAbortController = new AbortController();
+    }
+    return this.playAbortController.signal;
+  }
+
   async play(fromSec: number): Promise<void> {
+    if (this.disposed) return;
     this.cancelPausedPrebuffer();
     const token = ++this.playToken;
     this.stopSources();
-    this.playGeneration += 1;
-    const gen = this.playGeneration;
+    const gen = this.bumpPlayGeneration();
     this.shuttleSpeed = 0;
     const clamped = Math.max(0, Math.min(this.totalDurationSec, fromSec));
     this.anchorMediaSec = clamped;
@@ -761,11 +781,11 @@ export class AudioPlaybackEngine {
       await this.play(fromSec);
       return;
     }
+    if (this.disposed) return;
     this.cancelPausedPrebuffer();
     const token = ++this.playToken;
     this.stopSources();
-    this.playGeneration += 1;
-    const gen = this.playGeneration;
+    const gen = this.bumpPlayGeneration();
     this.shuttleSpeed = speed;
     const clamped = Math.max(0, Math.min(this.totalDurationSec, fromSec));
     this.anchorMediaSec = clamped;
@@ -800,7 +820,7 @@ export class AudioPlaybackEngine {
     this.playing = false;
     this.clockAnchored = false;
     this.shuttleSpeed = 0;
-    this.playGeneration += 1;
+    this.bumpPlayGeneration();
     this.anchorMediaSec = cur;
     this.stopSources();
     this.schedulePausedPrebuffer(cur);
@@ -813,8 +833,7 @@ export class AudioPlaybackEngine {
     if (this.playing && this.ctx) {
       this.cancelPausedPrebuffer();
       this.stopSources();
-      this.playGeneration += 1;
-      const gen = this.playGeneration;
+      const gen = this.bumpPlayGeneration();
       const token = this.playToken;
       this.clockAnchored = false;
       this.scheduledUpToSec = clamped;
@@ -830,10 +849,20 @@ export class AudioPlaybackEngine {
       clearTimeout(this.prebufferTimer);
       this.prebufferTimer = null;
     }
+    if (this.prebufferAbortController) {
+      this.prebufferAbortController.abort();
+      this.prebufferAbortController = null;
+    }
   }
 
   private schedulePausedPrebuffer(playheadSec: number): void {
-    if (this.playing || !this.projectDoc || !this.bufferPool.hasEndpoint() || this.totalDurationSec <= 0) {
+    if (
+      this.disposed ||
+      this.playing ||
+      !this.projectDoc ||
+      !this.bufferPool.hasEndpoint() ||
+      this.totalDurationSec <= 0
+    ) {
       return;
     }
     this.cancelPausedPrebuffer();
@@ -852,13 +881,19 @@ export class AudioPlaybackEngine {
     const seq = ++this.prebufferSeq;
     this.prebufferTimer = setTimeout(() => {
       this.prebufferTimer = null;
-      if (seq !== this.prebufferSeq || this.playing) return;
+      if (this.disposed || seq !== this.prebufferSeq || this.playing) return;
       void this.prebufferAt(clamped);
     }, PAUSED_PREBUFFER_DEBOUNCE_MS);
   }
 
   async prebufferAt(playheadSec: number): Promise<void> {
-    if (this.playing || !this.projectDoc || !this.bufferPool.hasEndpoint() || this.totalDurationSec <= 0) {
+    if (
+      this.disposed ||
+      this.playing ||
+      !this.projectDoc ||
+      !this.bufferPool.hasEndpoint() ||
+      this.totalDurationSec <= 0
+    ) {
       return;
     }
     const clamped = Math.max(0, Math.min(this.totalDurationSec, playheadSec));
@@ -867,7 +902,10 @@ export class AudioPlaybackEngine {
     const doc = this.projectDoc;
     const timelineId = this.timelineId;
     const dur = Math.min(PAUSED_PREBUFFER_SEC, Math.max(0.1, this.totalDurationSec - clamped));
-    const seq = ++this.prebufferSeq;
+    this.cancelPausedPrebuffer();
+    const seq = this.prebufferSeq;
+    const prebufferCtrl = new AbortController();
+    this.prebufferAbortController = prebufferCtrl;
 
     let run!: Promise<void>;
     run = (async () => {
@@ -878,8 +916,9 @@ export class AudioPlaybackEngine {
           clamped,
           dur,
           AUDIO_DEFAULT_SAMPLE_RATE,
+          prebufferCtrl.signal,
         );
-        if (this.playing || seq !== this.prebufferSeq || this.fullFingerprint !== fp) {
+        if (this.disposed || this.playing || seq !== this.prebufferSeq || this.fullFingerprint !== fp) {
           return;
         }
         this.prebufferedWindow = {
@@ -893,6 +932,9 @@ export class AudioPlaybackEngine {
       } catch {
         // Non-fatal: playback will fall back cleanly on play()
       } finally {
+        if (this.prebufferAbortController === prebufferCtrl) {
+          this.prebufferAbortController = null;
+        }
         if (this.prebufferInFlight === run) {
           this.prebufferInFlight = null;
         }
@@ -1253,6 +1295,7 @@ export class AudioPlaybackEngine {
     windowStartSec: number,
     windowDurationSec: number,
     sampleRate: number,
+    signal?: AbortSignal,
   ): Promise<{
     rangeStartFrame: number;
     rangeEndFrame: number;
@@ -1326,6 +1369,7 @@ export class AudioPlaybackEngine {
             seg.sourceStartSec,
             segDurSec,
             sampleRate,
+            signal,
           );
           return {
             seg: evalSeg,
@@ -1348,6 +1392,7 @@ export class AudioPlaybackEngine {
           padSourceSec,
           padSourceSec,
           sampleRate,
+          signal,
         );
         const interleaved = interleaveStereo(padded.left, padded.right, padded.frameCount);
         const stretched = renderPitchPreservedShuttlePcm(
@@ -1606,6 +1651,7 @@ export class AudioPlaybackEngine {
     windowDurationSec: number,
     sampleRate: number,
     padTimelineSec = 0,
+    signal?: AbortSignal,
   ): Promise<{
     sampleRate: number;
     channels: number;
@@ -1636,6 +1682,7 @@ export class AudioPlaybackEngine {
       paddedStart,
       paddedDur,
       sampleRate,
+      signal,
     );
     const actualPadBeforeSec = Math.max(0, desiredStart - prepared.windowStartAlignedSec);
     const actualPadAfterSec = Math.max(0, prepared.windowEndSec - desiredEnd);
@@ -1742,6 +1789,7 @@ export class AudioPlaybackEngine {
             windowDurationSec,
             AUDIO_DEFAULT_SAMPLE_RATE,
             padTimelineSec,
+            this.getPlayAbortSignal(gen),
           );
         } catch {
           pcm = null;
@@ -1941,6 +1989,7 @@ export class AudioPlaybackEngine {
             windowStartSec,
             windowDurationSec,
             AUDIO_DEFAULT_SAMPLE_RATE,
+            this.getPlayAbortSignal(gen),
           );
           if (!this.playing || gen !== this.playGeneration || !this.ctx || !this.gainNode) {
             return;
@@ -2052,6 +2101,8 @@ export class AudioPlaybackEngine {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     AudioPlaybackEngine.activeInstances.delete(this);
     this.cancelPausedPrebuffer();
     this.prebufferedWindow = null;

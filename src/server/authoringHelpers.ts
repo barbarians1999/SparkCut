@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   ASPECT_PRESETS,
   CAPTION_MOTION_OPTIONS,
@@ -44,9 +45,11 @@ import {
 } from '../core/schema';
 import { parseSrt } from '../core/srt';
 import type {
+  CaptionAnchor,
   CaptionLayout,
   CaptionMotionPreset,
   CaptionsData,
+  CaptionSourceEntry,
   CaptionStyleOverride,
   CaptionTemplate,
   ClipEffect,
@@ -77,6 +80,7 @@ import type {
   ZoomShape,
 } from '../core/types';
 import { getPlatformAdapter } from '../platform/index';
+import { BUNDLED_FONTS, FONT_ALIAS_FALLBACKS, normalizeFontKey } from '../layers/FontRegistry';
 import { CAPTION_LINGER_MS, joinCaptionWords, paginateWords } from '../renderer/planFrame';
 
 export function isRecord(v: unknown): v is Record<string, unknown> {
@@ -168,16 +172,53 @@ export function fullWidthEquivalentLength(text: string): number {
   return Math.ceil(len);
 }
 
-export function resolveAppAssetRoot(): string {
-  const candidates = [
-    process.env.ZRJD_APP_ROOT?.trim(),
-    process.cwd(),
-    path.resolve(import.meta.dirname ?? process.cwd(), '../..'),
-  ].filter((v): v is string => Boolean(v));
-  for (const dir of candidates) {
-    if (existsSync(path.join(dir, 'assets'))) return dir;
+function resolveScriptDir(): string {
+  if (typeof import.meta.dirname === 'string' && import.meta.dirname.length > 0) {
+    return import.meta.dirname;
+  }
+  if (typeof import.meta.url === 'string' && import.meta.url.startsWith('file:')) {
+    try {
+      return path.dirname(fileURLToPath(import.meta.url));
+    } catch {
+      // ignore malformed file URL
+    }
+  }
+  if (typeof process.argv[1] === 'string' && process.argv[1].length > 0) {
+    return path.dirname(path.resolve(process.argv[1]));
   }
   return process.cwd();
+}
+
+export function resolveAppAssetRoot(): string {
+  const scriptDir = resolveScriptDir();
+  const resourcesPath = (process as { resourcesPath?: string }).resourcesPath?.trim();
+  const candidates = [
+    process.env.ZRJD_APP_ROOT?.trim(),
+    resourcesPath,
+    process.cwd(),
+    path.resolve(scriptDir, '..'),
+    path.resolve(scriptDir, '../..'),
+    path.resolve(scriptDir, '../../..'),
+  ].filter((v): v is string => Boolean(v));
+
+  let fallbackWithAssets: string | null = null;
+  const seen = new Set<string>();
+  for (const rawDir of candidates) {
+    const dir = path.resolve(rawDir);
+    if (seen.has(dir)) continue;
+    seen.add(dir);
+    const assetsDir = path.join(dir, 'assets');
+    if (!existsSync(assetsDir)) continue;
+    if (
+      existsSync(path.join(assetsDir, 'sound-effects')) ||
+      existsSync(path.join(assetsDir, 'audio')) ||
+      existsSync(path.join(assetsDir, 'fonts'))
+    ) {
+      return dir;
+    }
+    fallbackWithAssets ??= dir;
+  }
+  return fallbackWithAssets ?? process.cwd();
 }
 
 export function resolveTrackId(
@@ -749,68 +790,189 @@ export function listBundledAudioFiles(): Array<{ id: string; name: string; path:
   return out;
 }
 
-let cachedFontList: Array<{ family: string; source: 'bundled' | 'google' | 'system'; path?: string }> | null = null;
+export interface AvailableFontItem {
+  family: string;
+  source: 'bundled' | 'google' | 'system';
+  path?: string;
+  aliases?: string[];
+}
 
-export function searchAvailableFonts(query: string): Array<{ family: string; source: 'bundled' | 'google' | 'system'; path?: string }> {
-  if (!cachedFontList) {
-    const list: Array<{ family: string; source: 'bundled' | 'google' | 'system'; path?: string }> = [];
-    const seen = new Set<string>();
-    const addFont = (family: string, source: 'bundled' | 'google' | 'system', fontPath?: string) => {
-      const key = family.trim().toLowerCase();
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      list.push({ family: family.trim(), source, ...(fontPath ? { path: fontPath } : {}) });
+let cachedFontList: {
+  root: string;
+  entries: Array<{ item: AvailableFontItem; searchKeys: string[] }>;
+} | null = null;
+
+function collectFontFilesRecursive(rootDir: string, maxDepth = 3): string[] {
+  const results: string[] = [];
+  if (!existsSync(rootDir)) return results;
+  const walk = (dir: string, depth: number) => {
+    if (depth > maxDepth) return;
+    let dirEntries;
+    try {
+      dirEntries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of dirEntries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name.toLowerCase() === 'files') continue;
+        walk(fullPath, depth + 1);
+      } else if (entry.isFile() && /\.(ttf|otf|ttc|woff2?)$/i.test(entry.name)) {
+        results.push(fullPath);
+      }
+    }
+  };
+  walk(rootDir, 0);
+  return results;
+}
+
+export function searchAvailableFonts(query: string): AvailableFontItem[] {
+  const root = resolveAppAssetRoot();
+  if (!cachedFontList || cachedFontList.root !== root) {
+    const entries: Array<{ item: AvailableFontItem; searchKeys: string[] }> = [];
+    const byNormKey = new Map<string, { item: AvailableFontItem; searchKeys: string[] }>();
+    const bundledStemLookup = new Map<string, { item: AvailableFontItem; searchKeys: string[] }>();
+
+    const registerSearchKey = (entry: { item: AvailableFontItem; searchKeys: string[] }, key: string) => {
+      const norm = normalizeFontKey(key);
+      if (norm && !entry.searchKeys.includes(norm)) {
+        entry.searchKeys.push(norm);
+      }
     };
 
-    // Known bundled Chinese + UI fonts
-    for (const bundled of [
-      'Noto Sans SC',
-      'Noto Serif SC',
-      'Inter',
-      'Geist',
-      'IoskeleyMono',
-      'Douyin Sans',
-      'DouyinMeihaoti',
-      'HuxiaoboNanshenti',
-      'HuxiaoboSaobaoti',
-      'HuxiaoboZhenshuaiti',
-    ]) {
-      addFont(bundled, 'bundled');
+    const addFont = (
+      family: string,
+      source: 'bundled' | 'google' | 'system',
+      fontPath?: string,
+      aliases?: readonly string[],
+      extraKeys?: readonly string[],
+    ): { item: AvailableFontItem; searchKeys: string[] } | null => {
+      const trimmed = family.trim();
+      const key = normalizeFontKey(trimmed);
+      if (!key) return null;
+
+      const existing = byNormKey.get(key) ?? bundledStemLookup.get(key);
+      if (existing) {
+        if (fontPath && !existing.item.path) {
+          existing.item.path = fontPath;
+        }
+        if (aliases?.length) {
+          const merged = new Set([...(existing.item.aliases ?? []), ...aliases]);
+          existing.item.aliases = [...merged];
+          for (const a of aliases) registerSearchKey(existing, a);
+        }
+        if (extraKeys?.length) {
+          for (const k of extraKeys) registerSearchKey(existing, k);
+        }
+        if (fontPath) {
+          registerSearchKey(existing, path.basename(fontPath, path.extname(fontPath)));
+        }
+        return existing;
+      }
+
+      const item: AvailableFontItem = {
+        family: trimmed,
+        source,
+        ...(fontPath ? { path: fontPath } : {}),
+        ...(aliases?.length ? { aliases: [...aliases] } : {}),
+      };
+      const entry = { item, searchKeys: [] as string[] };
+      registerSearchKey(entry, trimmed);
+      for (const a of aliases ?? []) registerSearchKey(entry, a);
+      for (const k of extraKeys ?? []) registerSearchKey(entry, k);
+      if (fontPath) {
+        registerSearchKey(entry, path.basename(fontPath, path.extname(fontPath)));
+      }
+      byNormKey.set(key, entry);
+      entries.push(entry);
+      return entry;
+    };
+
+    // Single source of truth: BUNDLED_FONTS + FONT_ALIAS_FALLBACKS from FontRegistry
+    for (const spec of BUNDLED_FONTS) {
+      let resolvedPath: string | undefined;
+      if (spec.files) {
+        for (const rel of Object.values(spec.files)) {
+          const direct = path.join(root, rel);
+          const inPublic = path.join(root, 'public', rel);
+          const flatAssets = path.join(root, 'assets', 'fonts', path.basename(rel));
+          const found = [direct, inPublic, flatAssets].find((p) => existsSync(p));
+          if (found) {
+            resolvedPath = found;
+            break;
+          }
+        }
+      }
+      const entry = addFont(spec.family, 'bundled', resolvedPath, spec.aliases, [spec.importName]);
+      if (entry) {
+        const importNorm = normalizeFontKey(spec.importName);
+        if (importNorm) bundledStemLookup.set(importNorm, entry);
+        if (spec.files) {
+          for (const rel of Object.values(spec.files)) {
+            const stem = path.basename(rel, path.extname(rel));
+            const stripped = stem.replace(/[-_](Regular|Bold|Medium|SemiBold|Light|Oblique|Italic)$/i, '');
+            const stemNorm = normalizeFontKey(stem);
+            const strippedNorm = normalizeFontKey(stripped);
+            if (stemNorm) bundledStemLookup.set(stemNorm, entry);
+            if (strippedNorm) bundledStemLookup.set(strippedNorm, entry);
+            registerSearchKey(entry, stem);
+          }
+        }
+      }
     }
 
-    const root = resolveAppAssetRoot();
+    for (const fb of FONT_ALIAS_FALLBACKS) {
+      addFont(fb.family, 'bundled', undefined, fb.aliases);
+    }
+
     const googleInfo = path.join(root, 'assets', 'fonts', 'google-font-info.json');
     if (existsSync(googleInfo)) {
       try {
         const parsed = JSON.parse(readFileSync(googleInfo, 'utf8')) as Record<string, { fontFamily?: string }>;
         for (const [k, v] of Object.entries(parsed)) {
-          addFont(v?.fontFamily ?? k, 'google');
+          addFont(v?.fontFamily ?? k, 'google', undefined, v?.fontFamily && v.fontFamily !== k ? [k] : undefined);
         }
       } catch {
         // ignore
       }
     }
 
-    const dirs = getPlatformAdapter().getFontSearchDirs();
-    for (const dir of dirs) {
-      if (!existsSync(dir)) continue;
-      try {
-        for (const entry of readdirSync(dir, { withFileTypes: true })) {
-          if (!entry.isFile()) continue;
-          if (!/\.(ttf|otf|ttc|woff2?)$/i.test(entry.name)) continue;
-          const fam = path.basename(entry.name, path.extname(entry.name)).replace(/[-_](Regular|Bold|Medium|SemiBold|Light|Italic)$/i, '');
-          addFont(fam, 'system', path.join(dir, entry.name));
+    const rawDirs = [
+      path.join(root, 'assets', 'fonts'),
+      path.join(root, 'public', 'fonts'),
+      ...getPlatformAdapter().getFontSearchDirs(),
+    ];
+    const seenDirs = new Set<string>();
+    for (const rawDir of rawDirs) {
+      const dir = path.resolve(rawDir);
+      if (seenDirs.has(dir) || !existsSync(dir)) continue;
+      seenDirs.add(dir);
+      for (const fullPath of collectFontFilesRecursive(dir, 3)) {
+        const base = path.basename(fullPath, path.extname(fullPath));
+        const fam = base.replace(/[-_](Regular|Bold|Medium|SemiBold|Light|Oblique|Italic)$/i, '');
+        const matched =
+          bundledStemLookup.get(normalizeFontKey(base)) ??
+          bundledStemLookup.get(normalizeFontKey(fam));
+        if (matched) {
+          if (!matched.item.path) {
+            matched.item.path = fullPath;
+          }
+          registerSearchKey(matched, base);
+          continue;
         }
-      } catch {
-        // ignore unreadable dir
+        addFont(fam, 'system', fullPath, undefined, [base]);
       }
     }
-    cachedFontList = list;
+    cachedFontList = { root, entries };
   }
 
-  const q = query.trim().toLowerCase();
-  if (!q) return cachedFontList.slice(0, 50);
-  return cachedFontList.filter((f) => f.family.toLowerCase().includes(q)).slice(0, 50);
+  const q = normalizeFontKey(query);
+  if (!q) return cachedFontList.entries.slice(0, 50).map((e) => e.item);
+  return cachedFontList.entries
+    .filter((e) => e.searchKeys.some((k) => k.includes(q)))
+    .slice(0, 50)
+    .map((e) => e.item);
 }
 
 export function queryBuiltinLibrary(args: {
@@ -1321,6 +1483,20 @@ export function buildTransitionRecord(
     throw new Error('音频片段仅支持「声音淡入淡出」过渡效果。');
   }
 
+  let direction: TransitionDirection | undefined;
+  if (raw.direction !== undefined && raw.direction !== null) {
+    if (typeof raw.direction !== 'string') {
+      throw new Error('转场方向 direction 必须是 left、right、up 或 down。');
+    }
+    const trimmedDir = raw.direction.trim();
+    if (trimmedDir.length > 0) {
+      if (trimmedDir !== 'left' && trimmedDir !== 'right' && trimmedDir !== 'up' && trimmedDir !== 'down') {
+        throw new Error(`不支持的转场方向 "${trimmedDir}"，仅支持 left、right、up、down。`);
+      }
+      direction = trimmedDir;
+    }
+  }
+
   return {
     id: `tr-${randomUUID().slice(0, 8)}`,
     type: transitionType,
@@ -1329,7 +1505,7 @@ export function buildTransitionRecord(
     incomingItemId: incomingItemId.id,
     trackId: incomingItemId.track,
     enabled: raw.enabled !== false,
-    ...(typeof raw.direction === 'string' ? { direction: raw.direction as TransitionDirection } : {}),
+    ...(direction ? { direction } : {}),
     ...(typeof raw.originX === 'number' ? { originX: raw.originX } : {}),
     ...(typeof raw.originY === 'number' ? { originY: raw.originY } : {}),
     ...(typeof raw.lineColor === 'string' ? { lineColor: raw.lineColor } : {}),
@@ -1545,6 +1721,107 @@ export function applyCaptionsAction(
       if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
       return { timeline, result: { ok: true, layout, pacing: caps.pacing } };
     }
+    case 'positions': {
+      const patchEntryPosition = (
+        entry: CaptionSourceEntry,
+        src: Record<string, unknown>,
+      ): CaptionSourceEntry => {
+        const next: CaptionSourceEntry = { ...entry };
+        const rawAnchor = src.anchor ?? src.preset;
+        if (typeof rawAnchor === 'string' && rawAnchor.trim()) {
+          next.anchor = rawAnchor.trim() as CaptionAnchor;
+        }
+        for (const k of [
+          'offsetXRatio',
+          'offsetYRatio',
+          'widthRatio',
+          'heightRatio',
+          'scale',
+          'rotation',
+          'opacity',
+        ] as const) {
+          if (typeof src[k] === 'number' && Number.isFinite(src[k])) {
+            next[k] = src[k] as number;
+          }
+        }
+        if (typeof src.slotId === 'string') {
+          next.slotId = src.slotId.trim() || undefined;
+        } else if (src.slotId === null) {
+          delete next.slotId;
+        }
+        return next;
+      };
+
+      const singleSourceId =
+        typeof (payload.sourceId ?? args.sourceId) === 'string'
+          ? String(payload.sourceId ?? args.sourceId).trim()
+          : '';
+      const entryUpdates = Array.isArray(payload.positions)
+        ? payload.positions
+        : Array.isArray(payload.entries)
+          ? payload.entries
+          : singleSourceId
+            ? [payload]
+            : [];
+
+      const updatedSourceIds: string[] = [];
+      if (entryUpdates.length > 0 && Array.isArray(caps.sourceEntries)) {
+        const nextEntries = [...caps.sourceEntries];
+        for (const rawUpd of entryUpdates) {
+          if (!isRecord(rawUpd)) continue;
+          const targetId = String(
+            rawUpd.sourceId ?? rawUpd.id ?? rawUpd.itemId ?? singleSourceId,
+          ).trim();
+          if (!targetId) continue;
+          for (let i = 0; i < nextEntries.length; i += 1) {
+            const ent = nextEntries[i]!;
+            if (ent.id === targetId || ent.itemId === targetId) {
+              nextEntries[i] = patchEntryPosition(ent, rawUpd);
+              updatedSourceIds.push(ent.id);
+            }
+          }
+        }
+        caps.sourceEntries = nextEntries;
+      }
+
+      const hasTopLevelLayoutField =
+        typeof payload.preset === 'string' ||
+        typeof payload.anchor === 'string' ||
+        isRecord(payload.transforms) ||
+        ['offsetXRatio', 'offsetYRatio', 'widthRatio', 'scale', 'scaleX', 'scaleY', 'rotation', 'opacity'].some(
+          (k) => typeof payload[k] === 'number',
+        );
+      if (hasTopLevelLayoutField && !singleSourceId) {
+        const layout: CaptionLayout = { ...(caps.layout ?? {}) };
+        if (typeof payload.preset === 'string') layout.anchor = payload.preset as CaptionLayout['anchor'];
+        if (typeof payload.anchor === 'string') layout.anchor = payload.anchor as CaptionLayout['anchor'];
+        for (const k of ['offsetXRatio', 'offsetYRatio', 'widthRatio', 'scale', 'scaleX', 'scaleY', 'rotation', 'opacity'] as const) {
+          if (typeof payload[k] === 'number' && Number.isFinite(payload[k])) layout[k] = payload[k] as number;
+        }
+        if (isRecord(payload.transforms)) {
+          for (const k of ['scale', 'scaleX', 'scaleY', 'rotation', 'opacity'] as const) {
+            if (typeof payload.transforms[k] === 'number' && Number.isFinite(payload.transforms[k])) {
+              layout[k] = payload.transforms[k] as number;
+            }
+          }
+        }
+        caps.layout = layout;
+      }
+
+      applyCommonCaptionPolicy(caps);
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return {
+        timeline,
+        result: {
+          ok: true,
+          captionTrackId: capTrackId,
+          layout: caps.layout,
+          sourceEntries: caps.sourceEntries ?? [],
+          updatedSourceIds,
+          pacing: caps.pacing,
+        },
+      };
+    }
     case 'layout_policy': {
       const rawMode = payload.mode ?? args.mode;
       const rawPolicy = isRecord(payload.layoutPolicy) ? payload.layoutPolicy : payload;
@@ -1635,8 +1912,9 @@ export function applyCaptionsAction(
       };
     }
     case 'cue_update': {
-      const updates = Array.isArray(payload.cues) ? payload.cues : [payload];
+      const updates = Array.isArray(payload.cues) ? payload.cues : [{ ...args, ...payload }];
       const words = [...(caps.words ?? [])];
+      const minDurMs = Math.max(40, Math.round((2 / Math.max(1, timeline.fps)) * 1000));
       let updatedCount = 0;
       for (const upd of updates) {
         if (!isRecord(upd)) continue;
@@ -1644,20 +1922,43 @@ export function applyCaptionsAction(
         if (idx < 0 && typeof upd.index === 'number') {
           idx = upd.index;
         }
-        if (idx < 0 || idx >= words.length) continue;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= words.length) continue;
         const cur = words[idx]!;
+        const rawStart = upd.startMs ?? upd.start;
+        const rawEnd = upd.endMs ?? upd.end;
+        const hasStart = typeof rawStart === 'number' && Number.isFinite(rawStart);
+        const hasEnd = typeof rawEnd === 'number' && Number.isFinite(rawEnd);
+        const nextStart = hasStart ? Math.max(0, Math.round(rawStart)) : cur.start;
+        const nextEnd = hasEnd
+          ? Math.max(nextStart + minDurMs, Math.round(rawEnd))
+          : hasStart
+            ? Math.max(nextStart + minDurMs, cur.end)
+            : cur.end;
         words[idx] = {
           ...cur,
           ...(typeof upd.text === 'string' ? { text: upd.text } : {}),
-          ...(typeof upd.startMs === 'number' ? { start: Math.max(0, Math.round(upd.startMs)) } : {}),
-          ...(typeof upd.endMs === 'number' ? { end: Math.max(0, Math.round(upd.endMs)) } : {}),
+          ...(hasStart || hasEnd ? { start: nextStart, end: nextEnd } : {}),
         };
         updatedCount += 1;
       }
       words.sort((a, b) => a.start - b.start || a.end - b.end);
       caps.words = words;
       if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
-      return { timeline, result: { ok: true, captionTrackId: capTrackId, updatedCount, totalCues: words.length } };
+      return {
+        timeline,
+        result: {
+          ok: true,
+          captionTrackId: capTrackId,
+          updatedCount,
+          totalCues: words.length,
+          ...(updatedCount === 0
+            ? {
+                warning: '未命中任何字幕块，请检查 cueId 或 index 是否有效。',
+                message: '未命中任何字幕块，请检查 cueId 或 index 是否有效。',
+              }
+            : {}),
+        },
+      };
     }
     case 'cue_timing': {
       const updates = Array.isArray(payload.cues) ? payload.cues : [{ ...args, ...payload }];
@@ -1931,6 +2232,103 @@ export function applyCaptionsAction(
       }
       if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
       return { timeline, result: { ok: true, captions: caps } };
+    }
+    case 'source_update': {
+      const updates = Array.isArray(payload.updates)
+        ? payload.updates
+        : [{ ...args, ...payload }];
+      const entries = [...(caps.sourceEntries ?? [])];
+      const updatedEntries: CaptionSourceEntry[] = [];
+
+      for (const rawUpd of updates) {
+        if (!isRecord(rawUpd)) continue;
+        const targetId = String(rawUpd.sourceId ?? rawUpd.id ?? '').trim();
+        const targetItemId = typeof rawUpd.itemId === 'string' ? rawUpd.itemId.trim() : '';
+        if (!targetId && !targetItemId) {
+          throw new Error('edit_captions source_update 需要提供 sourceId、id 或 itemId。');
+        }
+        let idx = targetId
+          ? entries.findIndex((e) => e.id === targetId || e.itemId === targetId)
+          : -1;
+        if (idx < 0 && targetItemId) {
+          idx = entries.findIndex((e) => e.itemId === targetItemId || e.id === targetItemId);
+        }
+        if (idx < 0) {
+          throw new Error(
+            `edit_captions source_update 未找到匹配的字幕来源 "${targetId || targetItemId}"。`,
+          );
+        }
+
+        const cur = entries[idx]!;
+        const next: CaptionSourceEntry = { ...cur };
+        if (typeof rawUpd.visible === 'boolean') next.visible = rawUpd.visible;
+        if (typeof rawUpd.priority === 'number' && Number.isFinite(rawUpd.priority)) {
+          next.priority = rawUpd.priority;
+        }
+        if (typeof rawUpd.slotId === 'string') {
+          next.slotId = rawUpd.slotId.trim() || undefined;
+        } else if (rawUpd.slotId === null) {
+          delete next.slotId;
+        }
+        if (typeof rawUpd.label === 'string') next.label = rawUpd.label;
+        if (typeof rawUpd.trackOrder === 'number' && Number.isFinite(rawUpd.trackOrder)) {
+          next.trackOrder = Math.round(rawUpd.trackOrder);
+        } else if (typeof rawUpd.trackOrder === 'string' && rawUpd.trackOrder.trim()) {
+          const parsedOrder = Number(rawUpd.trackOrder.trim());
+          if (Number.isFinite(parsedOrder)) next.trackOrder = Math.round(parsedOrder);
+        }
+        if (typeof rawUpd.anchor === 'string' && rawUpd.anchor.trim()) {
+          next.anchor = rawUpd.anchor.trim() as CaptionAnchor;
+        }
+        for (const k of [
+          'offsetXRatio',
+          'offsetYRatio',
+          'scale',
+          'rotation',
+          'opacity',
+          'widthRatio',
+          'heightRatio',
+        ] as const) {
+          if (typeof rawUpd[k] === 'number' && Number.isFinite(rawUpd[k])) {
+            next[k] = rawUpd[k] as number;
+          }
+        }
+        if (isRecord(rawUpd.style)) {
+          next.style = { ...(cur.style ?? {}), ...(rawUpd.style as CaptionStyleOverride) };
+        } else if (rawUpd.style === null) {
+          delete next.style;
+        }
+        if (Array.isArray(rawUpd.words)) {
+          const sanitized = sanitizeTranscriptWords(rawUpd.words);
+          if (sanitized) next.words = sanitized;
+        }
+        if (typeof rawUpd.maxLines === 'number' && Number.isFinite(rawUpd.maxLines) && rawUpd.maxLines >= 1) {
+          caps.perSource = {
+            ...(caps.perSource ?? {}),
+            [next.id]: {
+              ...(caps.perSource?.[next.id] ?? {}),
+              maxLines: Math.round(rawUpd.maxLines),
+            },
+          };
+        }
+        entries[idx] = next;
+        updatedEntries.push(next);
+      }
+
+      caps.sourceEntries = entries;
+      applyCommonCaptionPolicy(caps);
+      if (shouldMirrorLegacyCaptions) timeline.captions = structuredClone(caps);
+      return {
+        timeline,
+        result: {
+          ok: true,
+          captionTrackId: capTrackId,
+          updatedCount: updatedEntries.length,
+          sourceEntries: caps.sourceEntries,
+          perSource: caps.perSource ?? {},
+          pacing: caps.pacing,
+        },
+      };
     }
     case 'display_text': {
       const overrides = { ...(caps.wordOverrides ?? {}) };

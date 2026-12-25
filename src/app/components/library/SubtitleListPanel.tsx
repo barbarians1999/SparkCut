@@ -31,6 +31,10 @@ import { formatSrt, parseSrt } from '../../../core/srt';
 import type { TimelineDoc, TrackId } from '../../../core/types';
 import { useT } from '../../i18n/locale';
 import {
+  getPlayheadFrame as getStorePlayheadFrame,
+  usePlayheadSelector,
+} from '../../renderer/playheadStore';
+import {
   DEFAULT_SUBTITLE_WARN_CHARS,
   SUBTITLE_ROW_ESTIMATED_HEIGHT,
   SUBTITLE_VIRTUALIZE_THRESHOLD,
@@ -179,7 +183,7 @@ export interface SubtitleListPanelProps {
   onChangeTrackId: (trackId: TrackId) => void;
   searchQuery: string;
   hideReplaceAction?: boolean;
-  playheadFrame: number;
+  playheadFrame?: number;
   playheadFrameRef?: MutableRefObject<number>;
   isPlaying?: boolean;
   disabled: boolean;
@@ -834,19 +838,27 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
     [cues],
   );
 
-  const playheadMs = (playheadFrame * 1000) / fps;
-  const livePlayheadFrameRef = useRef(playheadFrame);
-  livePlayheadFrameRef.current = playheadFrame;
+  const livePlayheadFrameRef = useRef(playheadFrame ?? 0);
+  if (playheadFrame !== undefined) {
+    livePlayheadFrameRef.current = playheadFrame;
+  }
   const getLivePlayheadFrame = useCallback(
-    () => playheadFrameRef?.current ?? livePlayheadFrameRef.current,
-    [playheadFrameRef],
+    () =>
+      playheadFrame !== undefined
+        ? playheadFrame
+        : (playheadFrameRef?.current ?? getStorePlayheadFrame()),
+    [playheadFrame, playheadFrameRef],
   );
   const getLivePlayheadMs = useCallback(
     () => (getLivePlayheadFrame() * 1000) / fps,
     [fps, getLivePlayheadFrame],
   );
-  const activeCueIdx = useMemo(() => findActiveCueIndex(cues, playheadMs), [cues, playheadMs]);
-  const activeCueId = activeCueIdx >= 0 ? cues[activeCueIdx]!.id : null;
+  const activeCueId = usePlayheadSelector((frame) => {
+    const effectiveFrame = playheadFrame !== undefined ? playheadFrame : frame;
+    const ms = (effectiveFrame * 1000) / fps;
+    const idx = findActiveCueIndex(cues, ms);
+    return idx >= 0 ? cues[idx]!.id : null;
+  });
 
   const [followPlayhead, setFollowPlayhead] = useState(true);
   const [replaceOpen, setReplaceOpen] = useState(false);

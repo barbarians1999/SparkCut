@@ -1,29 +1,37 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { clamp, clamp01 } from '../../core/math';
 import { probeMedia } from '../../media/ffprobe';
+import {
+  computeLoudnessSuggestion,
+  DEFAULT_SILENCE_ABSOLUTE_FLOOR_DB,
+  DEFAULT_SILENCE_WINDOW_MS,
+  DEFAULT_TARGET_LUFS,
+  detectSilenceFromEnvelope,
+  parseEbur128Summary,
+  parseLoudnormJson,
+} from '../../media/rhythmCore';
 import { getPlatformAdapter } from '../../platform/index';
 import type {
   BeatAnalysisResult,
   CapabilityProbeInfo,
   LocalAiCapability,
   MainToWorkerMessage,
-  WorkerToMainMessage,
 } from '../workerSupervisor';
-
-const UNAVAILABLE_MODEL_REASON =
-  '本地模型未安装，该增强功能不可用，不影响剪辑与导出';
+import {
+  createWorkerAbortError,
+  isLocalAiDisabled,
+  killWorkerProcessTree,
+  readWorkerEnv,
+  registerWorkerLifecycle,
+  resolveFfmpegSafe,
+  sendWorkerMsg,
+  UNAVAILABLE_MODEL_REASON,
+} from './workerRuntime';
 
 const PCM_SILENCE_SR = 8000;
 const PCM_BEAT_SR = 22050;
 const BEAT_HOP_SAMPLES = 220; // ~10ms hop at 22050Hz
-const DEFAULT_WINDOW_MS = 50;
-const DEFAULT_THRESHOLD_DB = -26;
-const DEFAULT_ABSOLUTE_FLOOR_DB = -35;
-const DEFAULT_MIN_SILENCE_MS = 600;
-const DEFAULT_PAD_MS = 150;
-const DEFAULT_SPEECH_PERCENTILE = 0.85;
-const SIGNAL_REFERENCE_MIN_DB = -60;
-const DEFAULT_TARGET_LUFS = -14;
 const AUDIO_TIMEOUT_MS = 180_000;
 
 interface ActiveJob {
@@ -33,57 +41,10 @@ interface ActiveJob {
 
 const activeJobs = new Map<string, ActiveJob>();
 
-function sendMsg(msg: WorkerToMainMessage): void {
-  if (typeof process.send === 'function') {
-    process.send(msg);
-  }
-}
-
-function createAbortError(message = '音频分析已取消'): Error {
-  const err = new Error(message);
-  err.name = 'AbortError';
-  return err;
-}
-
-function killProc(proc: ChildProcess | null): void {
-  if (!proc) return;
-  try {
-    if (proc.exitCode === null && proc.signalCode === null && !proc.killed) {
-      proc.kill('SIGKILL');
-    }
-  } catch {
-    // ignore
-  }
-  if (process.platform === 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
-    try {
-      const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
-        windowsHide: true,
-        stdio: 'ignore',
-      });
-      killer.unref();
-    } catch {
-      // ignore
-    }
-  }
-}
-
-async function resolveFfmpegSafe(customPath?: string): Promise<string | null> {
-  const override = customPath?.trim() || process.env.ZUOREN_FFMPEG_PATH?.trim();
-  if (override) {
-    return existsSync(override) ? override : null;
-  }
-  try {
-    const found = await getPlatformAdapter().findFfmpeg();
-    return found && existsSync(found) ? found : found || null;
-  } catch {
-    return null;
-  }
-}
-
 async function probeCapabilities(): Promise<
   Partial<Record<LocalAiCapability, CapabilityProbeInfo>>
 > {
-  if (process.env.ZUOREN_DISABLE_LOCAL_AI === '1') {
+  if (isLocalAiDisabled()) {
     return {
       beat: { available: false, reason: UNAVAILABLE_MODEL_REASON },
       silence: { available: false, reason: UNAVAILABLE_MODEL_REASON },
@@ -98,8 +59,9 @@ async function probeCapabilities(): Promise<
     };
   }
 
-  const beatModelOverride = process.env.ZUOREN_BEAT_MODEL?.trim();
-  const beatModelRequired = process.env.ZUOREN_BEAT_REQUIRE_MODEL === '1';
+  const beatModelOverride = readWorkerEnv('ZRJD2_BEAT_MODEL', 'ZUOREN_BEAT_MODEL');
+  const beatModelRequired =
+    readWorkerEnv('ZRJD2_BEAT_REQUIRE_MODEL', 'ZUOREN_BEAT_REQUIRE_MODEL') === '1';
   const beatModelMissing =
     (beatModelOverride && !existsSync(beatModelOverride)) ||
     (beatModelRequired && !beatModelOverride);
@@ -114,106 +76,6 @@ async function probeCapabilities(): Promise<
 
 // ── Silence Detection ────────────────────────────────────────────────────────
 
-function toDb(rms: number): number {
-  return 20 * Math.log10(Math.max(rms, 1e-8));
-}
-
-function percentileValue(values: Float32Array, p: number): number {
-  if (values.length === 0) return 0;
-  const sorted = [...values].sort((a, b) => a - b);
-  const clampedP = Math.max(0, Math.min(1, p));
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.floor(clampedP * (sorted.length - 1))));
-  return sorted[idx] ?? 0;
-}
-
-function detectSilenceFromEnvelope(
-  env: Float32Array,
-  windowMs: number,
-  totalDurationMs: number,
-  opts: {
-    thresholdDb?: number;
-    absoluteFloorDb?: number;
-    minSilenceMs?: number;
-    padMs?: number;
-    speechPercentile?: number;
-    offsetMs?: number;
-  },
-) {
-  const offsetMs = Math.max(0, Math.round(opts.offsetMs ?? 0));
-  const durationMs = Math.max(0, Math.round(totalDurationMs));
-  if (env.length === 0 || windowMs <= 0 || durationMs <= 0) {
-    return {
-      silenceSegments: [] as Array<{ startMs: number; endMs: number }>,
-      speechSegments:
-        durationMs > 0 ? [{ startMs: offsetMs, endMs: offsetMs + durationMs }] : [],
-      referenceDb: -160,
-      gateDb: DEFAULT_ABSOLUTE_FLOOR_DB,
-    };
-  }
-
-  const thresholdDb = Number.isFinite(opts.thresholdDb)
-    ? Number(opts.thresholdDb)
-    : DEFAULT_THRESHOLD_DB;
-  const absoluteFloorDb = Number.isFinite(opts.absoluteFloorDb)
-    ? Number(opts.absoluteFloorDb)
-    : DEFAULT_ABSOLUTE_FLOOR_DB;
-  const minSilenceMs = Math.max(50, Math.round(opts.minSilenceMs ?? DEFAULT_MIN_SILENCE_MS));
-  const padMs = Math.max(0, Math.round(opts.padMs ?? DEFAULT_PAD_MS));
-  const percentile = Number.isFinite(opts.speechPercentile)
-    ? Math.max(0.5, Math.min(0.99, Number(opts.speechPercentile)))
-    : DEFAULT_SPEECH_PERCENTILE;
-
-  const referenceDb = toDb(percentileValue(env, percentile));
-  const gateDb = Math.min(referenceDb + thresholdDb, absoluteFloorDb);
-
-  if (referenceDb < SIGNAL_REFERENCE_MIN_DB) {
-    return {
-      silenceSegments: [] as Array<{ startMs: number; endMs: number }>,
-      speechSegments: [{ startMs: offsetMs, endMs: offsetMs + durationMs }],
-      referenceDb,
-      gateDb,
-    };
-  }
-
-  const silenceSegments: Array<{ startMs: number; endMs: number }> = [];
-  let runStartIdx = -1;
-  for (let w = 0; w <= env.length; w += 1) {
-    const isSilent = w < env.length && toDb(env[w]!) < gateDb;
-    if (isSilent && runStartIdx < 0) {
-      runStartIdx = w;
-    } else if (!isSilent && runStartIdx >= 0) {
-      const rawStartMs = runStartIdx * windowMs;
-      const rawEndMs = Math.min(durationMs, w * windowMs);
-      if (rawEndMs - rawStartMs >= minSilenceMs) {
-        const paddedStart = Math.max(0, rawStartMs + padMs);
-        const paddedEnd = Math.min(durationMs, rawEndMs - padMs);
-        if (paddedEnd > paddedStart) {
-          silenceSegments.push({
-            startMs: offsetMs + paddedStart,
-            endMs: offsetMs + paddedEnd,
-          });
-        }
-      }
-      runStartIdx = -1;
-    }
-  }
-
-  const speechSegments: Array<{ startMs: number; endMs: number }> = [];
-  let cursor = offsetMs;
-  const absoluteEnd = offsetMs + durationMs;
-  for (const sil of silenceSegments) {
-    if (sil.startMs > cursor) {
-      speechSegments.push({ startMs: cursor, endMs: sil.startMs });
-    }
-    cursor = Math.max(cursor, sil.endMs);
-  }
-  if (cursor < absoluteEnd) {
-    speechSegments.push({ startMs: cursor, endMs: absoluteEnd });
-  }
-
-  return { silenceSegments, speechSegments, referenceDb, gateDb };
-}
-
 function decodeRmsEnvelopeStreaming(
   ffmpegPath: string,
   srcPath: string,
@@ -223,7 +85,7 @@ function decodeRmsEnvelopeStreaming(
 ): Promise<{ env: Float32Array; decodedSamples: number }> {
   return new Promise((resolve, reject) => {
     if (job.abortController.signal.aborted) {
-      reject(createAbortError('静音检测已取消'));
+      reject(createWorkerAbortError('静音检测已取消'));
       return;
     }
     const args: string[] = ['-nostdin', '-hide_banner', '-loglevel', 'error'];
@@ -255,12 +117,12 @@ function decodeRmsEnvelopeStreaming(
     let settled = false;
     let timedOut = false;
 
-    const onAbort = () => killProc(proc);
+    const onAbort = () => killWorkerProcessTree(proc);
     job.abortController.signal.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killProc(proc);
+      killWorkerProcessTree(proc);
     }, AUDIO_TIMEOUT_MS);
 
     proc.stdout?.on('data', (chunk: Buffer) => {
@@ -302,7 +164,7 @@ function decodeRmsEnvelopeStreaming(
       clearTimeout(timer);
       job.abortController.signal.removeEventListener('abort', onAbort);
       if (job.abortController.signal.aborted) {
-        reject(createAbortError('静音检测已取消'));
+        reject(createWorkerAbortError('静音检测已取消'));
         return;
       }
       if (timedOut) {
@@ -332,7 +194,7 @@ async function runDetectSilence(requestId: string, options: Record<string, unkno
   }
   const windowMs = Math.max(
     10,
-    Math.round(typeof options.windowMs === 'number' ? options.windowMs : DEFAULT_WINDOW_MS),
+    Math.round(typeof options.windowMs === 'number' ? options.windowMs : DEFAULT_SILENCE_WINDOW_MS),
   );
   const ffprobePath = typeof options.ffprobePath === 'string' ? options.ffprobePath : undefined;
   const probed = await probeMedia(srcPath, 30, ffprobePath);
@@ -348,14 +210,16 @@ async function runDetectSilence(requestId: string, options: Record<string, unkno
       gateDb:
         typeof options.absoluteFloorDb === 'number'
           ? options.absoluteFloorDb
-          : DEFAULT_ABSOLUTE_FLOOR_DB,
+          : DEFAULT_SILENCE_ABSOLUTE_FLOOR_DB,
     };
   }
 
-  const ffmpegPath =
-    typeof options.ffmpegPath === 'string' && options.ffmpegPath
-      ? options.ffmpegPath
-      : await adapter.findFfmpeg();
+  const ffmpegPath = await resolveFfmpegSafe(
+    typeof options.ffmpegPath === 'string' ? options.ffmpegPath : undefined,
+  );
+  if (!ffmpegPath) {
+    throw new Error('找不到 FFmpeg 可执行文件');
+  }
   const startSec =
     typeof options.startSec === 'number' && Number.isFinite(options.startSec) && options.startSec > 0
       ? options.startSec
@@ -416,91 +280,6 @@ async function runDetectSilence(requestId: string, options: Record<string, unkno
 
 // ── Loudness Analysis ────────────────────────────────────────────────────────
 
-function clampVolumeMultiplier(value: number): number {
-  if (!Number.isFinite(value)) return 1;
-  return Math.round(Math.max(0.1, Math.min(2.0, value)) * 1000) / 1000;
-}
-
-function computeLoudnessSuggestion(
-  integratedLufs: number,
-  truePeakDb: number,
-  targetLufs = DEFAULT_TARGET_LUFS,
-  lra?: number,
-) {
-  const safeTarget = Number.isFinite(targetLufs)
-    ? Math.max(-36, Math.min(-5, targetLufs))
-    : DEFAULT_TARGET_LUFS;
-  const isSilent = !Number.isFinite(integratedLufs) || integratedLufs <= -70;
-  const safeIntegrated = isSilent ? -70 : Math.round(integratedLufs * 100) / 100;
-  const safePeak = Number.isFinite(truePeakDb) ? Math.round(truePeakDb * 100) / 100 : -70;
-  if (isSilent) {
-    return {
-      integratedLufs: safeIntegrated,
-      truePeakDb: safePeak,
-      targetLufs: safeTarget,
-      gainDb: 0,
-      suggestedVolumeMultiplier: 1,
-      isSilent: true,
-      ...(typeof lra === 'number' && Number.isFinite(lra) ? { lra } : {}),
-    };
-  }
-  const gainDb = Math.round((safeTarget - safeIntegrated) * 100) / 100;
-  return {
-    integratedLufs: safeIntegrated,
-    truePeakDb: safePeak,
-    targetLufs: safeTarget,
-    gainDb,
-    suggestedVolumeMultiplier: clampVolumeMultiplier(Math.pow(10, gainDb / 20)),
-    isSilent: false,
-    ...(typeof lra === 'number' && Number.isFinite(lra) ? { lra } : {}),
-  };
-}
-
-function parseLoudnormJson(
-  stderr: string,
-): { integratedLufs: number; truePeakDb: number; lra?: number } | null {
-  const match = /\{[^{}]*"input_i"\s*:\s*"[^"]*"[^{}]*\}/s.exec(stderr);
-  if (!match) return null;
-  try {
-    const data = JSON.parse(match[0]) as Record<string, string>;
-    const rawI = String(data.input_i ?? '').trim().toLowerCase();
-    const rawTp = String(data.input_tp ?? '').trim().toLowerCase();
-    const rawLra = String(data.input_lra ?? '').trim().toLowerCase();
-    const integratedLufs = rawI === '-inf' || rawI === 'inf' ? -70 : Number(rawI);
-    const truePeakDb = rawTp === '-inf' || rawTp === 'inf' ? -70 : Number(rawTp);
-    const lra = rawLra && rawLra !== '-inf' ? Number(rawLra) : undefined;
-    if (!Number.isFinite(integratedLufs)) return null;
-    return {
-      integratedLufs,
-      truePeakDb: Number.isFinite(truePeakDb) ? truePeakDb : -70,
-      ...(typeof lra === 'number' && Number.isFinite(lra) ? { lra } : {}),
-    };
-  } catch {
-    return null;
-  }
-}
-
-function parseEbur128Summary(
-  stderr: string,
-): { integratedLufs: number; truePeakDb: number; lra?: number } | null {
-  const summaryIdx = stderr.lastIndexOf('Summary:');
-  const tail = summaryIdx >= 0 ? stderr.slice(summaryIdx) : stderr.slice(-2048);
-  const iMatch = /\bI:\s*([-+\d.]+|-inf)\s*LUFS/i.exec(tail);
-  if (!iMatch) return null;
-  const integratedLufs = iMatch[1]!.toLowerCase() === '-inf' ? -70 : Number(iMatch[1]);
-  const tpMatch = /\bPeak:\s*([-+\d.]+|-inf)\s*dBFS/i.exec(tail);
-  const truePeakDb =
-    tpMatch && tpMatch[1]!.toLowerCase() !== '-inf' ? Number(tpMatch[1]) : -70;
-  const lraMatch = /\bLRA:\s*([-+\d.]+)\s*LU/i.exec(tail);
-  const lra = lraMatch ? Number(lraMatch[1]) : undefined;
-  if (!Number.isFinite(integratedLufs)) return null;
-  return {
-    integratedLufs,
-    truePeakDb: Number.isFinite(truePeakDb) ? truePeakDb : -70,
-    ...(typeof lra === 'number' && Number.isFinite(lra) ? { lra } : {}),
-  };
-}
-
 function runFfmpegAudioFilter(
   ffmpegPath: string,
   srcPath: string,
@@ -510,7 +289,7 @@ function runFfmpegAudioFilter(
 ): Promise<{ stderr: string; exitCode: number }> {
   return new Promise((resolve, reject) => {
     if (job.abortController.signal.aborted) {
-      reject(createAbortError('响度分析已取消'));
+      reject(createWorkerAbortError('响度分析已取消'));
       return;
     }
     const args: string[] = ['-nostdin', '-hide_banner', '-loglevel', 'info'];
@@ -536,12 +315,12 @@ function runFfmpegAudioFilter(
     let settled = false;
     let timedOut = false;
 
-    const onAbort = () => killProc(proc);
+    const onAbort = () => killWorkerProcessTree(proc);
     job.abortController.signal.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killProc(proc);
+      killWorkerProcessTree(proc);
     }, AUDIO_TIMEOUT_MS);
 
     proc.stderr?.on('data', (chunk: Buffer) => {
@@ -562,7 +341,7 @@ function runFfmpegAudioFilter(
       clearTimeout(timer);
       job.abortController.signal.removeEventListener('abort', onAbort);
       if (job.abortController.signal.aborted) {
-        reject(createAbortError('响度分析已取消'));
+        reject(createWorkerAbortError('响度分析已取消'));
         return;
       }
       if (timedOut) {
@@ -584,10 +363,12 @@ async function runAnalyzeLoudness(requestId: string, options: Record<string, unk
     typeof options.targetLufs === 'number' && Number.isFinite(options.targetLufs)
       ? options.targetLufs
       : DEFAULT_TARGET_LUFS;
-  const ffmpegPath =
-    typeof options.ffmpegPath === 'string' && options.ffmpegPath
-      ? options.ffmpegPath
-      : await adapter.findFfmpeg();
+  const ffmpegPath = await resolveFfmpegSafe(
+    typeof options.ffmpegPath === 'string' ? options.ffmpegPath : undefined,
+  );
+  if (!ffmpegPath) {
+    throw new Error('找不到 FFmpeg 可执行文件');
+  }
 
   const job: ActiveJob = { abortController: new AbortController(), proc: null };
   activeJobs.set(requestId, job);
@@ -647,7 +428,7 @@ function decodeMonoBeatFrames(
 ): Promise<{ hopEnergy: Float32Array; totalSamples: number }> {
   return new Promise((resolve, reject) => {
     if (job.abortController.signal.aborted) {
-      reject(createAbortError('节拍分析已取消'));
+      reject(createWorkerAbortError('节拍分析已取消'));
       return;
     }
     const args: string[] = ['-nostdin', '-hide_banner', '-loglevel', 'error'];
@@ -678,12 +459,12 @@ function decodeMonoBeatFrames(
     let settled = false;
     let timedOut = false;
 
-    const onAbort = () => killProc(proc);
+    const onAbort = () => killWorkerProcessTree(proc);
     job.abortController.signal.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killProc(proc);
+      killWorkerProcessTree(proc);
     }, AUDIO_TIMEOUT_MS);
 
     proc.stdout?.on('data', (chunk: Buffer) => {
@@ -725,7 +506,7 @@ function decodeMonoBeatFrames(
       clearTimeout(timer);
       job.abortController.signal.removeEventListener('abort', onAbort);
       if (job.abortController.signal.aborted) {
-        reject(createAbortError('节拍分析已取消'));
+        reject(createWorkerAbortError('节拍分析已取消'));
         return;
       }
       if (timedOut) {
@@ -816,8 +597,8 @@ async function estimateBeatsFromHopEnergy(
   }
 
   // Autocorrelation over onset flux to find dominant period in [minBpm, maxBpm]
-  const safeMinBpm = Math.max(40, Math.min(200, minBpm));
-  const safeMaxBpm = Math.max(safeMinBpm + 10, Math.min(240, maxBpm));
+  const safeMinBpm = clamp(minBpm, 40, 200);
+  const safeMaxBpm = clamp(maxBpm, safeMinBpm + 10, 240);
   const minLag = Math.max(4, Math.floor(60 / safeMaxBpm / hopSec));
   const maxLag = Math.min(Math.floor(n / 2), Math.ceil(60 / safeMinBpm / hopSec));
 
@@ -848,7 +629,7 @@ async function estimateBeatsFromHopEnergy(
   const avgScore = lagCount > 0 ? totalScore / lagCount : 0;
   const confidence =
     bestScore > 0 && avgScore > 0
-      ? Math.round(Math.min(1, Math.max(0, (bestScore - avgScore) / (bestScore + 1e-6))) * 1000) /
+      ? Math.round(clamp01((bestScore - avgScore) / (bestScore + 1e-6)) * 1000) /
         1000
       : 0;
 
@@ -990,8 +771,8 @@ async function handleRun(
 
 function shutdownWorker(): void {
   for (const job of activeJobs.values()) {
-    job.abortController.abort(createAbortError());
-    killProc(job.proc);
+    job.abortController.abort(createWorkerAbortError('音频分析已取消'));
+    killWorkerProcessTree(job.proc);
   }
   activeJobs.clear();
   process.exit(0);
@@ -1003,7 +784,7 @@ process.on('message', (raw: unknown) => {
 
   if (msg.kind === 'ping') {
     void probeCapabilities().then((capabilities) => {
-      sendMsg({ kind: 'pong', id: msg.id, capabilities });
+      sendWorkerMsg({ kind: 'pong', id: msg.id, capabilities });
     });
     return;
   }
@@ -1011,8 +792,8 @@ process.on('message', (raw: unknown) => {
   if (msg.kind === 'cancel') {
     const job = activeJobs.get(msg.requestId);
     if (job) {
-      job.abortController.abort(createAbortError());
-      killProc(job.proc);
+      job.abortController.abort(createWorkerAbortError('音频分析已取消'));
+      killWorkerProcessTree(job.proc);
     }
     return;
   }
@@ -1025,10 +806,10 @@ process.on('message', (raw: unknown) => {
   if (msg.kind === 'run') {
     void handleRun(msg.requestId, msg.action, msg.payload)
       .then((data) => {
-        sendMsg({ kind: 'result', requestId: msg.requestId, ok: true, data });
+        sendWorkerMsg({ kind: 'result', requestId: msg.requestId, ok: true, data });
       })
       .catch((err) => {
-        sendMsg({
+        sendWorkerMsg({
           kind: 'result',
           requestId: msg.requestId,
           ok: false,
@@ -1041,9 +822,8 @@ process.on('message', (raw: unknown) => {
   }
 });
 
-process.on('SIGTERM', shutdownWorker);
-process.on('SIGINT', shutdownWorker);
+registerWorkerLifecycle(shutdownWorker);
 
 void probeCapabilities().then((capabilities) => {
-  sendMsg({ kind: 'ready', pid: process.pid, capabilities });
+  sendWorkerMsg({ kind: 'ready', pid: process.pid, capabilities });
 });

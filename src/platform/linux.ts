@@ -1,7 +1,8 @@
-import { execFile, execFileSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileText, readEnvWithLegacy } from './processUtils';
 import type {
   HwAudioEncodeCodec,
   HwDecodeMethod,
@@ -10,27 +11,6 @@ import type {
   PlatformAdapter,
   WindowChromeConfig,
 } from './types';
-
-function execFileText(
-  bin: string,
-  args: string[],
-  timeoutMs = 10_000,
-): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    execFile(
-      bin,
-      args,
-      { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        resolve({
-          ok: !err,
-          stdout: String(stdout ?? ''),
-          stderr: String(stderr ?? ''),
-        });
-      },
-    );
-  });
-}
 
 function findInPosixPath(binName: string): string | null {
   const pathEnv = process.env.PATH ?? '';
@@ -184,7 +164,7 @@ function discoverFcListDirs(): string[] {
 }
 
 export function getLinuxDataDir(): string {
-  const envDir = process.env.ZUOREN_DATA_DIR?.trim() || process.env.ZRJD2_DATA_DIR?.trim();
+  const envDir = readEnvWithLegacy('ZRJD2_DATA_DIR', 'ZUOREN_DATA_DIR');
   if (envDir) return path.posix.resolve(envDir);
   const xdgDataHome =
     process.env.XDG_DATA_HOME?.trim() || path.posix.join(os.homedir(), '.local', 'share');
@@ -192,7 +172,7 @@ export function getLinuxDataDir(): string {
 }
 
 export function getLinuxCacheDir(): string {
-  const envCache = process.env.ZUOREN_CACHE_DIR?.trim() || process.env.ZRJD2_CACHE_DIR?.trim();
+  const envCache = readEnvWithLegacy('ZRJD2_CACHE_DIR', 'ZUOREN_CACHE_DIR');
   if (envCache) return path.posix.resolve(envCache);
   const xdgCacheHome =
     process.env.XDG_CACHE_HOME?.trim() || path.posix.join(os.homedir(), '.cache');

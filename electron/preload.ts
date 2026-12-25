@@ -285,7 +285,6 @@ contextBridge.exposeInMainWorld('zrjdExport', {
     renderBackend?: 'webgl2' | 'cpu-fallback';
     pixelFormat?: 'rgba' | 'nv12';
   }) => ipcRenderer.invoke('zrjd:headless-start-stream', opts),
-  connectStream: async (_port: number, _token: string) => {},
   writeRawFrame: (frameIndex: number, rgba: Uint8Array) =>
     ipcRenderer.invoke('zrjd:headless-write-frame', frameIndex, rgba),
   finishStream: async (opts?: {

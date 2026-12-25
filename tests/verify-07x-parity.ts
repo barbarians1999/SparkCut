@@ -99,7 +99,7 @@ async function main(): Promise<void> {
   assert(CLIP_BLEND_MODES.length === 12, `Expected 12 blend modes, got ${CLIP_BLEND_MODES.length}`);
   assert(PAPER_PRESET_IDS.length === 6, `Expected 6 paper presets, got ${PAPER_PRESET_IDS.length}`);
   assert(TEXT_STYLE_PRESETS.length === 8, `Expected 8 text style presets, got ${TEXT_STYLE_PRESETS.length}`);
-  assert(TITLE_ANIMATIONS.length === 16, `Expected 16 title animations, got ${TITLE_ANIMATIONS.length}`);
+  assert(TITLE_ANIMATIONS.length === 18, `Expected 18 title animations, got ${TITLE_ANIMATIONS.length}`);
   assert(VECTOR_SHAPE_KINDS.length === 7, `Expected 7 vector shapes, got ${VECTOR_SHAPE_KINDS.length}`);
   assert(CAPTION_TEMPLATE_IDS.length === 22, `Expected 22 caption templates, got ${CAPTION_TEMPLATE_IDS.length}`);
   assert(CAPTION_MOTION_OPTIONS.length === 5, `Expected 5 caption motions, got ${CAPTION_MOTION_OPTIONS.length}`);
@@ -477,7 +477,7 @@ async function main(): Promise<void> {
       results.push({ category: 'blend-mode-12', id: bm.id, passed: true, detail: `meanLuma=${st.meanLuma.toFixed(1)}` });
     }
 
-    console.log('=== [6/9] Testing 6 PaperPresets, 8 TextPresets, 16 TitleAnims, 7 VectorShapes, gif/svg/sequence/watermark ===');
+    console.log('=== [6/9] Testing 6 PaperPresets, 8 TextPresets, 18 TitleAnims, 7 VectorShapes, gif/svg/sequence/watermark ===');
     for (const paperId of PAPER_PRESET_IDS) {
       const st = await renderSingleDoc(`paper:${paperId}`, (proj) => {
         const tl = proj.timelines.main!;
@@ -535,7 +535,7 @@ async function main(): Promise<void> {
         };
         tl.itemOrderByTrack.V1 = ['txt'];
       }, 12);
-      results.push({ category: 'title-anim-16', id: anim.id, passed: true, detail: `meanLuma=${st.meanLuma.toFixed(1)}` });
+      results.push({ category: 'title-anim-18', id: anim.id, passed: true, detail: `meanLuma=${st.meanLuma.toFixed(1)}` });
     }
 
     for (const sk of VECTOR_SHAPE_KINDS) {

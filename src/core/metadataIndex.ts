@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { resolveRebuildableCacheRoot } from './projectStore';
+import { resolveRebuildableCacheRoot } from './paths';
 import { parseProjectDoc } from './schema';
 import type { ProjectDoc } from './types';
 

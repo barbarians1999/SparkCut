@@ -1,38 +1,24 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Bot, Check, Copy, KeyRound, Plug, RefreshCw, ShieldAlert, Terminal, X } from 'lucide-react';
 import { useT } from '../i18n/locale';
+import { ModalShell } from './ui/ModalShell';
+import type {
+  McpClientId,
+  McpClientInfoEntry,
+  McpClientStatus,
+  McpConfigInfo,
+  StaleSessionInfo,
+} from '../types';
 
-type ClientId = 'claude' | 'codex' | 'cursor' | 'antigravity';
-type ClientStatus = 'connected' | 'outdated' | 'not-configured' | 'invalid-config';
-
-interface McpClientEntry {
-  client: ClientId;
-  status: ClientStatus;
-  configPath?: string;
-}
-
-interface McpConfigInfo {
-  endpoint: string;
+type McpGuideDisplayInfo = Omit<McpConfigInfo, 'token' | 'cliCommand' | 'cliAvailable' | 'clients'> & {
   token?: string;
-  discoveryPath: string;
   cliCommand?: string;
   cliAvailable?: boolean;
-  clients?: McpClientEntry[];
-  preferredPort?: number;
-  usedFallbackPort?: boolean;
-}
-
-interface StaleSessionItem {
-  projectId: string;
-  sessionId: string;
-  owner?: string;
-  pid?: number;
-  updatedAt?: string;
-  reason?: string;
-}
+  clients?: McpClientInfoEntry[];
+};
 
 const CLIENT_META: ReadonlyArray<{
-  id: ClientId;
+  id: McpClientId;
   name: string;
   descZh: string;
   descEn: string;
@@ -74,25 +60,25 @@ export interface McpGuideContentProps {
 
 export function McpGuideContent({ onToast }: McpGuideContentProps) {
   const { tt } = useT();
-  const [info, setInfo] = useState<McpConfigInfo | null>(null);
+  const [info, setInfo] = useState<McpGuideDisplayInfo | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busyClient, setBusyClient] = useState<ClientId | null>(null);
+  const [busyClient, setBusyClient] = useState<McpClientId | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; ok: boolean } | null>(null);
-  const [staleSessions, setStaleSessions] = useState<StaleSessionItem[]>([]);
+  const [staleSessions, setStaleSessions] = useState<StaleSessionInfo[]>([]);
   const [releasingStale, setReleasingStale] = useState(false);
   const [confirmResetToken, setConfirmResetToken] = useState(false);
   const [resettingToken, setResettingToken] = useState(false);
 
   const loadStaleSessions = useCallback(async () => {
-    const api = window.zrjdApi as Record<string, any> | undefined;
+    const api = window.zrjdApi;
     if (typeof api?.listStaleEditSessions !== 'function') {
       setStaleSessions([]);
       return;
     }
     try {
-      const list = (await api.listStaleEditSessions()) as unknown;
-      setStaleSessions(Array.isArray(list) ? (list as StaleSessionItem[]) : []);
+      const list = await api.listStaleEditSessions();
+      setStaleSessions(Array.isArray(list) ? list : []);
     } catch {
       setStaleSessions([]);
     }
@@ -100,14 +86,14 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
 
   const loadInfo = useCallback(async () => {
     setLoading(true);
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     try {
       const [, mcpInfoRes, runtimeCfg] = await Promise.all([
         loadStaleSessions(),
         typeof api?.getMcpConfigInfo === 'function'
-          ? (api.getMcpConfigInfo() as Promise<McpConfigInfo | null>).catch(() => null)
+          ? api.getMcpConfigInfo().catch(() => null)
           : Promise.resolve(null),
-        window.zrjdApi.getRuntimeConfig().catch(() => null),
+        api.getRuntimeConfig().catch(() => null),
       ]);
       if (mcpInfoRes && mcpInfoRes.endpoint) {
         setInfo(mcpInfoRes);
@@ -146,7 +132,7 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
 
   const handleResetToken = async () => {
     if (resettingToken) return;
-    const api = window.zrjdApi as Record<string, any> | undefined;
+    const api = window.zrjdApi;
     if (typeof api?.resetMcpToken !== 'function') {
       setNotice({
         ok: false,
@@ -158,11 +144,7 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
     setResettingToken(true);
     setNotice(null);
     try {
-      const res = (await api.resetMcpToken()) as {
-        ok?: boolean;
-        updatedClients?: ClientId[];
-        error?: string;
-      };
+      const res = await api.resetMcpToken();
       if (res?.ok) {
         const count = Array.isArray(res.updatedClients) ? res.updatedClients.length : 0;
         const msg =
@@ -193,7 +175,7 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
 
   const handleForceReleaseStale = async () => {
     if (releasingStale) return;
-    const api = window.zrjdApi as Record<string, any> | undefined;
+    const api = window.zrjdApi;
     if (typeof api?.forceReleaseStaleSessions !== 'function') {
       setNotice({
         ok: false,
@@ -204,7 +186,7 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
     setReleasingStale(true);
     setNotice(null);
     try {
-      const res = (await api.forceReleaseStaleSessions()) as { releasedCount?: number } | null;
+      const res = await api.forceReleaseStaleSessions();
       const releasedCount = Number(res?.releasedCount ?? 0);
       const msg =
         releasedCount > 0
@@ -240,7 +222,7 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
     }
   };
 
-  const buildSnippet = (client: ClientId): string => {
+  const buildSnippet = (client: McpClientId): string => {
     const endpoint = info?.endpoint ?? 'http://127.0.0.1:<port>/mcp';
     const token = info?.token ?? '<token-from-discovery.json>';
     if (client === 'codex') {
@@ -267,8 +249,8 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
     );
   };
 
-  const installClient = async (client: ClientId) => {
-    const api = window.zrjdApi as unknown as Record<string, any>;
+  const installClient = async (client: McpClientId) => {
+    const api = window.zrjdApi;
     if (typeof api?.installMcpClientConfig !== 'function') {
       await copyText(`snippet:${client}`, buildSnippet(client));
       setNotice({
@@ -280,11 +262,7 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
     setBusyClient(client);
     setNotice(null);
     try {
-      const res = (await api.installMcpClientConfig(client)) as {
-        ok?: boolean;
-        path?: string;
-        error?: string;
-      };
+      const res = await api.installMcpClientConfig(client);
       if (res?.ok) {
         setNotice({
           ok: true,
@@ -310,7 +288,7 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
     }
   };
 
-  const statusBadge = (st?: ClientStatus) => {
+  const statusBadge = (st?: McpClientStatus) => {
     if (loading && !st) {
       return <span className="zrjd-badge">{tt('检测中…', 'Checking…')}</span>;
     }
@@ -351,7 +329,7 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
   const [cliResult, setCliResult] = useState<{ ok: boolean; message: string } | null>(null);
   const handleInstallCliPath = async () => {
     if (cliInstalling) return;
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.installCliPath !== 'function') {
       setCliResult({
         ok: false,
@@ -361,7 +339,7 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
     }
     setCliInstalling(true);
     try {
-      const res = (await api.installCliPath()) as { ok: boolean; message: string };
+      const res = await api.installCliPath();
       setCliResult(res);
       if (res.ok) onToast?.(tt('已成功安装 scut 命令行工具', 'scut CLI installed to PATH'));
     } catch (err) {
@@ -547,8 +525,8 @@ export function McpGuideContent({ onToast }: McpGuideContentProps) {
                     }}
                   >
                     {s.sessionId}
-                    {typeof s.pid === 'number' ? ` · PID ${s.pid}` : ''}
-                    {s.reason ? ` · ${s.reason}` : ''}
+                    {typeof s.holderPid === 'number' ? ` · PID ${s.holderPid}` : ''}
+                    {s.staleReason ? ` · ${s.staleReason}` : ''}
                   </div>
                 </div>
                 <span
@@ -708,34 +686,16 @@ export interface McpGuideModalProps {
 export function McpGuideModal({ open, onClose, onToast }: McpGuideModalProps) {
   const { tt } = useT();
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   return (
-    <div
-      className="zrjd-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={tt('外部助手连接指引', 'External Assistant Guide')}
-      onClick={onClose}
+    <ModalShell
+      open={open}
+      ariaLabel={tt('外部助手连接指引', 'External Assistant Guide')}
+      onClose={onClose}
+      modalClassName="zrjd-modal-lg"
+      modalStyle={{ width: 'min(640px, 94vw)' }}
     >
-      <div
-        className="zrjd-modal zrjd-modal-lg"
-        style={{ width: 'min(640px, 94vw)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="zrjd-modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Bot size={16} color="var(--accent)" />
@@ -760,7 +720,6 @@ export function McpGuideModal({ open, onClose, onToast }: McpGuideModalProps) {
             {tt('关闭', 'Close')}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

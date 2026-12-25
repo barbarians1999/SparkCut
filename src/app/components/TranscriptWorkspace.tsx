@@ -1,24 +1,44 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  CheckSquare,
-  FileText,
-  FolderOpen,
-  Mic,
-  Scissors,
-  Search,
-  Sparkles,
-  Square,
-  Subtitles,
-  Trash2,
-  VolumeX,
-  X,
-} from 'lucide-react';
+import { FileText, Mic, Scissors, VolumeX, X } from 'lucide-react';
 import { formatSrt } from '../../core/srt';
 import type { ProjectDoc, TimelineDoc, TimelineItem, TranscriptWord } from '../../core/types';
 import { useT } from '../i18n/locale';
 import type { ScriptRoughCutPlan, TranscriptScriptCutProps } from '../types';
+import { sourceMsToTimelineFrame } from '../utils/timelineMath';
+import { ModalShell } from './ui/ModalShell';
 import { PillSelect } from './ui/PillSelect';
+import {
+  browserFallbackDetectSilence,
+  buildC1SingleLineCues,
+  buildClientScriptRoughCutFallback,
+  formatMsShort,
+  groupWordsIntoPhrases,
+  mergeFrameIntervals,
+  timelineFrameToSourceRangeSec,
+  visualCharLength,
+  type AsrEnvStatus,
+  type SilenceCandidate,
+  type TranscriptPhrase,
+} from './transcript/transcriptAlgorithms';
+import { TranscribeTab } from './transcript/TranscribeTab';
+import { TextEditTab } from './transcript/TextEditTab';
+import { SilenceCutTab } from './transcript/SilenceCutTab';
+import { ScriptCutTab } from './transcript/ScriptCutTab';
+
+export {
+  browserFallbackDetectSilence,
+  buildC1SingleLineCues,
+  buildClientScriptRoughCutFallback,
+  formatMsShort,
+  groupWordsIntoPhrases,
+  mergeFrameIntervals,
+  sourceMsToTimelineFrame,
+  timelineFrameToSourceRangeSec,
+  visualCharLength,
+  type AsrEnvStatus,
+  type SilenceCandidate,
+  type TranscriptPhrase,
+};
 
 export type TranscriptWorkspaceTab = 'transcribe' | 'text-edit' | 'silence' | 'script-cut';
 
@@ -35,450 +55,8 @@ export interface TranscriptWorkspaceProps extends TranscriptScriptCutProps {
   onSeekFrame?: (frame: number) => void;
 }
 
-interface AsrEnvStatus {
-  ready: boolean;
-  cliPath: string | null;
-  modelDir: string;
-  customModelDir?: string;
-  models: Array<{ name: string; path: string; sizeBytes: number }>;
-  missingCli: boolean;
-  missingModel: boolean;
-  message: string;
-}
-
-interface AsrProgressPayload {
-  requestId: string;
-  progress: number;
-  currentText: string;
-  words: TranscriptWord[];
-  phase?: string;
-}
-
-interface SilenceCandidate {
-  id: string;
-  startMs: number;
-  endMs: number;
-  timelineStartFrame: number;
-  timelineEndFrame: number;
-  checked: boolean;
-}
-
-interface TranscriptPhrase {
-  id: string;
-  startMs: number;
-  endMs: number;
-  words: Array<{ index: number; word: TranscriptWord }>;
-}
-
-interface OptionalMediaBridge {
-  discoverAsrEnvironment?: (opts?: { customModelDir?: string }) => Promise<AsrEnvStatus>;
-  checkAsrEnvironment?: (opts?: { customModelDir?: string }) => Promise<AsrEnvStatus>;
-  transcribeLocalAsr?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
-  asrTranscribe?: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>;
-  cancelAsrJob?: (requestId: string) => Promise<unknown>;
-  asrCancel?: (requestId: string) => Promise<unknown>;
-  onAsrProgress?: (cb: (ev: AsrProgressPayload) => void) => () => void;
-  selectAsrModelDir?: () => Promise<{ canceled?: boolean; dirPath?: string }>;
-  detectAudioSilence?: (opts: Record<string, unknown>) => Promise<{
-    silenceSegments?: Array<{ startMs: number; endMs: number }>;
-    durationSec?: number;
-  }>;
-  detectSilence?: (opts: Record<string, unknown>) => Promise<{
-    silenceSegments?: Array<{ startMs: number; endMs: number }>;
-    durationSec?: number;
-  }>;
-}
-
 const AUTO_ASR_STORAGE_KEY = 'zrjd.autoAsrOnImport';
 const CUSTOM_ASR_DIR_STORAGE_KEY = 'zrjd.customAsrModelDir';
-const MAX_C1_CHARS_PER_LINE = 22;
-
-function getOptionalBridge(): OptionalMediaBridge {
-  if (typeof window === 'undefined') return {};
-  return (window.zrjdApi ?? {}) as unknown as OptionalMediaBridge;
-}
-
-function formatMsShort(ms: number): string {
-  const safe = Math.max(0, ms);
-  const totalSec = safe / 1000;
-  const mins = Math.floor(totalSec / 60);
-  const secs = totalSec % 60;
-  return `${mins}:${secs.toFixed(1).padStart(4, '0')}`;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
-  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
-  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-}
-
-function visualCharLength(text: string): number {
-  let units = 0;
-  for (const ch of text) {
-    if (/\s/.test(ch)) {
-      units += 0.35;
-    } else if (/[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]/.test(ch)) {
-      units += 1;
-    } else {
-      units += 0.6;
-    }
-  }
-  return Math.ceil(units);
-}
-
-function sourceMsToTimelineFrame(item: TimelineItem, sourceMs: number, fps: number): number {
-  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
-  const rate =
-    Number.isFinite(item.playbackRate) && (item.playbackRate ?? 1) > 0
-      ? (item.playbackRate ?? 1)
-      : 1;
-  const srcIn = item.srcInFrame ?? 0;
-  const sourceFrame = (sourceMs / 1000) * safeFps;
-  const localFrame = (sourceFrame - srcIn) / rate;
-  return item.startFrame + localFrame;
-}
-
-function timelineFrameToSourceRangeSec(
-  item: TimelineItem,
-  fps: number,
-): { startSec: number; endSec: number } {
-  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
-  const rate =
-    Number.isFinite(item.playbackRate) && (item.playbackRate ?? 1) > 0
-      ? (item.playbackRate ?? 1)
-      : 1;
-  const srcIn = item.srcInFrame ?? 0;
-  const startSec = Math.max(0, srcIn / safeFps);
-  const endSec = Math.max(startSec + 0.05, (srcIn + item.durationInFrames * rate) / safeFps);
-  return { startSec, endSec };
-}
-
-function buildC1SingleLineCues(
-  words: readonly TranscriptWord[],
-  item: TimelineItem,
-  fps: number,
-): Array<{ text: string; start: number; end: number }> {
-  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
-  const clipStartMs = (item.startFrame / safeFps) * 1000;
-  const clipEndMs = ((item.startFrame + item.durationInFrames) / safeFps) * 1000;
-
-  const mapped: Array<{ text: string; start: number; end: number }> = [];
-  for (const w of words) {
-    if (w.deleted || !w.text.trim()) continue;
-    const rawStart = (sourceMsToTimelineFrame(item, w.start, safeFps) / safeFps) * 1000;
-    const rawEnd = (sourceMsToTimelineFrame(item, w.end, safeFps) / safeFps) * 1000;
-    if (rawEnd <= clipStartMs || rawStart >= clipEndMs) continue;
-    const start = Math.max(clipStartMs, Math.round(rawStart));
-    const end = Math.min(clipEndMs, Math.max(start + 60, Math.round(rawEnd)));
-    mapped.push({ text: w.text.trim(), start, end });
-  }
-
-  const cues: Array<{ text: string; start: number; end: number }> = [];
-  let curText = '';
-  let curStart = 0;
-  let curEnd = 0;
-
-  const flush = () => {
-    const cleaned = curText.replace(/[，、]+$/g, '').trim();
-    if (cleaned) {
-      cues.push({
-        text: cleaned,
-        start: Math.max(0, Math.round(curStart)),
-        end: Math.max(Math.round(curStart) + 120, Math.round(curEnd)),
-      });
-    }
-    curText = '';
-  };
-
-  for (let i = 0; i < mapped.length; i += 1) {
-    const token = mapped[i]!;
-    if (visualCharLength(token.text) > MAX_C1_CHARS_PER_LINE) {
-      flush();
-      const chars = [...token.text];
-      const chunkCount = Math.ceil(chars.length / MAX_C1_CHARS_PER_LINE);
-      const stepMs = (token.end - token.start) / Math.max(1, chunkCount);
-      for (let k = 0; k < chunkCount; k += 1) {
-        const piece = chars.slice(k * MAX_C1_CHARS_PER_LINE, (k + 1) * MAX_C1_CHARS_PER_LINE).join('');
-        cues.push({
-          text: piece,
-          start: Math.round(token.start + k * stepMs),
-          end: Math.max(Math.round(token.start + k * stepMs) + 120, Math.round(token.start + (k + 1) * stepMs)),
-        });
-      }
-      continue;
-    }
-
-    const gapMs = curText ? token.start - curEnd : 0;
-    const needsSpace =
-      curText.length > 0 &&
-      /[A-Za-z0-9]$/.test(curText) &&
-      /^[A-Za-z0-9]/.test(token.text);
-    const candidate = curText ? `${curText}${needsSpace ? ' ' : ''}${token.text}` : token.text;
-
-    if (curText && (gapMs >= 450 || visualCharLength(candidate) > MAX_C1_CHARS_PER_LINE)) {
-      flush();
-    }
-
-    if (!curText) {
-      curText = token.text;
-      curStart = token.start;
-      curEnd = token.end;
-    } else {
-      curText = `${curText}${needsSpace && !curText.endsWith(' ') ? ' ' : ''}${token.text}`;
-      curEnd = Math.max(curEnd, token.end);
-    }
-
-    const len = visualCharLength(curText);
-    const endsMajorPunct = /[。！？；.!?;]$/.test(token.text);
-    const endsMinorPunct = /[，、,]$/.test(token.text);
-    if ((endsMajorPunct && len >= 4) || (endsMinorPunct && len >= 12) || len >= MAX_C1_CHARS_PER_LINE) {
-      flush();
-    }
-  }
-  flush();
-  return cues;
-}
-
-function groupWordsIntoPhrases(words: readonly TranscriptWord[]): TranscriptPhrase[] {
-  const phrases: TranscriptPhrase[] = [];
-  let current: TranscriptPhrase | null = null;
-  let lastEnd = 0;
-
-  for (let i = 0; i < words.length; i += 1) {
-    const w = words[i]!;
-    if (w.deleted || !w.text.trim()) continue;
-    const gap = current ? w.start - lastEnd : 0;
-    const curChars = current ? current.words.reduce((s, x) => s + x.word.text.length, 0) : 0;
-    if (current && (gap > 650 || curChars >= 28)) {
-      phrases.push(current);
-      current = null;
-    }
-    if (!current) {
-      current = {
-        id: `phr-${i}-${w.start}`,
-        startMs: w.start,
-        endMs: w.end,
-        words: [{ index: i, word: w }],
-      };
-    } else {
-      current.endMs = Math.max(current.endMs, w.end);
-      current.words.push({ index: i, word: w });
-    }
-    lastEnd = w.end;
-    if (/[。！？；.!?;]$/.test(w.text.trim()) && current.words.length >= 2) {
-      phrases.push(current);
-      current = null;
-    }
-  }
-  if (current) phrases.push(current);
-  return phrases;
-}
-
-function mergeFrameIntervals(
-  intervals: ReadonlyArray<{ fromFrame: number; toFrame: number }>,
-  minGapFrames = 2,
-): Array<{ fromFrame: number; toFrame: number }> {
-  const sorted = intervals
-    .filter((it) => Number.isFinite(it.fromFrame) && Number.isFinite(it.toFrame) && it.toFrame > it.fromFrame)
-    .map((it) => ({ fromFrame: Math.round(it.fromFrame), toFrame: Math.round(it.toFrame) }))
-    .filter((it) => it.toFrame - it.fromFrame >= 2)
-    .sort((a, b) => a.fromFrame - b.fromFrame || a.toFrame - b.toFrame);
-  const merged: Array<{ fromFrame: number; toFrame: number }> = [];
-  for (const cur of sorted) {
-    const prev = merged[merged.length - 1];
-    if (prev && cur.fromFrame <= prev.toFrame + minGapFrames) {
-      prev.toFrame = Math.max(prev.toFrame, cur.toFrame);
-    } else {
-      merged.push({ ...cur });
-    }
-  }
-  return merged;
-}
-
-async function browserFallbackDetectSilence(
-  item: TimelineItem,
-  fps: number,
-  params: { thresholdDb: number; minSilenceMs: number; padMs: number },
-): Promise<Array<{ startMs: number; endMs: number }>> {
-  const cfg = await window.zrjdApi?.getRuntimeConfig?.().catch(() => null);
-  if (!cfg?.decodeBaseUrl || !item.src) {
-    throw new Error('本地音频服务尚未就绪，无法扫描静音。');
-  }
-  const url = `${cfg.decodeBaseUrl}/api/local-file?src=${encodeURIComponent(item.src)}&token=${encodeURIComponent(cfg.decodeToken ?? '')}`;
-  const resp = await fetch(url);
-  if (!resp.ok) {
-    throw new Error('读取音频文件失败，请确认素材仍在原路径。');
-  }
-  const arrayBuf = await resp.arrayBuffer();
-  const audioCtx = new OfflineAudioContext(1, 1, 44100);
-  const decoded = await audioCtx.decodeAudioData(arrayBuf);
-  const chCount = decoded.numberOfChannels;
-  const len = decoded.length;
-  const mono = new Float32Array(len);
-  for (let ch = 0; ch < chCount; ch += 1) {
-    const data = decoded.getChannelData(ch);
-    for (let i = 0; i < len; i += 1) mono[i]! += data[i]! / chCount;
-  }
-
-  const windowMs = 50;
-  const winSamples = Math.max(1, Math.round((decoded.sampleRate * windowMs) / 1000));
-  const range = timelineFrameToSourceRangeSec(item, fps);
-  const startSample = Math.max(0, Math.floor(range.startSec * decoded.sampleRate));
-  const endSample = Math.min(len, Math.ceil(range.endSec * decoded.sampleRate));
-  const env: number[] = [];
-  for (let pos = startSample; pos < endSample; pos += winSamples) {
-    const stop = Math.min(pos + winSamples, endSample);
-    let sumSq = 0;
-    for (let i = pos; i < stop; i += 1) {
-      const s = mono[i]!;
-      sumSq += s * s;
-    }
-    env.push(Math.sqrt(sumSq / Math.max(1, stop - pos)));
-  }
-  if (!env.length) return [];
-  const toDb = (r: number) => 20 * Math.log10(Math.max(r, 1e-8));
-  const sorted = [...env].sort((a, b) => a - b);
-  const p85 = sorted[Math.min(sorted.length - 1, Math.floor(0.85 * (sorted.length - 1)))] ?? 0;
-  const refDb = toDb(p85);
-  if (refDb < -60) return [];
-  const gateDb = Math.min(refDb + params.thresholdDb, -35);
-
-  const offsetMs = Math.round(range.startSec * 1000);
-  const maxMs = Math.round((range.endSec - range.startSec) * 1000);
-  const out: Array<{ startMs: number; endMs: number }> = [];
-  let runStart = -1;
-  for (let w = 0; w <= env.length; w += 1) {
-    const silent = w < env.length && toDb(env[w]!) < gateDb;
-    if (silent && runStart < 0) runStart = w;
-    if (!silent && runStart >= 0) {
-      const rawStart = runStart * windowMs;
-      const rawEnd = Math.min(maxMs, w * windowMs);
-      if (rawEnd - rawStart >= params.minSilenceMs) {
-        const s = Math.max(0, rawStart + params.padMs);
-        const e = Math.min(maxMs, rawEnd - params.padMs);
-        if (e > s) out.push({ startMs: offsetMs + s, endMs: offsetMs + e });
-      }
-      runStart = -1;
-    }
-  }
-  return out;
-}
-
-function buildClientScriptRoughCutFallback(
-  project: ProjectDoc,
-  timeline: TimelineDoc,
-  lines: readonly string[],
-  targetTrackId: string,
-): ScriptRoughCutPlan {
-  const fps = Math.max(1, timeline.fps || 30);
-  const norm = (raw: string) =>
-    raw
-      .replace(/^\s*(?:\d+[.)、:：]|[-*•]|\[[^\]]+\]|【[^】]+】)\s*/u, '')
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}]+/gu, '');
-  const scoreText = (q: string, c: string): number => {
-    const qn = norm(q);
-    const cn = norm(c);
-    if (!qn || !cn) return 0;
-    if (qn === cn) return 1;
-    if (qn.length >= 3 && (cn.includes(qn) || qn.includes(cn))) return 0.8;
-    const qs = new Set([...qn]);
-    const cs = new Set([...cn]);
-    let hits = 0;
-    for (const ch of qs) if (cs.has(ch)) hits += 1;
-    return qs.size > 0 ? (hits / qs.size) * 0.7 : 0;
-  };
-
-  const candidates: Array<{
-    matchedItemId?: string;
-    matchedAssetId?: string;
-    trackId?: string;
-    srcInFrame: number;
-    srcOutFrame: number;
-    text: string;
-  }> = [];
-
-  for (const item of Object.values(timeline.items)) {
-    const words = (item.transcript ?? []).filter((w) => !w.deleted && w.text.trim());
-    if (words.length > 0) {
-      for (const ph of groupWordsIntoPhrases(words)) {
-        const srcIn = Math.max(0, Math.round((ph.startMs / 1000) * fps));
-        const srcOut = Math.max(srcIn + 1, Math.round((ph.endMs / 1000) * fps));
-        candidates.push({
-          matchedItemId: item.id,
-          matchedAssetId: item.sourceAssetId,
-          trackId: item.track,
-          srcInFrame: srcIn,
-          srcOutFrame: srcOut,
-          text: ph.words.map((w) => w.word.text).join(' '),
-        });
-      }
-    }
-  }
-  for (const asset of Object.values(project.media)) {
-    const words = (asset.transcript ?? []).filter((w) => !w.deleted && w.text.trim());
-    if (words.length > 0) {
-      for (const ph of groupWordsIntoPhrases(words)) {
-        const srcIn = Math.max(0, Math.round((ph.startMs / 1000) * fps));
-        const srcOut = Math.max(srcIn + 1, Math.round((ph.endMs / 1000) * fps));
-        candidates.push({
-          matchedAssetId: asset.id,
-          srcInFrame: srcIn,
-          srcOutFrame: srcOut,
-          text: ph.words.map((w) => w.word.text).join(' '),
-        });
-      }
-    } else if (asset.kind === 'video' || asset.kind === 'audio' || asset.kind === 'image') {
-      candidates.push({
-        matchedAssetId: asset.id,
-        srcInFrame: 0,
-        srcOutFrame: Math.max(1, asset.durationInFrames),
-        text: asset.name,
-      });
-    }
-  }
-
-  const segments: ScriptRoughCutPlan['segments'] = [];
-  const unmatchedLines: string[] = [];
-  lines.forEach((line, idx) => {
-    let best: (typeof candidates)[number] | null = null;
-    let bestScore = 0;
-    for (const cand of candidates) {
-      const s = scoreText(line, cand.text);
-      if (s > bestScore) {
-        bestScore = s;
-        best = cand;
-      }
-    }
-    if (best && bestScore >= 0.24) {
-      segments.push({
-        segmentIndex: idx,
-        scriptText: line,
-        ...(best.matchedItemId ? { matchedItemId: best.matchedItemId } : {}),
-        ...(best.matchedAssetId ? { matchedAssetId: best.matchedAssetId } : {}),
-        ...(best.trackId ? { trackId: best.trackId } : {}),
-        srcInFrame: best.srcInFrame,
-        srcOutFrame: best.srcOutFrame,
-        durationInFrames: Math.max(1, best.srcOutFrame - best.srcInFrame),
-        score: Number(bestScore.toFixed(4)),
-        matchedText: best.text,
-      });
-    } else {
-      unmatchedLines.push(line);
-    }
-  });
-
-  return {
-    projectId: project.id,
-    timelineId: timeline.id,
-    targetTrackId,
-    fps,
-    segments,
-    unmatchedLines,
-    totalDurationInFrames: segments.reduce((sum, s) => sum + s.durationInFrames, 0),
-  };
-}
 
 export function TranscriptWorkspace({
   open,
@@ -617,8 +195,7 @@ export function TranscriptWorkspace({
   const phrases = useMemo(() => groupWordsIntoPhrases(transcriptWords), [transcriptWords]);
 
   const refreshEnv = useCallback(async () => {
-    const bridge = getOptionalBridge();
-    const fn = bridge.discoverAsrEnvironment ?? bridge.checkAsrEnvironment;
+    const fn = typeof window !== 'undefined' ? window.zrjdApi?.discoverAsrEnvironment : undefined;
     if (typeof fn === 'function') {
       try {
         const res = await fn(customModelDir ? { customModelDir } : undefined);
@@ -630,7 +207,9 @@ export function TranscriptWorkspace({
     }
     try {
       const cfg = await window.zrjdApi?.getRuntimeConfig?.();
-      const baseDir = cfg?.dataDir ? `${cfg.dataDir}${cfg.dataDir.includes('\\') ? '\\' : '/'}models${cfg.dataDir.includes('\\') ? '\\' : '/'}asr` : '';
+      const baseDir = cfg?.dataDir
+        ? `${cfg.dataDir}${cfg.dataDir.includes('\\') ? '\\' : '/'}models${cfg.dataDir.includes('\\') ? '\\' : '/'}asr`
+        : '';
       const modelDir = customModelDir || baseDir || 'models/asr';
       setEnvStatus({
         ready: false,
@@ -656,9 +235,9 @@ export function TranscriptWorkspace({
 
   useEffect(() => {
     if (!open) return;
-    const bridge = getOptionalBridge();
-    if (typeof bridge.onAsrProgress !== 'function') return;
-    return bridge.onAsrProgress((ev) => {
+    const onAsrProgress = typeof window !== 'undefined' ? window.zrjdApi?.onAsrProgress : undefined;
+    if (typeof onAsrProgress !== 'function') return;
+    return onAsrProgress((ev) => {
       if (activeReqIdRef.current && ev.requestId !== activeReqIdRef.current) return;
       setAsrProgress(Math.max(0, Math.min(100, Math.round(ev.progress))));
       if (ev.currentText) setAsrLiveText(ev.currentText);
@@ -666,7 +245,7 @@ export function TranscriptWorkspace({
   }, [open]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || mode !== 'drawer') return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !asrRunning && !editBusy) {
         e.preventDefault();
@@ -675,7 +254,7 @@ export function TranscriptWorkspace({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, asrRunning, editBusy, onClose]);
+  }, [open, mode, asrRunning, editBusy, onClose]);
 
   const toggleAutoAsr = (checked: boolean) => {
     setAutoAsrOnImport(checked);
@@ -684,8 +263,7 @@ export function TranscriptWorkspace({
     } catch {
       // ignore storage errors
     }
-    const api = window.zrjdApi as unknown as { updateAppSettings?: (p: Record<string, unknown>) => Promise<unknown> };
-    void api?.updateAppSettings?.({ autoAsrOnImport: checked }).catch(() => {});
+    void window.zrjdApi?.updateAppSettings?.({ autoAsrOnImport: checked }).catch(() => {});
   };
 
   const handleOpenModelFolder = async () => {
@@ -699,9 +277,9 @@ export function TranscriptWorkspace({
   };
 
   const handlePickModelFolder = async () => {
-    const bridge = getOptionalBridge();
-    if (typeof bridge.selectAsrModelDir === 'function') {
-      const res = await bridge.selectAsrModelDir();
+    const selectDirFn = typeof window !== 'undefined' ? window.zrjdApi?.selectAsrModelDir : undefined;
+    if (typeof selectDirFn === 'function') {
+      const res = await selectDirFn();
       if (!res?.canceled && res?.dirPath) {
         setCustomModelDir(res.dirPath);
         try {
@@ -734,8 +312,7 @@ export function TranscriptWorkspace({
       setAsrError(tt('请先在时间轴选择一段带声音的视频或音频片段。', 'Please select a video or audio clip first.'));
       return;
     }
-    const bridge = getOptionalBridge();
-    const transcribeFn = bridge.transcribeLocalAsr ?? bridge.asrTranscribe;
+    const transcribeFn = typeof window !== 'undefined' ? window.zrjdApi?.transcribeLocalAsr : undefined;
     if (typeof transcribeFn !== 'function') {
       setAsrError(
         tt(
@@ -797,8 +374,7 @@ export function TranscriptWorkspace({
   const handleCancelAsr = async () => {
     const reqId = activeReqIdRef.current;
     if (!reqId) return;
-    const bridge = getOptionalBridge();
-    const cancelFn = bridge.cancelAsrJob ?? bridge.asrCancel;
+    const cancelFn = typeof window !== 'undefined' ? window.zrjdApi?.cancelAsrJob : undefined;
     if (typeof cancelFn === 'function') {
       await cancelFn(reqId).catch(() => {});
     }
@@ -1038,8 +614,7 @@ export function TranscriptWorkspace({
     setSilenceList([]);
     try {
       const range = timelineFrameToSourceRangeSec(targetItem, fps);
-      const bridge = getOptionalBridge();
-      const detectFn = bridge.detectAudioSilence ?? bridge.detectSilence;
+      const detectFn = typeof window !== 'undefined' ? window.zrjdApi?.detectAudioSilence : undefined;
       let rawSegments: Array<{ startMs: number; endMs: number }>;
 
       if (typeof detectFn === 'function') {
@@ -1087,6 +662,12 @@ export function TranscriptWorkspace({
       setSilenceScanning(false);
     }
   };
+
+  const handleToggleSilenceCandidate = useCallback((id: string) => {
+    setSilenceList((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, checked: !item.checked } : item)),
+    );
+  }, []);
 
   const handleApplySilenceAction = async (actionMode: 'delete' | 'compress-200ms') => {
     if (!targetItem || editBusy) return;
@@ -1249,31 +830,8 @@ export function TranscriptWorkspace({
     .filter((s) => s.checked)
     .reduce((sum, s) => sum + Math.max(0, (s.endMs - s.startMs) / 1000), 0);
 
-  const containerStyle: React.CSSProperties =
-    mode === 'drawer'
-      ? {
-          position: 'fixed',
-          top: 48,
-          right: 12,
-          bottom: 12,
-          width: 'min(540px, 92vw)',
-          zIndex: 100,
-          display: 'flex',
-          flexDirection: 'column',
-        }
-      : {
-          width: 'min(760px, 94vw)',
-        };
-
-  const innerCard = (
-    <div
-      className="zrjd-modal"
-      style={containerStyle}
-      onClick={(e) => e.stopPropagation()}
-      role="dialog"
-      aria-modal={mode === 'modal'}
-      aria-label={tt('文字稿与声音智能工作台', 'Transcript & Audio Workspace')}
-    >
+  const innerContent = (
+    <>
       <div className="zrjd-modal-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <Mic size={16} color="var(--cc-accent, #3b9eff)" />
@@ -1366,664 +924,86 @@ export function TranscriptWorkspace({
 
       <div className="zrjd-modal-body" style={{ flex: 1 }}>
         {tab === 'transcribe' && (
-          <>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-                <span style={{ color: 'var(--text-secondary)' }}>{tt('口播语言：', 'Language:')}</span>
-                <PillSelect
-                  size="sm"
-                  style={{ height: 32, fontSize: 12, width: 'auto' }}
-                  value={language}
-                  disabled={asrRunning}
-                  aria-label={tt('口播语言', 'Language')}
-                  onChange={(val) => setLanguage(val as 'zh' | 'en' | 'auto')}
-                  options={[
-                    { value: 'zh', label: tt('中文为主', 'Chinese') },
-                    { value: 'en', label: tt('英文为主', 'English') },
-                    { value: 'auto', label: tt('自动判断', 'Auto Detect') },
-                  ]}
-                />
-              </label>
-
-              <label
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  fontSize: 12,
-                  color: 'var(--text-secondary)',
-                  cursor: 'pointer',
-                  marginLeft: 'auto',
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={autoAsrOnImport}
-                  onChange={(e) => toggleAutoAsr(e.target.checked)}
-                />
-                <span>{tt('导入新素材后自动离线识别', 'Auto transcribe on import')}</span>
-              </label>
-            </div>
-
-            {/* Model readiness / directory guide */}
-            <div
-              style={{
-                padding: '10px 12px',
-                borderRadius: 8,
-                background: 'var(--bg-elevated)',
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-                fontSize: 12,
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <strong style={{ color: envStatus?.ready ? 'var(--success)' : 'var(--text-primary)' }}>
-                  {envStatus?.ready
-                    ? tt('本机离线语音包已就绪（全程无需联网）', 'Offline voice pack ready (100% local)')
-                    : tt('离线语音模型与程序位置指引', 'Offline Voice Pack Setup')}
-                </strong>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button type="button" className="zrjd-btn zrjd-btn-sm" onClick={() => void handleOpenModelFolder()}>
-                    <FolderOpen size={12} />
-                    {tt('打开模型目录', 'Open Folder')}
-                  </button>
-                  <button type="button" className="zrjd-btn zrjd-btn-sm" onClick={() => void handlePickModelFolder()}>
-                    {tt('指定模型文件夹', 'Choose Folder')}
-                  </button>
-                </div>
-              </div>
-              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                {envStatus?.message ??
-                  tt('正在检查本机离线语音包…', 'Checking local offline voice models…')}
-              </div>
-              {envStatus && envStatus.models.length > 0 && (
-                <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  {tt('当前模型：', 'Detected model: ')}
-                  {envStatus.models[0]!.name} ({formatBytes(envStatus.models[0]!.sizeBytes)})
-                </div>
-              )}
-              <div className="zrjd-exp-path">{customModelDir || envStatus?.modelDir || 'models/asr'}</div>
-            </div>
-
-            {/* Recognition action & progress */}
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-              {asrRunning ? (
-                <button
-                  type="button"
-                  className="zrjd-btn zrjd-btn-danger zrjd-btn-sm"
-                  onClick={() => void handleCancelAsr()}
-                >
-                  {tt('取消识别', 'Cancel')}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
-                  disabled={!targetItem || editBusy}
-                  onClick={() => void handleStartAsr()}
-                >
-                  <Mic size={13} />
-                  {transcriptWords.length > 0
-                    ? tt('重新离线识别语音', 'Re-run Offline Recognition')
-                    : tt('开始离线识别语音', 'Start Offline Recognition')}
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="zrjd-btn zrjd-btn-sm"
-                disabled={!targetItem || transcriptWords.length === 0 || asrRunning || editBusy}
-                onClick={() => void handleGenerateC1Subtitles()}
-              >
-                <Subtitles size={13} />
-                {tt('一键生成 C1 单行字幕（每行 ≤ 22 字）', 'Generate C1 Single-Line Captions (≤22 chars)')}
-              </button>
-            </div>
-
-            {(asrRunning || asrProgress > 0) && (
-              <div className="zrjd-export-progress-card">
-                <div className="zrjd-exp-row">
-                  <span>{asrRunning ? tt('正在本机离线识别口播…', 'Transcribing locally…') : tt('识别完成', 'Completed')}</span>
-                  <strong>{asrProgress}%</strong>
-                </div>
-                <div className="zrjd-progress-track">
-                  <div className="zrjd-progress-fill" style={{ width: `${asrProgress}%` }} />
-                </div>
-                {asrLiveText && (
-                  <div
-                    style={{
-                      fontSize: 11.5,
-                      color: 'var(--text-secondary)',
-                      maxHeight: 80,
-                      overflowY: 'auto',
-                      whiteSpace: 'pre-wrap',
-                    }}
-                  >
-                    {asrLiveText}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {asrError && <div className="zrjd-error-box">{asrError}</div>}
-
-            {transcriptWords.length > 0 && (
-              <div
-                style={{
-                  padding: '10px 12px',
-                  borderRadius: 8,
-                  background: 'var(--bg-elevated)',
-                  border: '1px solid var(--border-subtle)',
-                  maxHeight: 200,
-                  overflowY: 'auto',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 6,
-                }}
-              >
-                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', display: 'flex', justifyContent: 'space-between' }}>
-                  <span>{tt('当前片段识别结果预览', 'Transcript Preview')}</span>
-                  <span>{tt('共 {n} 个词段', '{n} tokens', { n: transcriptWords.length })}</span>
-                </div>
-                {phrases.map((p) => (
-                  <div key={p.id} style={{ fontSize: 12.5, lineHeight: 1.55 }}>
-                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, color: 'var(--text-muted)', marginRight: 8 }}>
-                      {formatMsShort(p.startMs)}
-                    </span>
-                    <span>{p.words.map((w) => w.word.text).join('')}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
+          <TranscribeTab
+            language={language}
+            onLanguageChange={setLanguage}
+            autoAsrOnImport={autoAsrOnImport}
+            onToggleAutoAsr={toggleAutoAsr}
+            envStatus={envStatus}
+            customModelDir={customModelDir}
+            onOpenModelFolder={() => void handleOpenModelFolder()}
+            onPickModelFolder={() => void handlePickModelFolder()}
+            asrRunning={asrRunning}
+            editBusy={editBusy}
+            targetItem={targetItem}
+            transcriptWords={transcriptWords}
+            phrases={phrases}
+            asrProgress={asrProgress}
+            asrLiveText={asrLiveText}
+            asrError={asrError}
+            onStartAsr={() => void handleStartAsr()}
+            onCancelAsr={() => void handleCancelAsr()}
+            onGenerateC1Subtitles={() => void handleGenerateC1Subtitles()}
+          />
         )}
 
         {tab === 'text-edit' && (
-          <>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <div style={{ position: 'relative', flex: 1, minWidth: 180 }}>
-                <Search
-                  size={13}
-                  style={{
-                    position: 'absolute',
-                    left: 10,
-                    top: '50%',
-                    transform: 'translateY(-50%)',
-                    color: 'var(--text-muted)',
-                  }}
-                />
-                <input
-                  type="text"
-                  className="zrjd-input"
-                  style={{ width: '100%', paddingLeft: 28, height: 32, fontSize: 12 }}
-                  placeholder={tt('搜索口播词句（如：嗯、那个、然后…）', 'Search spoken words...')}
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                />
-              </div>
-
-              {searchQuery.trim() && (
-                <button
-                  type="button"
-                  className="zrjd-btn zrjd-btn-sm"
-                  disabled={matchingWordIndices.size === 0}
-                  onClick={() => setSelectedWordIndices(new Set(matchingWordIndices))}
-                >
-                  {tt('全选匹配 ({n})', 'Select Matches ({n})', { n: matchingWordIndices.size })}
-                </button>
-              )}
-
-              <button
-                type="button"
-                className="zrjd-btn zrjd-btn-sm"
-                disabled={selectedWordIndices.size === 0}
-                onClick={() => setSelectedWordIndices(new Set())}
-              >
-                {tt('清空已选', 'Clear')}
-              </button>
-            </div>
-
-            {phrases.length === 0 ? (
-              <div className="zrjd-empty-hint">
-                {tt(
-                  '当前片段还没有文字稿，请先切换到「离线转写与字幕」完成识别。',
-                  'No transcript yet. Run Offline ASR first.',
-                )}
-              </div>
-            ) : (
-              <div
-                style={{
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 8,
-                  maxHeight: 330,
-                  overflowY: 'auto',
-                  padding: 4,
-                }}
-              >
-                {phrases.map((phrase) => {
-                  const allSelected = phrase.words.every((w) => selectedWordIndices.has(w.index));
-                  return (
-                    <div
-                      key={phrase.id}
-                      style={{
-                        padding: '8px 10px',
-                        borderRadius: 8,
-                        background: 'var(--bg-elevated)',
-                        border: '1px solid var(--border-subtle)',
-                        display: 'flex',
-                        gap: 8,
-                        alignItems: 'flex-start',
-                        contentVisibility: 'auto',
-                        containIntrinsicSize: 'auto 46px',
-                      }}
-                    >
-                      <button
-                        type="button"
-                        className="zrjd-icon-btn zrjd-btn-sm"
-                        onClick={() => togglePhrase(phrase)}
-                        title={tt('整句勾选/取消', 'Toggle whole phrase')}
-                      >
-                        {allSelected ? <CheckSquare size={14} color="var(--accent)" /> : <Square size={14} />}
-                      </button>
-                      <button
-                        type="button"
-                        className="zrjd-btn zrjd-btn-sm"
-                        style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5, padding: '2px 6px' }}
-                        onClick={() => {
-                          if (targetItem && onSeekFrame) {
-                            onSeekFrame(
-                              Math.max(0, Math.ceil(sourceMsToTimelineFrame(targetItem, phrase.startMs, fps) - 1e-9)),
-                            );
-                          }
-                        }}
-                        title={tt('跳到画面位置', 'Jump to time')}
-                      >
-                        {formatMsShort(phrase.startMs)}
-                      </button>
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3, flex: 1, lineHeight: 1.7 }}>
-                        {phrase.words.map(({ index, word }) => {
-                          const picked = selectedWordIndices.has(index);
-                          const matched = matchingWordIndices.has(index);
-                          return (
-                            <span
-                              key={`${index}-${word.start}`}
-                              onClick={() => toggleWordIndex(index)}
-                              style={{
-                                cursor: 'pointer',
-                                padding: '1px 4px',
-                                borderRadius: 4,
-                                fontSize: 12.5,
-                                background: picked
-                                  ? 'color-mix(in srgb, var(--danger) 28%, transparent)'
-                                  : matched
-                                    ? 'color-mix(in srgb, var(--accent) 26%, transparent)'
-                                    : 'transparent',
-                                textDecoration: picked ? 'line-through' : 'none',
-                                border: picked
-                                  ? '1px solid color-mix(in srgb, var(--danger) 60%, transparent)'
-                                  : '1px solid transparent',
-                              }}
-                            >
-                              {word.text}
-                            </span>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-              <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                {tt('已勾选 {n} 个词段（删除后轨道自动向前合缝，可按 Ctrl+Z 撤销）', 'Selected {n} token(s) to cut & ripple', {
-                  n: selectedWordIndices.size,
-                })}
-              </span>
-              <button
-                type="button"
-                className="zrjd-btn zrjd-btn-danger zrjd-btn-sm"
-                disabled={selectedWordIndices.size === 0 || !targetItem || editBusy}
-                onClick={() => void handleDeleteSelectedTranscriptRanges()}
-              >
-                <Trash2 size={13} />
-                {tt('从时间轴删掉所选句段', 'Delete Selected from Timeline')}
-              </button>
-            </div>
-          </>
+          <TextEditTab
+            searchQuery={searchQuery}
+            onSearchQueryChange={setSearchQuery}
+            matchingWordIndices={matchingWordIndices}
+            selectedWordIndices={selectedWordIndices}
+            onSelectMatches={() => setSelectedWordIndices(new Set(matchingWordIndices))}
+            onClearSelection={() => setSelectedWordIndices(new Set())}
+            phrases={phrases}
+            onTogglePhrase={togglePhrase}
+            onToggleWordIndex={toggleWordIndex}
+            targetItem={targetItem}
+            fps={fps}
+            editBusy={editBusy}
+            onSeekFrame={onSeekFrame}
+            onDeleteSelected={() => void handleDeleteSelectedTranscriptRanges()}
+          />
         )}
 
         {tab === 'silence' && (
-          <>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
-                gap: 10,
-                padding: '10px 12px',
-                borderRadius: 8,
-                background: 'var(--bg-elevated)',
-                border: '1px solid var(--border-subtle)',
-              }}
-            >
-              <label
-                style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}
-                title={tt('越往右越积极，越往左越保守不误伤轻声', 'Right = more aggressive, Left = safer')}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>{tt('灵敏度（相对人声）', 'Sensitivity')}</span>
-                  <strong>{thresholdDb} dB</strong>
-                </div>
-                <input
-                  type="range"
-                  min={-40}
-                  max={-12}
-                  step={1}
-                  value={thresholdDb}
-                  onChange={(e) => setThresholdDb(Number(e.target.value))}
-                />
-              </label>
-
-              <label
-                style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}
-                title={tt('超过此时长的停顿才会列入清理', 'Only pauses longer than this are listed')}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>{tt('最短静音时长', 'Min Silence')}</span>
-                  <strong>{(minSilenceMs / 1000).toFixed(2)}s</strong>
-                </div>
-                <input
-                  type="range"
-                  min={300}
-                  max={2000}
-                  step={50}
-                  value={minSilenceMs}
-                  onChange={(e) => setMinSilenceMs(Number(e.target.value))}
-                />
-              </label>
-
-              <label
-                style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}
-                title={tt('保护字尾呼吸不生硬切断', 'Keeps natural breath around words')}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span>{tt('两侧保留气口', 'Breathing Pad')}</span>
-                  <strong>{padMs} ms</strong>
-                </div>
-                <input
-                  type="range"
-                  min={50}
-                  max={400}
-                  step={25}
-                  value={padMs}
-                  onChange={(e) => setPadMs(Number(e.target.value))}
-                />
-              </label>
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
-                disabled={!targetItem || silenceScanning || editBusy}
-                onClick={() => void handleScanSilence()}
-              >
-                <Sparkles size={13} />
-                {silenceScanning ? tt('正在扫描静音…', 'Scanning…') : tt('扫描气口与静音', 'Scan Silence Gaps')}
-              </button>
-
-              {silenceList.length > 0 && (
-                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  {tt('共 {n} 处静音，已选可精简 {sec} 秒', '{n} gap(s) found · {sec}s selected', {
-                    n: silenceList.length,
-                    sec: totalCheckedSilenceSec.toFixed(2),
-                  })}
-                </span>
-              )}
-            </div>
-
-            {silenceError && <div className="zrjd-error-box">{silenceError}</div>}
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 240, overflowY: 'auto' }}>
-              {silenceList.length === 0 ? (
-                <div className="zrjd-empty-hint">{tt('暂无静音片段', 'No silence gaps scanned')}</div>
-              ) : (
-                silenceList.map((seg, idx) => (
-                  <label
-                    key={seg.id}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 10,
-                      padding: '6px 10px',
-                      borderRadius: 7,
-                      background: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-subtle)',
-                      cursor: 'pointer',
-                      fontSize: 12,
-                    }}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={seg.checked}
-                      onChange={() =>
-                        setSilenceList((prev) =>
-                          prev.map((item) => (item.id === seg.id ? { ...item, checked: !item.checked } : item)),
-                        )
-                      }
-                    />
-                    <span style={{ color: 'var(--text-muted)', minWidth: 28 }}>#{idx + 1}</span>
-                    <span style={{ fontFamily: 'var(--font-mono)', flex: 1 }}>
-                      {formatMsShort(seg.startMs)} → {formatMsShort(seg.endMs)}
-                    </span>
-                    <span className="zrjd-badge">
-                      {((seg.endMs - seg.startMs) / 1000).toFixed(2)}s
-                    </span>
-                    {onSeekFrame && (
-                      <button
-                        type="button"
-                        className="zrjd-btn zrjd-btn-sm"
-                        onClick={(e) => {
-                          e.preventDefault();
-                          onSeekFrame(seg.timelineStartFrame);
-                        }}
-                      >
-                        {tt('定位', 'Seek')}
-                      </button>
-                    )}
-                  </label>
-                ))
-              )}
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
-              <button
-                type="button"
-                className="zrjd-btn zrjd-btn-sm"
-                disabled={silenceList.every((s) => !s.checked) || editBusy}
-                onClick={() => void handleApplySilenceAction('compress-200ms')}
-              >
-                {tt('压缩气口至 0.2 秒', 'Compress Gaps to 0.2s')}
-              </button>
-              <button
-                type="button"
-                className="zrjd-btn zrjd-btn-danger zrjd-btn-sm"
-                disabled={silenceList.every((s) => !s.checked) || editBusy}
-                onClick={() => void handleApplySilenceAction('delete')}
-              >
-                <Trash2 size={13} />
-                {tt('直接剪掉全部静音', 'Delete All Silence')}
-              </button>
-            </div>
-          </>
+          <SilenceCutTab
+            thresholdDb={thresholdDb}
+            onThresholdDbChange={setThresholdDb}
+            minSilenceMs={minSilenceMs}
+            onMinSilenceMsChange={setMinSilenceMs}
+            padMs={padMs}
+            onPadMsChange={setPadMs}
+            targetItem={targetItem}
+            silenceScanning={silenceScanning}
+            editBusy={editBusy}
+            silenceList={silenceList}
+            totalCheckedSilenceSec={totalCheckedSilenceSec}
+            silenceError={silenceError}
+            onScanSilence={() => void handleScanSilence()}
+            onToggleSilenceCandidate={handleToggleSilenceCandidate}
+            onSeekFrame={onSeekFrame}
+            onApplySilenceAction={(actionMode) => void handleApplySilenceAction(actionMode)}
+          />
         )}
 
         {tab === 'script-cut' && (
-          <>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  {tt('每行输入一句脚本或镜头描述，系统将自动匹配已转写口播或素材文件名', 'Enter one script/shot line per row to match transcripts or media names')}
-                </span>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
-                  <span style={{ color: 'var(--text-secondary)' }}>{tt('目标轨道：', 'Target Track:')}</span>
-                  <PillSelect
-                    size="sm"
-                    style={{ height: 30, fontSize: 12, width: 'auto' }}
-                    value={scriptTargetTrackId}
-                    disabled={scriptBusy}
-                    aria-label={tt('目标轨道', 'Target Track')}
-                    onChange={(val) => {
-                      setScriptTargetTrackId(val);
-                      setScriptPlan(null);
-                    }}
-                    options={trackCandidates.map((tid) => {
-                      const cfg = timeline.tracks[tid];
-                      const locked = cfg?.locked === true;
-                      return {
-                        value: tid,
-                        label: `${tid}${cfg?.name && cfg.name !== tid ? ` (${cfg.name})` : ''}${
-                          locked ? ` [${tt('已锁定', 'Locked')}]` : ''
-                        }`,
-                      };
-                    })}
-                  />
-                </label>
-              </div>
-
-              <textarea
-                className="zrjd-textarea"
-                rows={5}
-                placeholder={tt(
-                  '第一句：介绍背景与核心问题\n第二句：展示具体实验数据对比\n第三句：总结结论与下一步行动',
-                  'Line 1: Introduce context and core problem\nLine 2: Show experiment comparison data\nLine 3: Summarize conclusions',
-                )}
-                value={scriptText}
-                disabled={scriptBusy}
-                onChange={(e) => setScriptText(e.target.value)}
-              />
-
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
-                  disabled={!scriptText.trim() || scriptBusy}
-                  onClick={() => void handlePreviewScriptRoughCut()}
-                >
-                  <Sparkles size={13} />
-                  {scriptBusy ? tt('正在匹配脚本…', 'Matching script…') : tt('生成粗剪匹配方案', 'Preview Rough Cut Plan')}
-                </button>
-                {scriptPlan && (
-                  <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                    {tt('命中 {m} 段 · 未匹配 {u} 行 · 总时长 {sec}s', 'Matched {m} · Unmatched {u} · Total {sec}s', {
-                      m: scriptPlan.segments.length,
-                      u: scriptPlan.unmatchedLines.length,
-                      sec: (scriptPlan.totalDurationInFrames / Math.max(1, scriptPlan.fps)).toFixed(1),
-                    })}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {scriptError && <div className="zrjd-error-box">{scriptError}</div>}
-
-            {scriptPlan && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {scriptPlan.segments.length > 0 && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 6,
-                      maxHeight: 210,
-                      overflowY: 'auto',
-                      padding: 4,
-                    }}
-                  >
-                    {scriptPlan.segments.map((seg) => (
-                      <div
-                        key={`${seg.segmentIndex}-${seg.matchedItemId ?? seg.matchedAssetId ?? 'seg'}`}
-                        style={{
-                          padding: '7px 10px',
-                          borderRadius: 7,
-                          background: 'var(--bg-elevated)',
-                          border: '1px solid var(--border-subtle)',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: 3,
-                          fontSize: 12,
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                          <strong>
-                            #{seg.segmentIndex + 1} {seg.scriptText}
-                          </strong>
-                          <span className="zrjd-badge">
-                            {Math.round(seg.score * 100)}% · {(seg.durationInFrames / Math.max(1, scriptPlan.fps)).toFixed(1)}s
-                          </span>
-                        </div>
-                        <div style={{ fontSize: 11, color: 'var(--text-secondary)', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {tt('匹配内容：', 'Matched: ')}{seg.matchedText ?? seg.matchedAssetId ?? seg.matchedItemId}
-                          </span>
-                          <span style={{ fontFamily: 'var(--font-mono)', whiteSpace: 'nowrap' }}>
-                            [{seg.srcInFrame} → {seg.srcOutFrame}]
-                          </span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {scriptPlan.unmatchedLines.length > 0 && (
-                  <div
-                    style={{
-                      padding: '8px 10px',
-                      borderRadius: 7,
-                      background: 'color-mix(in srgb, var(--warn, #f59e0b) 12%, transparent)',
-                      border: '1px solid color-mix(in srgb, var(--warn, #f59e0b) 40%, transparent)',
-                      fontSize: 11.5,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 4,
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
-                      <AlertTriangle size={13} />
-                      <span>{tt('以下脚本行未匹配到合适素材（已跳过）：', 'Unmatched script lines (skipped):')}</span>
-                    </div>
-                    {scriptPlan.unmatchedLines.map((line, idx) => (
-                      <div key={idx} style={{ color: 'var(--text-secondary)', paddingLeft: 19 }}>
-                        • {line}
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-                  <button
-                    type="button"
-                    className="zrjd-btn zrjd-btn-primary zrjd-btn-sm"
-                    disabled={
-                      scriptPlan.segments.length === 0 ||
-                      scriptBusy ||
-                      timeline.tracks[scriptPlan.targetTrackId]?.locked === true
-                    }
-                    onClick={() => void handleApplyScriptRoughCutAction()}
-                  >
-                    <Scissors size={13} />
-                    {tt('应用脚本粗剪到轨道 {track}', 'Apply Rough Cut to {track}', {
-                      track: scriptPlan.targetTrackId,
-                    })}
-                  </button>
-                </div>
-              </div>
-            )}
-          </>
+          <ScriptCutTab
+            timeline={timeline}
+            trackCandidates={trackCandidates}
+            scriptTargetTrackId={scriptTargetTrackId}
+            onScriptTargetTrackIdChange={(val) => {
+              setScriptTargetTrackId(val);
+              setScriptPlan(null);
+            }}
+            scriptText={scriptText}
+            onScriptTextChange={setScriptText}
+            scriptBusy={scriptBusy}
+            scriptPlan={scriptPlan}
+            scriptError={scriptError}
+            onPreviewScriptRoughCut={() => void handlePreviewScriptRoughCut()}
+            onApplyScriptRoughCut={() => void handleApplyScriptRoughCutAction()}
+          />
         )}
       </div>
 
@@ -2037,21 +1017,43 @@ export function TranscriptWorkspace({
           {tt('关闭', 'Close')}
         </button>
       </div>
-    </div>
+    </>
   );
 
   if (mode === 'drawer') {
-    return innerCard;
+    return (
+      <div
+        className="zrjd-modal"
+        style={{
+          position: 'fixed',
+          top: 48,
+          right: 12,
+          bottom: 12,
+          width: 'min(540px, 92vw)',
+          zIndex: 100,
+          display: 'flex',
+          flexDirection: 'column',
+        }}
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal={false}
+        aria-label={tt('文字稿与声音智能工作台', 'Transcript & Audio Workspace')}
+      >
+        {innerContent}
+      </div>
+    );
   }
 
   return (
-    <div
-      className="zrjd-modal-backdrop"
-      onClick={() => {
-        if (!asrRunning && !editBusy) onClose();
-      }}
+    <ModalShell
+      open={open}
+      ariaLabel={tt('文字稿与声音智能工作台', 'Transcript & Audio Workspace')}
+      onClose={onClose}
+      closeOnBackdrop={!asrRunning && !editBusy}
+      escapeDisabled={asrRunning || editBusy}
+      modalStyle={{ width: 'min(760px, 94vw)' }}
     >
-      {innerCard}
-    </div>
+      {innerContent}
+    </ModalShell>
   );
 }

@@ -20,10 +20,12 @@ import {
   type SurfaceCanvas,
 } from './canvasBackend';
 import {
-  computeCaptionOverlayBounds,
-  describeCaptionOverlayCacheState,
-  isCaptionOverlayPerFrameAnimated,
+  prepareCaptionOverlayLayout,
+  prepareCaptionOverlayState,
   renderCaptionsOverlayToContext,
+  renderPreparedCaptionOverlayToContext,
+  type PreparedCaptionOverlayLayout,
+  type PreparedCaptionOverlayState,
 } from './captions';
 import {
   getExplainerHoldRange,
@@ -159,13 +161,24 @@ function effectiveFrameKeyForLayer(layer: PlannedLayer, defaultFps: number): num
   if (layer.kind === 'solid') {
     const shape = resolveVectorShape(layer.props);
     if (!shape) return 0; // paper backgrounds are static
-    if (shape.drawDurationSec <= 0) return 0;
+    if (shape.drawDurationSec <= 0) {
+      if (shape.wipeEntranceFrames > 0) {
+        return layer.quantizedLocalFrame >= shape.wipeEntranceFrames ? -1 : layer.quantizedLocalFrame;
+      }
+      return 0;
+    }
     const settle = Math.ceil((shape.drawStartSec + Math.max(0.05, shape.drawDurationSec)) * layerFps);
     return layer.quantizedLocalFrame >= settle ? -1 : layer.quantizedLocalFrame;
   }
   if (layer.kind === 'shape') {
     const shape = resolveVectorShape(layer.props);
-    if (!shape || shape.drawDurationSec <= 0) return 0;
+    if (!shape) return 0;
+    if (shape.drawDurationSec <= 0) {
+      if (shape.wipeEntranceFrames > 0) {
+        return layer.quantizedLocalFrame >= shape.wipeEntranceFrames ? -1 : layer.quantizedLocalFrame;
+      }
+      return 0;
+    }
     const settle = Math.ceil((shape.drawStartSec + Math.max(0.05, shape.drawDurationSec)) * layerFps);
     return layer.quantizedLocalFrame >= settle ? -1 : layer.quantizedLocalFrame;
   }
@@ -322,17 +335,18 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
     layer: PlannedLayer | PlannedCaptionOverlay | PlannedWatermark,
     width: number,
     height: number,
+    preparedCaptionState?: PreparedCaptionOverlayState,
   ): { key: string; isAnimated: boolean } {
     if (isPlannedWatermark(layer)) {
       const hash = stableHashString(canonicalStringify(layer));
       return { key: `wm:${width}x${height}:0:${hash}`, isAnimated: false };
     }
     if (isPlannedCaptionOverlay(layer)) {
-      const state = describeCaptionOverlayCacheState(layer);
-      const hash = stableHashString(canonicalStringify(state));
+      const captionState = preparedCaptionState ?? prepareCaptionOverlayState(layer);
+      const hash = stableHashString(canonicalStringify(captionState.cacheState));
       return {
         key: `cap:${width}x${height}:${hash}`,
-        isAnimated: isCaptionOverlayPerFrameAnimated(layer),
+        isAnimated: captionState.isAnimated,
       };
     }
     const offloadedText = canOffloadTextMotionToGpu(layer);
@@ -411,7 +425,10 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
       !isPlannedCaptionOverlay(layer) &&
       canOffloadTextMotionToGpu(layer);
 
-    const { key: cacheKey, isAnimated } = this.describeCacheKey(layer, w, h);
+    const captionState = isPlannedCaptionOverlay(layer)
+      ? prepareCaptionOverlayState(layer)
+      : undefined;
+    const { key: cacheKey, isAnimated } = this.describeCacheKey(layer, w, h, captionState);
     if (!isAnimated) {
       const cached = this.getCached(cacheKey);
       if (cached) {
@@ -432,8 +449,16 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
       height: h,
     };
     let inlineCaptionOverlay: PlannedCaptionOverlay | null = null;
+    let preparedCaptionLayout: PreparedCaptionOverlayLayout | null = null;
     if (isPlannedCaptionOverlay(layer)) {
-      cropBounds = computeCaptionOverlayBounds(layer, w, h, this.fonts);
+      preparedCaptionLayout = prepareCaptionOverlayLayout(
+        layer,
+        w,
+        h,
+        this.fonts,
+        captionState?.blocks,
+      );
+      cropBounds = preparedCaptionLayout.bounds;
     } else if (!isPlannedWatermark(layer)) {
       if (layer.kind === 'text') {
         cropBounds = computeTextLayerBounds(
@@ -452,7 +477,8 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
           captions,
           activePages: [],
         };
-        cropBounds = computeCaptionOverlayBounds(inlineCaptionOverlay, w, h, this.fonts);
+        preparedCaptionLayout = prepareCaptionOverlayLayout(inlineCaptionOverlay, w, h, this.fonts);
+        cropBounds = preparedCaptionLayout.bounds;
       }
     }
 
@@ -492,7 +518,11 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
       if (isPlannedWatermark(layer)) {
         renderWatermarkToContext(ctx, layer, w, h, this.fonts);
       } else if (isPlannedCaptionOverlay(layer)) {
-        renderCaptionsOverlayToContext(ctx, layer, w, h, this.fonts);
+        if (preparedCaptionLayout) {
+          renderPreparedCaptionOverlayToContext(ctx, preparedCaptionLayout, h);
+        } else {
+          renderCaptionsOverlayToContext(ctx, layer, w, h, this.fonts);
+        }
       } else {
         if (layer.kind === 'solid') {
           const shape = resolveVectorShape(layer.props);
@@ -548,7 +578,11 @@ export class DefaultLayerTextureProvider implements ILayerTextureProvider {
             ctx.restore();
           }
         } else if (inlineCaptionOverlay) {
-          renderCaptionsOverlayToContext(ctx, inlineCaptionOverlay, w, h, this.fonts);
+          if (preparedCaptionLayout) {
+            renderPreparedCaptionOverlayToContext(ctx, preparedCaptionLayout, h);
+          } else {
+            renderCaptionsOverlayToContext(ctx, inlineCaptionOverlay, w, h, this.fonts);
+          }
         }
       }
     } finally {

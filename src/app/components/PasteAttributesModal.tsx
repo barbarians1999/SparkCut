@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { CheckSquare, Square, X } from 'lucide-react';
 import type { PasteAttributesMask } from '../../core/contracts';
 import { useT } from '../i18n/locale';
+import { ModalShell } from './ui/ModalShell';
 
 export interface PasteAttributesModalProps {
   open: boolean;
@@ -117,19 +118,6 @@ export function PasteAttributesModal({
     setSubmitting(false);
   }, [open, availableMask]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   const selectedCount = ATTRIBUTE_OPTIONS.filter((opt) => Boolean(mask[opt.key])).length;
@@ -162,19 +150,14 @@ export function PasteAttributesModal({
   };
 
   return (
-    <div
-      className="zrjd-modal-backdrop"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !submitting) onClose();
-      }}
+    <ModalShell
+      open={open}
+      ariaLabel={tt('选择性粘贴属性', 'Paste Attributes')}
+      onClose={onClose}
+      closeOnBackdrop={!submitting}
+      escapeDisabled={submitting}
+      modalDataProps={{ 'data-paste-attributes-modal': 'true' }}
     >
-      <div
-        className="zrjd-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={tt('选择性粘贴属性', 'Paste Attributes')}
-        data-paste-attributes-modal="true"
-      >
         <div className="zrjd-modal-header">
           <h3>{tt('选择性粘贴属性', 'Paste Attributes')}</h3>
           <button
@@ -276,7 +259,6 @@ export function PasteAttributesModal({
               : tt('应用粘贴 ({n})', 'Apply ({n})', { n: selectedCount })}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

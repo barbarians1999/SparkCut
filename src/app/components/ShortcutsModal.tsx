@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Keyboard, RotateCcw, Search, X } from 'lucide-react';
 import { useT } from '../i18n/locale';
 import { PillSelect } from './ui/PillSelect';
+import { ModalShell } from './ui/ModalShell';
 import { SegmentedTabsContainer } from './ui/SegmentedTabs';
 import {
   SHORTCUT_ACTIONS,
@@ -73,19 +74,8 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
   useEffect(() => {
     if (!open) {
       setRecordingId(null);
-      return;
     }
-    if (recordingId) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, recordingId, onClose]);
+  }, [open]);
 
   useEffect(() => {
     if (!open || !recordingId) return;
@@ -151,18 +141,14 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
   };
 
   return (
-    <div
-      className="zrjd-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={tt('快捷键设置', 'Keyboard Shortcuts')}
-      onClick={onClose}
+    <ModalShell
+      open={open}
+      ariaLabel={tt('快捷键设置', 'Keyboard Shortcuts')}
+      onClose={onClose}
+      escapeDisabled={Boolean(recordingId)}
+      modalClassName="zrjd-modal-lg"
+      modalStyle={{ width: 'min(740px, 94vw)' }}
     >
-      <div
-        className="zrjd-modal zrjd-modal-lg"
-        style={{ width: 'min(740px, 94vw)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="zrjd-modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Keyboard size={16} />
@@ -475,7 +461,6 @@ export function ShortcutsModal({ open, onClose }: ShortcutsModalProps) {
             {tt('完成', 'Done')}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

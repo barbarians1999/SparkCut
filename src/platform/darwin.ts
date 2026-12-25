@@ -1,7 +1,7 @@
-import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileText } from './processUtils';
 import type {
   HwAudioEncodeCodec,
   HwDecodeMethod,
@@ -10,27 +10,6 @@ import type {
   PlatformAdapter,
   WindowChromeConfig,
 } from './types';
-
-function execFileText(
-  bin: string,
-  args: string[],
-  timeoutMs = 10_000,
-): Promise<{ ok: boolean; stdout: string; stderr: string }> {
-  return new Promise((resolve) => {
-    execFile(
-      bin,
-      args,
-      { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        resolve({
-          ok: !err,
-          stdout: String(stdout ?? ''),
-          stderr: String(stderr ?? ''),
-        });
-      },
-    );
-  });
-}
 
 function resolveDarwinBinary(envKey: string, binName: string): string {
   const override = process.env[envKey]?.trim();
@@ -174,7 +153,14 @@ export const darwinAdapter: PlatformAdapter = {
   },
 
   getFontSearchDirs(): string[] {
+    const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
     return [
+      ...(resourcesPath
+        ? [
+            path.posix.join(resourcesPath, 'assets', 'fonts'),
+            path.posix.join(resourcesPath, 'public', 'fonts'),
+          ]
+        : []),
       path.posix.resolve(process.cwd(), 'assets', 'fonts'),
       path.posix.resolve(process.cwd(), 'public', 'fonts'),
       '/System/Library/Fonts',

@@ -545,6 +545,8 @@ export type TextEntrance =
   | 'slide-down'
   | 'slide-left'
   | 'slide-right'
+  | 'whip-left'
+  | 'whip-right'
   | 'scale'
   | 'typewriter'
   | 'wipe'
@@ -552,6 +554,7 @@ export type TextEntrance =
   | 'spring'
   | 'tracking';
 
+export type TextWritingMode = 'horizontal' | 'vertical-rl';
 export type TextAnchor = 'center' | 'top-left' | 'middle-left';
 export type AccentBarPosition = 'none' | 'left' | 'top';
 export type TextUnderlineMode = 'none' | 'per-line-baseline';

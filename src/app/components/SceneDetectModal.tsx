@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Bookmark, CheckSquare, Film, Scissors, Sparkles, Square, X } from 'lucide-react';
 import type { ProjectDoc, TimelineDoc, TimelineItem } from '../../core/types';
 import { useT } from '../i18n/locale';
+import { sourceMsToTimelineFrame } from '../utils/timelineMath';
 import { PillSelect } from './ui/PillSelect';
+import { ModalShell } from './ui/ModalShell';
 
 export interface SceneDetectModalProps {
   open: boolean;
@@ -24,19 +26,6 @@ interface DetectedCutPreview {
   checked: boolean;
 }
 
-interface OptionalSceneBridge {
-  detectVideoScenes?: (opts: Record<string, unknown>) => Promise<{
-    cutsMs?: number[];
-    cutsFrames?: number[];
-    cuts?: Array<{ timeMs: number; frame?: number; score?: number; kind?: 'cut' | 'transition' }>;
-  }>;
-  detectScenes?: (opts: Record<string, unknown>) => Promise<{
-    cutsMs?: number[];
-    cutsFrames?: number[];
-    cuts?: Array<{ timeMs: number; frame?: number; score?: number; kind?: 'cut' | 'transition' }>;
-  }>;
-}
-
 const SENSITIVITY_PRESETS = [
   { id: 'few', zh: '较少切点', en: 'Fewer Cuts', threshold: 0.45 },
   { id: 'normal', zh: '标准推荐', en: 'Balanced', threshold: 0.3 },
@@ -50,17 +39,6 @@ function formatTimelineTime(frame: number, fps: number): string {
   const secs = Math.floor(totalSec % 60);
   const remFrames = Math.round(frame % safeFps);
   return `${mins}:${String(secs).padStart(2, '0')}.${String(remFrames).padStart(2, '0')}`;
-}
-
-function sourceMsToTimelineFrame(item: TimelineItem, sourceMs: number, fps: number): number {
-  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
-  const rate =
-    Number.isFinite(item.playbackRate) && (item.playbackRate ?? 1) > 0
-      ? (item.playbackRate ?? 1)
-      : 1;
-  const srcIn = item.srcInFrame ?? 0;
-  const sourceFrame = (sourceMs / 1000) * safeFps;
-  return item.startFrame + Math.round((sourceFrame - srcIn) / rate);
 }
 
 function itemSourceRangeSec(item: TimelineItem, fps: number): { startSec: number; endSec: number } {
@@ -238,18 +216,6 @@ export function SceneDetectModal({
   }, [open, selectedItem, pickedItemId, timeline.items, timeline.interaction?.mainTrackId, videoItems]);
 
   useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !scanning && !applying) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, scanning, applying, onClose]);
-
-  useEffect(() => {
     return () => {
       abortRef.current?.abort();
     };
@@ -271,8 +237,7 @@ export function SceneDetectModal({
 
     try {
       const range = itemSourceRangeSec(targetItem, fps);
-      const bridge = (window.zrjdApi ?? {}) as unknown as OptionalSceneBridge;
-      const detectFn = bridge.detectVideoScenes ?? bridge.detectScenes;
+      const detectFn = window.zrjdApi?.detectVideoScenes;
 
       let rawCuts: Array<{ timeMs: number; score: number; kind: 'cut' | 'transition' }>;
       if (typeof detectFn === 'function') {
@@ -314,7 +279,7 @@ export function SceneDetectModal({
       const mapped: DetectedCutPreview[] = [];
 
       for (const c of rawCuts) {
-        const tlFrame = sourceMsToTimelineFrame(targetItem, c.timeMs, fps);
+        const tlFrame = Math.round(sourceMsToTimelineFrame(targetItem, c.timeMs, fps));
         if (tlFrame <= clipStart + 1 || tlFrame >= clipEnd - 1) continue;
         if (seenFrames.has(tlFrame)) continue;
         seenFrames.add(tlFrame);
@@ -443,19 +408,14 @@ export function SceneDetectModal({
   const allChecked = cuts.length > 0 && selectedCuts.length === cuts.length;
 
   return (
-    <div
-      className="zrjd-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={tt('智能检测镜头切点', 'Scene Cut Detection')}
-      onClick={() => {
-        if (!scanning && !applying) onClose();
-      }}
+    <ModalShell
+      open={open}
+      ariaLabel={tt('智能检测镜头切点', 'Scene Cut Detection')}
+      onClose={onClose}
+      closeOnBackdrop={!scanning && !applying}
+      escapeDisabled={scanning || applying}
+      modalClassName="zrjd-modal-lg"
     >
-      <div
-        className="zrjd-modal zrjd-modal-lg"
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="zrjd-modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Film size={16} color="var(--cc-accent, #3b9eff)" />
@@ -701,7 +661,6 @@ export function SceneDetectModal({
             {tt('在切点自动切分片段', 'Split Clip at Cuts')}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }

@@ -12,6 +12,7 @@ import {
 import { useT } from '../i18n/locale';
 import { formatFontWeightShort } from '../utils/fontWeight';
 import { SegmentedTabsContainer } from './ui/SegmentedTabs';
+import { ModalShell } from './ui/ModalShell';
 
 export interface FontSelectionResult {
   fontFamily: string;
@@ -844,37 +845,19 @@ export function FontPickerModal({
     closeOnSelect: true,
   });
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   const previewSample =
     sampleText?.trim() || tt('星火剪 · 视频字幕字体效果 Aa Bb 123', 'SparkCut · Font Sample Aa Bb 123');
 
   return (
-    <div
-      className="zrjd-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={tt('选择字体', 'Choose Font')}
-      onClick={onClose}
+    <ModalShell
+      open={open}
+      ariaLabel={tt('选择字体', 'Choose Font')}
+      onClose={onClose}
+      modalClassName="zrjd-modal-lg"
+      modalStyle={{ width: 'min(760px, 94vw)' }}
     >
-      <div
-        className="zrjd-modal zrjd-modal-lg"
-        style={{ width: 'min(760px, 94vw)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
         <div className="zrjd-modal-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Type size={16} />
@@ -1116,8 +1099,7 @@ export function FontPickerModal({
             {tt('关闭', 'Close')}
           </button>
         </div>
-      </div>
-    </div>
+    </ModalShell>
   );
 }
 

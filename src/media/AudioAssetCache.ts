@@ -4,6 +4,12 @@ import { existsSync } from 'node:fs';
 import { mkdir, open, readdir, rename, stat, unlink, utimes } from 'node:fs/promises';
 import path from 'node:path';
 import { getPlatformAdapter, probeHwPolicy } from '../platform/index';
+import {
+  createAbortError,
+  isOrphanTempFilename,
+  killProcessTree,
+  unlinkWithRetry,
+} from '../platform/processUtils';
 import { probeMedia } from './ffprobe';
 
 export const AUDIO_CACHE_SAMPLE_RATE = 48_000;
@@ -17,6 +23,7 @@ export const DEFAULT_MAX_WHOLESALE_PCM_BYTES = 512 * 1024 * 1024; // 512 MB
 export const DEFAULT_AUDIO_CACHE_MAX_DISK_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
 const PLAYBACK_RESUME_DELAY_MS = 600;
 const TOUCH_THROTTLE_MS = 60_000;
+const MAX_TOUCH_ENTRIES = 1024;
 const MAX_LAZY_WINDOW_DURATION_SEC = 120;
 
 export interface AudioAssetCacheOptions {
@@ -74,20 +81,6 @@ interface ActiveExtractionState {
   killTimer: ReturnType<typeof setTimeout> | null;
 }
 
-function createAbortError(message = 'Aborted'): Error {
-  const err = new Error(message);
-  err.name = 'AbortError';
-  return err;
-}
-
-function isTmpFilename(name: string): boolean {
-  return (
-    name.startsWith('.tmp-') ||
-    /\.tmp(?:-[^.]+)?\.[^.]+$/i.test(name) ||
-    /\.tmp(?:-.*)?$/i.test(name)
-  );
-}
-
 export function computeAudioCacheKey(
   normalizedSrcPath: string,
   size: number,
@@ -96,36 +89,6 @@ export function computeAudioCacheKey(
   return createHash('sha1')
     .update(`${normalizedSrcPath}|${size}|${mtimeMs}|sr=${AUDIO_CACHE_SAMPLE_RATE}|ch=${AUDIO_CACHE_CHANNELS}|fmt=s16le`)
     .digest('hex');
-}
-
-async function unlinkWithRetry(filePath: string): Promise<void> {
-  const delays = [0, 25, 75, 150];
-  for (let i = 0; i < delays.length; i += 1) {
-    if (delays[i]! > 0) {
-      await new Promise((r) => setTimeout(r, delays[i]!));
-    }
-    try {
-      await unlink(filePath);
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code === 'ENOENT') return;
-      if (i === delays.length - 1) return;
-    }
-  }
-}
-
-function killProcessTree(proc: ChildProcess | null): void {
-  if (!proc || proc.killed) return;
-  try {
-    proc.kill('SIGTERM');
-  } catch {
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
-  }
 }
 
 export class AudioAssetCache {
@@ -465,10 +428,19 @@ export class AudioAssetCache {
     const nowMs = Date.now();
     const prev = this.lastTouchMs.get(cachePath) ?? 0;
     if (nowMs - prev < TOUCH_THROTTLE_MS) return;
-    if (this.lastTouchMs.size >= 1024) {
-      const oldest = this.lastTouchMs.keys().next().value;
-      if (oldest !== undefined) this.lastTouchMs.delete(oldest);
+    if (this.lastTouchMs.size >= MAX_TOUCH_ENTRIES) {
+      for (const [key, ts] of this.lastTouchMs.entries()) {
+        if (nowMs - ts >= TOUCH_THROTTLE_MS) {
+          this.lastTouchMs.delete(key);
+        }
+      }
+      while (this.lastTouchMs.size >= MAX_TOUCH_ENTRIES) {
+        const oldest = this.lastTouchMs.keys().next().value;
+        if (oldest === undefined) break;
+        this.lastTouchMs.delete(oldest);
+      }
     }
+    this.lastTouchMs.delete(cachePath);
     this.lastTouchMs.set(cachePath, nowMs);
     const nowDate = new Date(nowMs);
     void utimes(cachePath, nowDate, nowDate).catch(() => {});
@@ -713,7 +685,7 @@ export class AudioAssetCache {
         path: fullPath,
         bytes: info.size,
         lastAccessMs: Math.max(info.atimeMs, info.mtimeMs),
-        isTmp: isTmpFilename(name),
+        isTmp: isOrphanTempFilename(name),
       });
     }
     return results;
@@ -790,6 +762,7 @@ export class AudioAssetCache {
     const tryDelete = async (filePath: string, bytes: number) => {
       try {
         await unlink(filePath);
+        this.lastTouchMs.delete(filePath);
         removed += 1;
         freedBytes += bytes;
       } catch {
@@ -818,6 +791,7 @@ export class AudioAssetCache {
           await tryDelete(f.path, f.bytes);
         }
       }
+      this.lastTouchMs.clear();
       return { removed, freedBytes };
     }
 
@@ -888,5 +862,7 @@ export class AudioAssetCache {
       killProcessTree(proc);
     }
     this.activeLazyProcs.clear();
+    this.lastTouchMs.clear();
+    this.skippedMetaKeys.clear();
   }
 }

@@ -12,13 +12,12 @@ import type {
   ClipEffectValue,
   MediaAsset,
   ProjectDoc,
-  TimelineDoc,
   TimelineItem,
   TimelineLinkGroup,
   TrackId,
+  TransitionDirection,
   ZoomShape,
 } from '../core/types';
-import { findActiveCueIndex } from './utils/subtitleListUtils';
 import {
   clampRestoredPlayheadFrame,
   clearProjectPlayheadState,
@@ -39,6 +38,7 @@ import { ProjectDashboard } from './components/ProjectDashboard';
 import type { SettingsTab } from './components/SettingsModal';
 import { TimelinePanel } from './components/TimelinePanel';
 import { TopBar } from './components/TopBar';
+import { hasOpenModal } from './components/ui/ModalShell';
 import { WindowCloseConfirmDialog } from './components/WindowCloseConfirmDialog';
 import { computeShuttleFrameStride, quantizeShuttleFrame } from './renderer/PreviewPrefetchController';
 
@@ -79,6 +79,13 @@ import {
 import type { DragCollisionMode } from '../core/types';
 import { hasExplicitLocalePref, setLocale, useT } from './i18n/locale';
 import { isPlaybackBusy, subscribePlaybackActivity } from './renderer/playbackActivity';
+import {
+  getPlayheadFrame,
+  resetPlayheadStore,
+  setHoverPlayheadFrame,
+  setPlayheadFrame,
+  subscribePlayhead,
+} from './renderer/playheadStore';
 import { isEditableTarget, matchShortcutEvent, setCustomKeymap, setShortcutPreset, useShortcuts } from './shortcuts';
 import { hasExplicitSkinPref, setSkinFamily, setSkinModePref, useSkin } from './theme/skins';
 import type {
@@ -96,6 +103,53 @@ interface ExtendedFxClipboard extends ClipFxClipboard {
   mask?: TimelineItem['mask'];
   volume?: number;
   keyframes?: TimelineItem['keyframes'];
+}
+
+interface AppModalOpenFlags {
+  showExport: boolean;
+  showShortcuts: boolean;
+  showVersions: boolean;
+  showMcpGuide: boolean;
+  showSettings: boolean;
+  showTranscriptWorkspace: boolean;
+  showSceneDetect: boolean;
+  hasPasteAttrsModal: boolean;
+}
+
+function checkAnyModalOpen(
+  flags: AppModalOpenFlags,
+  includeInlineTextEditor = false,
+): boolean {
+  if (
+    flags.showExport ||
+    flags.showShortcuts ||
+    flags.showVersions ||
+    flags.showMcpGuide ||
+    flags.showSettings ||
+    flags.showTranscriptWorkspace ||
+    flags.showSceneDetect ||
+    flags.hasPasteAttrsModal ||
+    hasOpenModal()
+  ) {
+    return true;
+  }
+  if (typeof document === 'undefined') return false;
+  if (includeInlineTextEditor && document.querySelector('[data-inline-text-editor="true"]')) {
+    return true;
+  }
+  return false;
+}
+
+function isSameProjectLockStatus(a: ProjectLockStatus, b: ProjectLockStatus): boolean {
+  if (a.locked !== b.locked || a.alive !== b.alive) return false;
+  if (a.lock === b.lock) return true;
+  if (!a.lock || !b.lock) return false;
+  return (
+    a.lock.owner === b.lock.owner &&
+    a.lock.sessionId === b.lock.sessionId &&
+    a.lock.pid === b.lock.pid &&
+    a.lock.acquiredAt === b.lock.acquiredAt
+  );
 }
 
 function buildClonedAddPayload(
@@ -248,9 +302,13 @@ export function App() {
 
   const [activeProject, setActiveProject] = useState<ProjectDoc | null>(null);
   const [activeTimelineId, setActiveTimelineId] = useState<string>('main');
-  const [playheadFrame, setPlayheadFrame] = useState(0);
-  const playheadFrameRef = useRef(0);
-  playheadFrameRef.current = playheadFrame;
+  const playheadFrameRef = useRef(getPlayheadFrame());
+  useEffect(() => {
+    playheadFrameRef.current = getPlayheadFrame();
+    return subscribePlayhead(() => {
+      playheadFrameRef.current = getPlayheadFrame();
+    });
+  }, []);
   const [libraryTab, setLibraryTab] = useState<LibraryTab>('media');
   const [seekEvent, setSeekEvent] = useState<{ frame: number; seq: number; audioSynced?: boolean } | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -328,7 +386,6 @@ export function App() {
   const [markerNoteTriggerSeq, setMarkerNoteTriggerSeq] = useState(0);
   const [clipboardCount, setClipboardCount] = useState(0);
   const [hasFxClipboard, setHasFxClipboard] = useState(false);
-  const [hoverPreviewFrame, setHoverPreviewFrame] = useState<number | null>(null);
   const [cropModeActive, setCropModeActive] = useState(false);
   const [pasteAttrsModalState, setPasteAttrsModalState] = useState<{ targetItemIds: string[] } | null>(null);
   const [watchRules, setWatchRules] = useState<DirectoryWatchRule[]>([]);
@@ -446,16 +503,16 @@ export function App() {
     if (!isNarrowViewport || !inspectorDrawerOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      const modalOpen =
-        showExport ||
-        showShortcuts ||
-        showVersions ||
-        showMcpGuide ||
-        showSettings ||
-        showTranscriptWorkspace ||
-        showSceneDetect ||
-        pasteAttrsModalState !== null ||
-        Boolean(document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]'));
+      const modalOpen = checkAnyModalOpen({
+        showExport,
+        showShortcuts,
+        showVersions,
+        showMcpGuide,
+        showSettings,
+        showTranscriptWorkspace,
+        showSceneDetect,
+        hasPasteAttrsModal: pasteAttrsModalState !== null,
+      });
       if (modalOpen) return;
       e.preventDefault();
       e.stopPropagation();
@@ -527,28 +584,32 @@ export function App() {
         clearTimeout(playheadPersistTimerRef.current);
         playheadPersistTimerRef.current = null;
       }
-      persistCurrentPlayhead(pid, tid, playheadFrame);
-      return;
+      persistCurrentPlayhead(pid, tid, getPlayheadFrame());
+      const unsub = subscribePlayhead(() => {
+        if (playheadPersistTimerRef.current !== null) return;
+        playheadPersistTimerRef.current = setTimeout(() => {
+          playheadPersistTimerRef.current = null;
+          persistCurrentPlayhead(pid, tid, getPlayheadFrame());
+        }, 200);
+      });
+      return () => {
+        unsub();
+        if (playheadPersistTimerRef.current !== null) {
+          clearTimeout(playheadPersistTimerRef.current);
+          playheadPersistTimerRef.current = null;
+        }
+        persistCurrentPlayhead(pid, tid, getPlayheadFrame());
+      };
     }
 
-    const elapsed = Date.now() - lastPlayheadPersistAtRef.current;
-    if (elapsed >= 1000) {
-      if (playheadPersistTimerRef.current !== null) {
-        clearTimeout(playheadPersistTimerRef.current);
-        playheadPersistTimerRef.current = null;
-      }
-      persistCurrentPlayhead(pid, tid, playheadFrame);
-      return;
-    }
-
-    if (playheadPersistTimerRef.current === null) {
-      const waitMs = Math.max(50, 1000 - elapsed);
-      playheadPersistTimerRef.current = setTimeout(() => {
-        playheadPersistTimerRef.current = null;
-        persistCurrentPlayhead();
-      }, waitMs);
-    }
-  }, [activeProject?.id, activeTimelineId, playheadFrame, effectivePlaying, runtimeConfig?.smokeMode, persistCurrentPlayhead]);
+    const timer = setInterval(() => {
+      persistCurrentPlayhead(pid, tid, getPlayheadFrame());
+    }, 2000);
+    return () => {
+      clearInterval(timer);
+      persistCurrentPlayhead(pid, tid, getPlayheadFrame());
+    };
+  }, [activeProject?.id, activeTimelineId, effectivePlaying, runtimeConfig?.smokeMode, persistCurrentPlayhead]);
 
   useEffect(() => {
     return () => {
@@ -859,7 +920,7 @@ export function App() {
           playheadFrameRef.current = restored.frame;
           setActiveTimelineId(restored.timelineId);
           setTimelineNavStack([]);
-          setPlayheadFrame(restored.frame);
+          resetPlayheadStore(restored.frame);
           setSelectedIds([]);
           setSelectedItemId(null);
           setSelectedCueId(null);
@@ -881,7 +942,9 @@ export function App() {
           setSelectedLibraryAssetId((prev) => (prev && doc.media[prev] ? prev : null));
           if (nextTl) {
             const maxFrame = Math.max(0, timelineDurationFrames(nextTl) - 1);
-            setPlayheadFrame((prev) => Math.max(0, Math.min(maxFrame, prev)));
+            const clamped = Math.max(0, Math.min(maxFrame, getPlayheadFrame()));
+            playheadFrameRef.current = clamped;
+            setPlayheadFrame(clamped);
           }
         }
         return doc;
@@ -922,7 +985,7 @@ export function App() {
         refreshImportedFonts(),
         window.zrjdApi
           .getProjectLock(projectId)
-          .then((st) => setLockStatus(st))
+          .then((st) => setLockStatus((prev) => (isSameProjectLockStatus(prev, st) ? prev : st)))
           .catch(() => {}),
         window.zrjdApi
           .listWatchDirs?.(projectId)
@@ -1061,16 +1124,23 @@ export function App() {
   // Poll project lock status to reflect external MCP/CLI editing sessions
   useEffect(() => {
     if (!activeProject || runtimeConfig?.smokeMode) return;
+    let alive = true;
     const projectId = activeProject.id;
     const check = () => {
       void window.zrjdApi
         .getProjectLock(projectId)
-        .then((st) => setLockStatus(st))
+        .then((st) => {
+          if (!alive) return;
+          setLockStatus((prev) => (isSameProjectLockStatus(prev, st) ? prev : st));
+        })
         .catch(() => {});
     };
     check();
     const timer = setInterval(check, 1500);
-    return () => clearInterval(timer);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
   }, [activeProject?.id, runtimeConfig?.smokeMode]);
 
   const activeTimeline = useMemo(() => {
@@ -1088,8 +1158,6 @@ export function App() {
     [activeTimeline],
   );
 
-  const playheadRef = useRef(playheadFrame);
-  playheadRef.current = playheadFrame;
   const shuttleSpeedRef = useRef(shuttleSpeed);
   shuttleSpeedRef.current = shuttleSpeed;
   const isPlayingRef = useRef(isPlaying);
@@ -1115,7 +1183,6 @@ export function App() {
       const seq = seekSeqRef.current + 1;
       seekSeqRef.current = seq;
       playheadFrameRef.current = clamped;
-      playheadRef.current = clamped;
       const engine = AudioPlaybackEngine.getActiveInstance();
       const fps = Math.max(1, activeTimelineRef.current?.fps ?? 30);
       let audioSynced = false;
@@ -1135,11 +1202,11 @@ export function App() {
   );
 
   useEffect(() => {
-    if (effectivePlaying) setHoverPreviewFrame(null);
+    if (effectivePlaying) setHoverPlayheadFrame(null);
   }, [effectivePlaying]);
 
   useEffect(() => {
-    setHoverPreviewFrame(null);
+    setHoverPlayheadFrame(null);
   }, [activeTimelineId]);
 
   // J/K/L shuttle playback loop (RAF + pitch-preserved WSOLA AudioPlaybackEngine)
@@ -1154,13 +1221,13 @@ export function App() {
     const fps = Math.max(1, shuttleTimelineFps);
     if (shuttleSpeed === 0 || shuttleSpeed === 1) {
       if (shuttleSpeed === 0) {
-        AudioPlaybackEngine.syncActiveShuttle(0, playheadRef.current / fps);
+        AudioPlaybackEngine.syncActiveShuttle(0, playheadFrameRef.current / fps);
       }
       return;
     }
 
     const maxFrame = Math.max(0, totalFrames - 1);
-    let startFrame = playheadRef.current;
+    let startFrame = playheadFrameRef.current;
     const startSec = startFrame / fps;
     const stride = computeShuttleFrameStride(fps, shuttleSpeed);
     AudioPlaybackEngine.syncActiveShuttle(shuttleSpeed, startSec);
@@ -1185,7 +1252,7 @@ export function App() {
           const heldFrame = Math.max(0, Math.min(maxFrame, Math.round(engine.getCurrentTimeSec() * fps)));
           startFrame = heldFrame;
           startPerfMs = performance.now();
-          if (heldFrame !== playheadRef.current) {
+          if (heldFrame !== playheadFrameRef.current) {
             setPlayheadFrame(heldFrame);
           }
           rafId = requestAnimationFrame(stepLoop);
@@ -1209,7 +1276,7 @@ export function App() {
         return;
       }
       const quantized = quantizeShuttleFrame(rawFrame, shuttleSpeed, fps, maxFrame);
-      const cur = playheadRef.current;
+      const cur = playheadFrameRef.current;
       const isInitialGridBackstep =
         stride > 1 &&
         Math.abs(quantized - cur) < stride &&
@@ -1225,7 +1292,7 @@ export function App() {
     return () => {
       cancelled = true;
       cancelAnimationFrame(rafId);
-      AudioPlaybackEngine.syncActiveShuttle(0, playheadRef.current / fps);
+      AudioPlaybackEngine.syncActiveShuttle(0, playheadFrameRef.current / fps);
     };
   }, [shuttleSpeed, shuttleTimelineId, shuttleTimelineFps, totalFrames]);
 
@@ -1353,7 +1420,7 @@ export function App() {
     setShowTranscriptWorkspace(true);
   }, []);
 
-  const getLivePlayheadFrame = useCallback(() => playheadFrameRef.current, []);
+  const getLivePlayheadFrame = useCallback(() => getPlayheadFrame(), []);
 
   const groupByItemId = useMemo(() => {
     const map = new Map<string, TimelineLinkGroup>();
@@ -1852,7 +1919,7 @@ export function App() {
         return;
       }
 
-      const startFrame = Math.max(0, playheadFrame + (it.startFrame - minStart));
+      const startFrame = Math.max(0, getPlayheadFrame() + (it.startFrame - minStart));
       const colliding = queryCollisions(targetTrack, startFrame, it.durationInFrames);
       if (colliding.length > 0) {
         if (collisionMode === 'forbid') {
@@ -1947,7 +2014,6 @@ export function App() {
   }, [
     activeTimeline,
     externalLocked,
-    playheadFrame,
     readInteractionCollisionMode,
     runUiTool,
     selectedTrackId,
@@ -2250,7 +2316,7 @@ export function App() {
               ),
             );
           }
-          let cursorFrame = playheadFrame;
+          let cursorFrame = getPlayheadFrame();
           const adds: Array<Record<string, unknown>> = [];
           for (const seg of plan.segments) {
             if (!seg.matchedAssetId || seg.durationInFrames <= 0) continue;
@@ -2301,7 +2367,6 @@ export function App() {
       endRendererBusy,
       externalLocked,
       openProjectById,
-      playheadFrame,
       showToast,
       tt,
     ],
@@ -2313,17 +2378,19 @@ export function App() {
 
   keydownHandlerRef.current = (e: KeyboardEvent) => {
     const isAnyModalOpen = () =>
-      showExport ||
-      showShortcuts ||
-      showVersions ||
-      showMcpGuide ||
-      showSettings ||
-      showTranscriptWorkspace ||
-      showSceneDetect ||
-      pasteAttrsModalState !== null ||
-      (typeof document !== 'undefined' &&
-        (Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')) ||
-          Boolean(document.querySelector('[data-inline-text-editor="true"]'))));
+      checkAnyModalOpen(
+        {
+          showExport,
+          showShortcuts,
+          showVersions,
+          showMcpGuide,
+          showSettings,
+          showTranscriptWorkspace,
+          showSceneDetect,
+          hasPasteAttrsModal: pasteAttrsModalState !== null,
+        },
+        true,
+      );
 
     if (!activeProject || !activeTimeline || isAnyModalOpen()) return;
     if (isEditableTarget(e.target)) return;
@@ -2680,7 +2747,7 @@ export function App() {
         } catch {
           // ignore
         }
-        if (!next) setHoverPreviewFrame(null);
+        if (!next) setHoverPlayheadFrame(null);
         void runUiTool('edit_timeline_ops', {
           action: 'set_interaction',
           previewAxis: next,
@@ -2823,18 +2890,19 @@ export function App() {
   };
 
   keyupHandlerRef.current = (e: KeyboardEvent) => {
-    const isAnyModalOpen =
-      showExport ||
-      showShortcuts ||
-      showVersions ||
-      showMcpGuide ||
-      showSettings ||
-      showTranscriptWorkspace ||
-      showSceneDetect ||
-      pasteAttrsModalState !== null ||
-      (typeof document !== 'undefined' &&
-        (Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')) ||
-          Boolean(document.querySelector('[data-inline-text-editor="true"]'))));
+    const isAnyModalOpen = checkAnyModalOpen(
+      {
+        showExport,
+        showShortcuts,
+        showVersions,
+        showMcpGuide,
+        showSettings,
+        showTranscriptWorkspace,
+        showSceneDetect,
+        hasPasteAttrsModal: pasteAttrsModalState !== null,
+      },
+      true,
+    );
     if (!activeProject || !activeTimeline || isAnyModalOpen) return;
     if (e.code === 'Space' && spacePlayPendingRef.current) {
       const shouldToggle = !spacePanUsedRef.current;
@@ -2963,64 +3031,6 @@ export function App() {
     }),
     [handleApplyScriptRoughCut],
   );
-
-  const selectedHasKeyframes = useMemo(() => {
-    const items = selectedItems.length > 0 ? selectedItems : selectedItem ? [selectedItem] : [];
-    return items.some((it) => Boolean(it.keyframes && Object.keys(it.keyframes).length > 0));
-  }, [selectedItems, selectedItem]);
-
-  const captionTrackCuesList = useMemo(() => {
-    if (!activeTimeline) return [];
-    const trackIds = activeTimeline.trackOrder.filter(
-      (id) => trackKindOfTimeline(activeTimeline, id) === 'caption',
-    );
-    const effectiveIds = trackIds.length > 0 ? trackIds : ['C1'];
-    return effectiveIds.map((trackId) => ({
-      trackId,
-      cues: extractEditableCuesForTrack(activeTimeline, trackId),
-    }));
-  }, [activeTimeline]);
-
-  const captionPlayheadStateRef = useRef<{
-    timeline: TimelineDoc | null;
-    cueKey: string;
-    frame: number;
-  }>({ timeline: null, cueKey: '', frame: 0 });
-
-  let activeCaptionCueKey = '';
-  if (effectivePlaying && activeTimeline && captionTrackCuesList.length > 0) {
-    const fps = Math.max(1, activeTimeline.fps);
-    const playheadMs = (playheadFrame * 1000) / fps;
-    const parts: string[] = [];
-    for (const entry of captionTrackCuesList) {
-      const idx = findActiveCueIndex(entry.cues, playheadMs);
-      parts.push(idx >= 0 ? entry.cues[idx]!.id : '');
-    }
-    activeCaptionCueKey = parts.join('|');
-  }
-  if (
-    !effectivePlaying ||
-    captionPlayheadStateRef.current.timeline !== activeTimeline ||
-    captionPlayheadStateRef.current.cueKey !== activeCaptionCueKey
-  ) {
-    captionPlayheadStateRef.current = {
-      timeline: activeTimeline,
-      cueKey: activeCaptionCueKey,
-      frame: playheadFrame,
-    };
-  }
-  const captionPlayheadFrame = captionPlayheadStateRef.current.frame;
-
-  const inspectorPlayheadRef = useRef(0);
-  const inspectorLivePlayhead = !effectivePlaying || selectedHasKeyframes;
-  if (inspectorLivePlayhead) {
-    inspectorPlayheadRef.current = playheadFrame;
-  }
-  const inspectorPlayheadFrame = inspectorLivePlayhead
-    ? playheadFrame
-    : selectedItem?.kind === 'captions' || selectedCueId !== null
-      ? captionPlayheadFrame
-      : inspectorPlayheadRef.current;
 
   const activeProjectRef = useRef(activeProject);
   activeProjectRef.current = activeProject;
@@ -3250,23 +3260,14 @@ export function App() {
     await openProjectByIdRef.current(projId, true);
   }, []);
 
-  const handleLibraryApplyEffect = useCallback(
+  const handleApplyVisualEffect = useCallback(
     async (assetId: string, explicitItemId?: string) => {
       const tl = activeTimelineRef.current;
       if (!tl) return;
       const curSelected = selectedItemRef.current;
       const targetId = explicitItemId ?? curSelected?.id;
-      if (!targetId) {
-        showToast(
-          ttRef.current(
-            '请先选中一个画面片段，或将特效直接拖放到画布/片段上',
-            'Select a visual clip or drop the effect onto a clip/canvas',
-          ),
-        );
-        return;
-      }
-      const targetItem = tl.items[targetId];
-      if (targetItem?.kind === 'audio') {
+      if (!targetId) return;
+      if (tl.items[targetId]?.kind === 'audio') {
         showToast(
           ttRef.current(
             '音频片段不支持画面特效，请选中视频或图片片段',
@@ -3290,6 +3291,24 @@ export function App() {
       }
     },
     [handleSelectItemIds, showToast],
+  );
+
+  const handleLibraryApplyEffect = useCallback(
+    async (assetId: string, explicitItemId?: string) => {
+      if (!activeTimelineRef.current) return;
+      const targetId = explicitItemId ?? selectedItemRef.current?.id;
+      if (!targetId) {
+        showToast(
+          ttRef.current(
+            '请先选中一个画面片段，或将特效直接拖放到画布/片段上',
+            'Select a visual clip or drop the effect onto a clip/canvas',
+          ),
+        );
+        return;
+      }
+      await handleApplyVisualEffect(assetId, explicitItemId);
+    },
+    [handleApplyVisualEffect, showToast],
   );
 
   const handleLibraryApplyTransition = useCallback(
@@ -3544,7 +3563,14 @@ export function App() {
   );
 
   const handleInspectorUpdateTransition = useCallback(
-    async (transitionId: string, patch: { transitionType?: string; durationInFrames?: number }) => {
+    async (
+      transitionId: string,
+      patch: {
+        transitionType?: string;
+        durationInFrames?: number;
+        direction?: TransitionDirection;
+      },
+    ) => {
       await runUiToolRef.current('edit_item', {
         updates: [
           {
@@ -3926,7 +3952,6 @@ export function App() {
           mediaPool={activeProject.media}
           timeline={activeTimeline}
           selectedItem={selectedItem}
-          playheadFrame={libraryTab === 'captions' ? captionPlayheadFrame : 0}
           playheadFrameRef={playheadFrameRef}
           activeTab={libraryTab}
           onTabChange={setLibraryTab}
@@ -3973,7 +3998,6 @@ export function App() {
           onCloseSourcePreview={() => setSourcePreviewAssetId(null)}
           project={activeProject}
           timeline={activeTimeline}
-          playheadFrame={hoverPreviewFrame !== null && !effectivePlaying ? hoverPreviewFrame : playheadFrame}
           playheadFrameRef={playheadFrameRef}
           seekEvent={seekEvent}
           totalFrames={totalFrames}
@@ -4006,32 +4030,7 @@ export function App() {
               propertyOverrides: overrides,
             });
           }}
-          onApplyEffect={async (assetId: string, explicitItemId?: string) => {
-            const targetId = explicitItemId ?? selectedItem?.id;
-            if (!targetId) return;
-            if (activeTimeline.items[targetId]?.kind === 'audio') {
-              showToast(
-                tt(
-                  '音频片段不支持画面特效，请选中视频或图片片段',
-                  'Audio clips do not support visual effects; select a video or image clip',
-                ),
-              );
-              return;
-            }
-            const res = (await runUiToolWithResult('manage_effects', {
-              action: 'add',
-              targetItemId: targetId,
-              assetId,
-            })) as { effect?: { id?: string } } | null;
-            const fxId = res?.effect?.id;
-            if (explicitItemId && explicitItemId !== selectedItem?.id) {
-              handleSelectItemIds([explicitItemId]);
-            }
-            if (typeof fxId === 'string') {
-              setSelectedSubTarget({ kind: 'effect', itemId: targetId, effectId: fxId });
-              if (isNarrowViewport) setInspectorDrawerOpen(true);
-            }
-          }}
+          onApplyEffect={handleApplyVisualEffect}
           onCommitCaptionCueText={async (trackId, cueIndex, text) => {
             await runUiTool('edit_captions', {
               action: 'cue_update',
@@ -4066,7 +4065,7 @@ export function App() {
           onAddMarker={() => {
             void runUiTool('manage_markers', {
               action: 'create',
-              fromFrame: playheadFrame,
+              fromFrame: getPlayheadFrame(),
               durationFrames: 0,
               color: 'yellow',
               note: tt('标记', 'Marker'),
@@ -4074,6 +4073,7 @@ export function App() {
           }}
           onTrimToPlayhead={(side) => {
             if (externalLocked) return;
+            const curPlayhead = getPlayheadFrame();
             const curIds = selectedIds.length > 0 ? selectedIds : selectedItemId ? [selectedItemId] : [];
             let target: TimelineItem | null = null;
             for (const id of curIds) {
@@ -4081,8 +4081,8 @@ export function App() {
               if (
                 it &&
                 !activeTimeline.tracks[it.track]?.locked &&
-                playheadFrame > it.startFrame &&
-                playheadFrame < it.startFrame + it.durationInFrames
+                curPlayhead > it.startFrame &&
+                curPlayhead < it.startFrame + it.durationInFrames
               ) {
                 target = it;
                 break;
@@ -4098,7 +4098,7 @@ export function App() {
                 if (activeTimeline.tracks[tid]?.locked) continue;
                 for (const id of activeTimeline.itemOrderByTrack[tid] ?? []) {
                   const it = activeTimeline.items[id];
-                  if (it && playheadFrame > it.startFrame && playheadFrame < it.startFrame + it.durationInFrames) {
+                  if (it && curPlayhead > it.startFrame && curPlayhead < it.startFrame + it.durationInFrames) {
                     target = it;
                     break;
                   }
@@ -4115,7 +4115,7 @@ export function App() {
             void runUiTool('edit_timeline_ops', {
               action: side === 'left' ? 'trim_left' : 'trim_right',
               itemId: target.id,
-              atFrame: playheadFrame,
+              atFrame: curPlayhead,
               ripple: magnetOn && target.track === mainId,
             });
           }}
@@ -4139,7 +4139,6 @@ export function App() {
           timeline={activeTimeline}
           selectedItem={selectedItem}
           selectedItems={selectedItems}
-          playheadFrame={inspectorPlayheadFrame}
           playheadFrameRef={playheadFrameRef}
           getPlayheadFrame={getLivePlayheadFrame}
           disabled={externalLocked}
@@ -4239,37 +4238,11 @@ export function App() {
         audioSeekSeq={seekEvent?.seq ?? 0}
         onSwitchAudioMeterDock={() => handleAudioMeterDockChange('preview')}
         timeline={activeTimeline}
-        playheadFrame={playheadFrame}
         isPlaying={effectivePlaying}
         totalFrames={totalFrames}
         selectedItemId={selectedItemId}
         onPausePlayback={handlePausePlayback}
-        onApplyEffect={async (assetId: string, explicitItemId?: string) => {
-          const targetId = explicitItemId ?? selectedItem?.id;
-          if (!targetId) return;
-          if (activeTimeline.items[targetId]?.kind === 'audio') {
-            showToast(
-              tt(
-                '音频片段不支持画面特效，请选中视频或图片片段',
-                'Audio clips do not support visual effects; select a video or image clip',
-              ),
-            );
-            return;
-          }
-          const res = (await runUiToolWithResult('manage_effects', {
-            action: 'add',
-            targetItemId: targetId,
-            assetId,
-          })) as { effect?: { id?: string } } | null;
-          const fxId = res?.effect?.id;
-          if (explicitItemId && explicitItemId !== selectedItem?.id) {
-            handleSelectItemIds([explicitItemId]);
-          }
-          if (typeof fxId === 'string') {
-            setSelectedSubTarget({ kind: 'effect', itemId: targetId, effectId: fxId });
-            if (isNarrowViewport) setInspectorDrawerOpen(true);
-          }
-        }}
+        onApplyEffect={handleApplyVisualEffect}
         selectedCueId={selectedCueId}
         onSelectCue={handleSelectCue}
         selectedTransitionId={
@@ -4282,7 +4255,7 @@ export function App() {
         onZoomChange={setZoomPxPerSec}
         zoomActionsRef={timelineZoomActionsRef}
         onSeekFrame={seekToFrame}
-        onPreviewAxisFrame={setHoverPreviewFrame}
+        onPreviewAxisFrame={setHoverPlayheadFrame}
         onSelectItem={(id) => handleSelectItemIds(id ? [id] : [])}
         onAddTrack={async (kind) => {
           await runUiTool('edit_track', { action: 'create', kind });
@@ -4299,7 +4272,7 @@ export function App() {
           if (!selectedItemId) return;
           await runUiTool('split_item', {
             itemId: selectedItemId,
-            atFrame: playheadFrame,
+            atFrame: getPlayheadFrame(),
           });
         }}
         onDuplicateSelected={async () => {

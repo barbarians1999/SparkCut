@@ -26,11 +26,14 @@ import type {
   CloseBehaviorPref,
   DownloadUpdateResult,
   LocalAiCapability,
+  ProxyStatsResponse,
   ReleaseUpdateInfo,
   UpdateProgressEvent,
 } from '../types';
 import { useT } from '../i18n/locale';
+import { formatBytes } from '../utils/format';
 import { PillSelect } from './ui/PillSelect';
+import { ModalShell } from './ui/ModalShell';
 import { SegmentedTabsContainer, SlideTabPanel } from './ui/SegmentedTabs';
 import { useShortcuts, type ShortcutPreset } from '../shortcuts';
 import {
@@ -92,31 +95,24 @@ interface ImportedFontSummary {
   sourceFilename?: string;
 }
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
-  const gib = 1024 * 1024 * 1024;
-  const mib = 1024 * 1024;
-  if (bytes >= gib) return `${(bytes / gib).toFixed(2)} GB`;
-  if (bytes >= mib) return `${(bytes / mib).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-}
-
-function normalizeProxyStats(raw: Record<string, any> | null | undefined): NormalizedProxyStats | null {
+function normalizeProxyStats(
+  raw: ProxyStatsResponse | null | undefined,
+): NormalizedProxyStats | null {
   if (!raw) return null;
-  const proxies = raw.proxies ?? raw.proxy ?? {};
-  const filmstrips = raw.filmstrips ?? {};
-  const waveforms = raw.waveforms ?? {};
-  const timeline = raw.timeline ?? {};
-  const orphan = raw.orphanTmp ?? {};
+  const proxies = raw.proxies ?? raw.proxy;
+  const filmstrips = raw.filmstrips;
+  const waveforms = raw.waveforms;
+  const timeline = raw.timeline;
+  const orphan = raw.orphanTmp;
   return {
-    proxyCount: Number(proxies.count ?? 0),
-    proxyBytes: Number(proxies.bytes ?? 0),
-    proxyMaxBytes: Number(proxies.maxBytes ?? 10 * 1024 * 1024 * 1024),
+    proxyCount: Number(proxies?.count ?? 0),
+    proxyBytes: Number(proxies?.bytes ?? 0),
+    proxyMaxBytes: Number(proxies?.maxBytes ?? 10 * 1024 * 1024 * 1024),
     timelineBytes:
-      Number(timeline.bytes ?? 0) ||
-      Number(filmstrips.bytes ?? 0) + Number(waveforms.bytes ?? 0),
-    orphanCount: Number(orphan.count ?? 0),
-    orphanBytes: Number(orphan.bytes ?? 0),
+      Number(timeline?.bytes ?? 0) ||
+      Number(filmstrips?.bytes ?? 0) + Number(waveforms?.bytes ?? 0),
+    orphanCount: Number(orphan?.count ?? 0),
+    orphanBytes: Number(orphan?.bytes ?? 0),
   };
 }
 
@@ -158,7 +154,7 @@ export function SettingsModal({
   >({});
   const [aiLoading, setAiLoading] = useState(false);
 
-  const [appVersion, setAppVersion] = useState('0.2.6');
+  const [appVersion, setAppVersion] = useState('0.3.1');
   const [repoOverrideInput, setRepoOverrideInput] = useState('');
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateDownloading, setUpdateDownloading] = useState(false);
@@ -191,14 +187,14 @@ export function SettingsModal({
   }, [open, initialUpdateInfo, tt]);
 
   const loadProxyStats = useCallback(async () => {
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.getProxyStats !== 'function') {
       setStats(null);
       return;
     }
     setStatsLoading(true);
     try {
-      const raw = (await api.getProxyStats()) as Record<string, any>;
+      const raw = await api.getProxyStats();
       setStats(normalizeProxyStats(raw));
     } catch {
       // ignore stats error
@@ -208,10 +204,10 @@ export function SettingsModal({
   }, []);
 
   const loadFonts = useCallback(async () => {
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.listImportedFonts !== 'function') return;
     try {
-      const list = (await api.listImportedFonts()) as ImportedFontSummary[];
+      const list = await api.listImportedFonts();
       if (Array.isArray(list)) setImportedFonts(list);
     } catch {
       // ignore
@@ -219,13 +215,11 @@ export function SettingsModal({
   }, []);
 
   const loadAiCapabilities = useCallback(async () => {
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.getAiCapabilities !== 'function') return;
     setAiLoading(true);
     try {
-      const caps = (await api.getAiCapabilities()) as Partial<
-        Record<LocalAiCapability, CapabilityStatus>
-      >;
+      const caps = await api.getAiCapabilities();
       if (caps && typeof caps === 'object') {
         setAiCapabilities(caps);
       }
@@ -238,11 +232,11 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!open) return;
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.getAppSettings === 'function') {
       void api
         .getAppSettings()
-        .then((res: Partial<AppSettingsState>) => {
+        .then((res) => {
           if (!res) return;
           setSettings((prev) => {
             const next: AppSettingsState = {
@@ -276,7 +270,7 @@ export function SettingsModal({
     if (typeof api?.getRuntimeConfig === 'function') {
       void api
         .getRuntimeConfig()
-        .then((cfg: { appVersion?: string }) => {
+        .then((cfg) => {
           if (cfg?.appVersion) setAppVersion(cfg.appVersion);
         })
         .catch(() => {});
@@ -288,26 +282,13 @@ export function SettingsModal({
 
   useEffect(() => {
     if (!open) return;
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.onUpdateProgress !== 'function') return;
-    const unsub = api.onUpdateProgress((ev: UpdateProgressEvent) => {
+    const unsub = api.onUpdateProgress((ev) => {
       setUpdateProgress(ev);
     });
     return typeof unsub === 'function' ? unsub : undefined;
   }, [open]);
-
-  useEffect(() => {
-    if (!open || showFontPicker) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, showFontPicker, onClose]);
 
   const persistAppSettings = async (patch: Partial<AppSettingsState>) => {
     const next = { ...settingsRef.current, ...patch };
@@ -322,7 +303,7 @@ export function SettingsModal({
     } catch {
       // ignore
     }
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.updateAppSettings === 'function') {
       try {
         await api.updateAppSettings(patch);
@@ -341,7 +322,7 @@ export function SettingsModal({
 
   const handleCleanupCache = async (scope: 'inactive' | 'all') => {
     if (cleaning) return;
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.cleanupCaches !== 'function') {
       setCacheNotice(tt('缓存清理接口正在连接中，保存后可刷新查看。', 'Cache cleanup will take effect after integration.'));
       return;
@@ -349,7 +330,7 @@ export function SettingsModal({
     setCleaning(true);
     setCacheNotice(null);
     try {
-      const res = (await api.cleanupCaches(scope)) as { removed?: number; freedBytes?: number };
+      const res = await api.cleanupCaches(scope);
       const removed = Number(res?.removed ?? 0);
       const freed = Number(res?.freedBytes ?? 0);
       const msg =
@@ -370,16 +351,13 @@ export function SettingsModal({
   };
 
   const handleImportFonts = async () => {
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.importFontsDialog !== 'function') {
       setShowFontPicker(true);
       return;
     }
     try {
-      const res = (await api.importFontsDialog()) as {
-        canceled?: boolean;
-        imported?: ImportedFontSummary[];
-      } | null;
+      const res = await api.importFontsDialog();
       if (res && !res.canceled) {
         const n = res.imported?.length ?? 0;
         onToast?.(tt('已导入 {n} 个本地字体，所有工程通用', 'Imported {n} font(s) globally', { n }));
@@ -451,7 +429,7 @@ export function SettingsModal({
 
   const handleCheckUpdate = async () => {
     if (updateChecking) return;
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.checkUpdate !== 'function') {
       setUpdateNotice({
         ok: false,
@@ -465,7 +443,7 @@ export function SettingsModal({
     setUpdateProgress(null);
     try {
       const repoOverride = repoOverrideInput.trim() || undefined;
-      const res = (await api.checkUpdate({ repoOverride })) as ReleaseUpdateInfo;
+      const res = await api.checkUpdate({ repoOverride });
       setUpdateInfo(res);
       onUpdateInfoChange?.(res);
       if (!res.ok) {
@@ -500,13 +478,13 @@ export function SettingsModal({
 
   const handleDownloadUpdate = async () => {
     if (updateDownloading) return;
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.downloadUpdate !== 'function') return;
     setUpdateDownloading(true);
     setUpdateNotice(null);
     try {
       const repoOverride = repoOverrideInput.trim() || undefined;
-      const res = (await api.downloadUpdate({ repoOverride })) as DownloadUpdateResult;
+      const res = await api.downloadUpdate({ repoOverride });
       setDownloadedUpdate(res);
       const msg = tt(
         '新版本安装包已下载并通过安全校验，可点击“立即安装并重启”。',
@@ -527,12 +505,12 @@ export function SettingsModal({
 
   const handleApplyUpdate = async () => {
     if (updateApplying) return;
-    const api = window.zrjdApi as unknown as Record<string, any>;
+    const api = window.zrjdApi;
     if (typeof api?.applyUpdate !== 'function') return;
     setUpdateApplying(true);
     setUpdateNotice(null);
     try {
-      const res = (await api.applyUpdate()) as { ok?: boolean; message?: string };
+      const res = await api.applyUpdate();
       setUpdateNotice({
         ok: Boolean(res?.ok),
         text: res?.message || tt('正在安装更新并准备重启…', 'Applying update and restarting…'),
@@ -554,18 +532,13 @@ export function SettingsModal({
 
   return (
     <>
-      <div
-        className="zrjd-modal-backdrop"
-        role="dialog"
-        aria-modal="true"
-        aria-label={tt('软件设置', 'Settings')}
-        onClick={onClose}
+      <ModalShell
+        open={open}
+        ariaLabel={tt('软件设置', 'Settings')}
+        onClose={onClose}
+        modalClassName="zrjd-modal-lg"
+        modalStyle={{ width: 'min(760px, 94vw)' }}
       >
-        <div
-          className="zrjd-modal zrjd-modal-lg"
-          style={{ width: 'min(760px, 94vw)' }}
-          onClick={(e) => e.stopPropagation()}
-        >
           <div className="zrjd-modal-header">
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Settings size={16} color="var(--accent)" />
@@ -1317,8 +1290,7 @@ export function SettingsModal({
               {tt('完成', 'Done')}
             </button>
           </div>
-        </div>
-      </div>
+      </ModalShell>
 
       <FontPickerModal
         open={showFontPicker}

@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, unlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { clamp } from '../core/math';
+import { createAbortError, killProcessTree } from '../platform/processUtils';
 import {
   AUDIO_DEFAULT_SAMPLE_RATE,
   BALANCED_VOLUME_EXPR_KF_THRESHOLD,
@@ -70,8 +72,15 @@ export {
   type PlannedAudioSegment,
 };
 
-const clamp = (value: number, min: number, max: number): number =>
-  Math.max(min, Math.min(max, value));
+const DEFAULT_AUDIO_MIX_TIMEOUT_MS = 180_000;
+const activeProcs = new Set<ChildProcess>();
+
+export function disposeAudioMixPlannerProcs(): void {
+  for (const proc of activeProcs) {
+    killProcessTree(proc);
+  }
+  activeProcs.clear();
+}
 
 export function planAudioMix(
   doc: ProjectDoc,
@@ -453,7 +462,12 @@ async function decodeRawSegmentPcm(
   sourceDurationSec: number,
   sampleRate: number,
   ffmpegPath: string,
+  opts?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<Float32Array> {
+  if (opts?.signal?.aborted) {
+    throw createAbortError('音频片段解码已取消');
+  }
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_AUDIO_MIX_TIMEOUT_MS;
   const filters: string[] = [
     `atrim=start=${sourceStartSec.toFixed(6)}:duration=${sourceDurationSec.toFixed(6)}`,
     'asetpts=PTS-STARTPTS',
@@ -485,17 +499,51 @@ async function decodeRawSegmentPcm(
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    activeProcs.add(proc);
     const chunks: Buffer[] = [];
     const errs: Buffer[] = [];
+    let timedOut = false;
+    let settled = false;
+
+    const onAbort = () => {
+      killProcessTree(proc);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(proc);
+    }, timeoutMs);
+    timer.unref?.();
+    opts?.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      opts?.signal?.removeEventListener('abort', onAbort);
+      activeProcs.delete(proc);
+    };
+
     proc.stdout.on('data', (c: Buffer) => chunks.push(c));
-    proc.stderr.on('data', (c: Buffer) => errs.push(c));
-    proc.on('error', reject);
+    proc.stderr.on('data', (c: Buffer) => {
+      if (errs.length < 32) errs.push(c);
+    });
+    proc.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
     proc.on('close', (code) => {
-      if (code !== 0) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (opts?.signal?.aborted) {
+        reject(createAbortError('音频片段解码已取消'));
+      } else if (timedOut) {
+        reject(new Error(`解码音频片段超时 (${timeoutMs}ms)`));
+      } else if (code !== 0) {
         reject(new Error(`解码音频片段失败 (${code}): ${Buffer.concat(errs).toString('utf8')}`));
-        return;
+      } else {
+        resolve(Buffer.concat(chunks));
       }
-      resolve(Buffer.concat(chunks));
     });
   });
   const count = Math.floor(rawBuf.length / 4);
@@ -511,6 +559,7 @@ async function renderPlanWindowSampledFloat32(
   windowOffsetStartSec: number,
   windowDurSec: number,
   ffmpegPath: string,
+  opts?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<Float32Array> {
   const sr = plan.sampleRate;
   const totalFrames = Math.max(1, Math.round(windowDurSec * sr));
@@ -518,6 +567,9 @@ async function renderPlanWindowSampledFloat32(
   const windowOffsetEndSec = windowOffsetStartSec + windowDurSec;
 
   for (const seg of plan.segments) {
+    if (opts?.signal?.aborted) {
+      throw createAbortError('音频混音采样已取消');
+    }
     const segDurSec = Math.max(0.001, seg.timelineEndSec - seg.timelineStartSec);
     const segWinStart = seg.windowOffsetSec;
     const segWinEnd = segWinStart + segDurSec;
@@ -529,7 +581,7 @@ async function renderPlanWindowSampledFloat32(
     const ovDurSec = ovEnd - ovStart;
     const srcStart = seg.sourceStartSec + segLocalOffsetSec * seg.playbackRate;
     const srcDur = ovDurSec * seg.playbackRate;
-    const raw = await decodeRawSegmentPcm(seg, srcStart, srcDur, sr, ffmpegPath);
+    const raw = await decodeRawSegmentPcm(seg, srcStart, srcDur, sr, ffmpegPath, opts);
 
     const rawFrames = Math.floor(raw.length / 2);
     const dstStartFrame = Math.max(0, Math.round((ovStart - windowOffsetStartSec) * sr));
@@ -596,8 +648,18 @@ export async function extractPcmWindow(
   timelineId = doc.activeTimelineId,
   windowStartSec = 0,
   windowDurationSec = 15,
-  opts?: { ffmpegPath?: string; sampleRate?: number; tempDir?: string },
+  opts?: {
+    ffmpegPath?: string;
+    sampleRate?: number;
+    tempDir?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  },
 ): Promise<PcmWindowChunk> {
+  if (opts?.signal?.aborted) {
+    throw createAbortError('音频分块混合已取消');
+  }
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_AUDIO_MIX_TIMEOUT_MS;
   const timeline = doc.timelines[timelineId];
   if (!timeline) throw new Error(`时间轴 "${timelineId}" 不存在。`);
   const fps = Math.max(1, timeline.fps);
@@ -624,7 +686,10 @@ export async function extractPcmWindow(
 
   const ffmpegPath = opts?.ffmpegPath ?? (await probeHwPolicy()).ffmpegPath;
   if (planRequiresSampledPcmEnvelope(plan)) {
-    const data = await renderPlanWindowSampledFloat32(plan, 0, plan.durationSec, ffmpegPath);
+    const data = await renderPlanWindowSampledFloat32(plan, 0, plan.durationSec, ffmpegPath, {
+      signal: opts?.signal,
+      timeoutMs,
+    });
     return {
       sampleRate,
       channels: 2,
@@ -642,6 +707,9 @@ export async function extractPcmWindow(
 
   try {
     const filterFlag = await resolveFilterComplexFileFlag(ffmpegPath);
+    if (opts?.signal?.aborted) {
+      throw createAbortError('音频分块混合已取消');
+    }
     const args: string[] = ['-hide_banner', '-loglevel', 'error'];
     for (const inp of scriptSpec.inputs) {
       args.push('-i', inp);
@@ -667,17 +735,49 @@ export async function extractPcmWindow(
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
+      activeProcs.add(proc);
       const chunks: Buffer[] = [];
       const errs: Buffer[] = [];
+      let timedOut = false;
+      let settled = false;
+
+      const onAbort = () => killProcessTree(proc);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(proc);
+      }, timeoutMs);
+      timer.unref?.();
+      opts?.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        opts?.signal?.removeEventListener('abort', onAbort);
+        activeProcs.delete(proc);
+      };
+
       proc.stdout.on('data', (c: Buffer) => chunks.push(c));
-      proc.stderr.on('data', (c: Buffer) => errs.push(c));
-      proc.on('error', reject);
+      proc.stderr.on('data', (c: Buffer) => {
+        if (errs.length < 32) errs.push(c);
+      });
+      proc.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      });
       proc.on('close', (code) => {
-        if (code !== 0) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (opts?.signal?.aborted) {
+          reject(createAbortError('音频分块混合已取消'));
+        } else if (timedOut) {
+          reject(new Error(`音频分块混合超时 (${timeoutMs}ms)`));
+        } else if (code !== 0) {
           reject(new Error(`音频分块混合失败 (${code}): ${Buffer.concat(errs).toString('utf8')}`));
-          return;
+        } else {
+          resolve(Buffer.concat(chunks));
         }
-        resolve(Buffer.concat(chunks));
       });
     });
 
@@ -710,8 +810,14 @@ export async function mixAudioToFile(
     rangeStartFrame?: number;
     rangeEndFrame?: number;
     stripPrivacyMetadata?: boolean;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   },
 ): Promise<{ outputPath: string; durationSec: number; segmentCount: number }> {
+  if (opts?.signal?.aborted) {
+    throw createAbortError('混音导出已取消');
+  }
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_AUDIO_MIX_TIMEOUT_MS;
   const plan = planAudioMix(doc, timelineId, {
     rangeStartFrame: opts?.rangeStartFrame,
     rangeEndFrame: opts?.rangeEndFrame,
@@ -753,22 +859,59 @@ export async function mixAudioToFile(
         windowsHide: true,
         stdio: ['pipe', 'ignore', 'pipe'],
       });
+      activeProcs.add(proc);
       let stderr = '';
+      let timedOut = false;
+      let settled = false;
+
+      const onAbort = () => killProcessTree(proc);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(proc);
+      }, timeoutMs);
+      timer.unref?.();
+      opts?.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        opts?.signal?.removeEventListener('abort', onAbort);
+        activeProcs.delete(proc);
+      };
+
       proc.stderr.on('data', (c: Buffer) => {
         if (stderr.length < 4096) stderr += c.toString('utf8');
       });
-      proc.on('error', reject);
+      proc.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      });
       proc.on('close', (code) => {
-        if (code === 0 && existsSync(outNorm)) resolve();
-        else reject(new Error(`混音导出失败 (${code}): ${stderr}`));
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (opts?.signal?.aborted) {
+          reject(createAbortError('混音导出已取消'));
+        } else if (timedOut) {
+          reject(new Error(`混音导出超时 (${timeoutMs}ms)`));
+        } else if (code === 0 && existsSync(outNorm)) {
+          resolve();
+        } else {
+          reject(new Error(`混音导出失败 (${code}): ${stderr}`));
+        }
       });
 
       void (async () => {
         try {
           for (let t = 0; t < plan.durationSec; t += chunkSec) {
+            if (opts?.signal?.aborted || timedOut || settled) break;
             const dur = Math.min(chunkSec, plan.durationSec - t);
             if (dur <= 1e-6) break;
-            const pcm = await renderPlanWindowSampledFloat32(plan, t, dur, ffmpegPath);
+            const pcm = await renderPlanWindowSampledFloat32(plan, t, dur, ffmpegPath, {
+              signal: opts?.signal,
+              timeoutMs,
+            });
             const buf = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
             if (!proc.stdin.write(buf)) {
               await new Promise<void>((res) => proc.stdin.once('drain', res));
@@ -776,8 +919,12 @@ export async function mixAudioToFile(
           }
           proc.stdin.end();
         } catch (err) {
-          proc.kill();
-          reject(err);
+          killProcessTree(proc);
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(err);
+          }
         }
       })();
     });
@@ -797,6 +944,9 @@ export async function mixAudioToFile(
   try {
     await writeFile(scriptPath, scriptSpec.filterComplexScript, 'utf8');
     const filterFlag = await resolveFilterComplexFileFlag(ffmpegPath);
+    if (opts?.signal?.aborted) {
+      throw createAbortError('混音导出已取消');
+    }
     const args: string[] = ['-hide_banner', '-loglevel', 'error', '-y'];
     if (scriptSpec.inputs.length === 0) {
       const lavfiGraph = scriptSpec.filterComplexScript.replace(/\[[^\]]+\]\s*$/, '');
@@ -817,14 +967,47 @@ export async function mixAudioToFile(
         windowsHide: true,
         stdio: ['ignore', 'ignore', 'pipe'],
       });
+      activeProcs.add(proc);
       let stderr = '';
+      let timedOut = false;
+      let settled = false;
+
+      const onAbort = () => killProcessTree(proc);
+      const timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTree(proc);
+      }, timeoutMs);
+      timer.unref?.();
+      opts?.signal?.addEventListener('abort', onAbort, { once: true });
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        opts?.signal?.removeEventListener('abort', onAbort);
+        activeProcs.delete(proc);
+      };
+
       proc.stderr.on('data', (c: Buffer) => {
         if (stderr.length < 4096) stderr += c.toString('utf8');
       });
-      proc.on('error', reject);
+      proc.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      });
       proc.on('close', (code) => {
-        if (code === 0 && existsSync(outNorm)) resolve();
-        else reject(new Error(`混音导出失败 (${code}): ${stderr}`));
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (opts?.signal?.aborted) {
+          reject(createAbortError('混音导出已取消'));
+        } else if (timedOut) {
+          reject(new Error(`混音导出超时 (${timeoutMs}ms)`));
+        } else if (code === 0 && existsSync(outNorm)) {
+          resolve();
+        } else {
+          reject(new Error(`混音导出失败 (${code}): ${stderr}`));
+        }
       });
     });
 

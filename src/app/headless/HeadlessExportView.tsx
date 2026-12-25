@@ -99,7 +99,7 @@ export function HeadlessExportView() {
       try {
         const initPayload = await bridge.getJob();
         if (cancelled) return;
-        const { job, projectDoc, decodeBaseUrl, decodeToken, pipePort, pipeToken, importedFonts } = initPayload;
+        const { job, projectDoc, decodeBaseUrl, decodeToken, importedFonts } = initPayload;
         if (Array.isArray(importedFonts) && importedFonts.length > 0) {
           sharedFontRegistry.registerImportedFonts(importedFonts, decodeBaseUrl, decodeToken);
         }
@@ -220,7 +220,6 @@ export function HeadlessExportView() {
             renderBackend: lastBackend,
             pixelFormat: passPixelFormat,
           });
-          await bridge.connectStream(pipePort, pipeToken);
 
           if (job.kind === 'export') {
             const total = Math.max(1, job.endFrameExclusive - job.startFrame);
@@ -257,6 +256,7 @@ export function HeadlessExportView() {
             let firstWriteErr: unknown = null;
             if (useAsyncPipeline) {
               const PBO_RING_SIZE = 3;
+              const MAX_INFLIGHT_READBACKS = Math.min(3, PBO_RING_SIZE);
               const frameByteLen =
                 passPixelFormat === 'nv12'
                   ? Math.floor((job.width * job.height * 3) / 2)
@@ -266,8 +266,7 @@ export function HeadlessExportView() {
                 () => new Uint8Array(frameByteLen),
               );
               const writeSlots: Array<Promise<void> | null> = [null, null, null];
-              let pendingTicket: ReadbackTicket | null = null;
-              let pendingFrameIdx = -1;
+              const pendingQueue: Array<{ ticket: ReadbackTicket; frameIdx: number }> = [];
               let fallbackSlotCursor = 0;
 
               const readSyncIntoSlot = (slotIdx: number): Uint8Array => {
@@ -277,6 +276,38 @@ export function HeadlessExportView() {
                 }
                 writeBufs[slotIdx]!.set(pixels.subarray(0, frameByteLen));
                 return writeBufs[slotIdx]!;
+              };
+
+              const finishOldestPending = async (): Promise<void> => {
+                const entry = pendingQueue.shift();
+                if (!entry) return;
+                const { ticket, frameIdx: prevFrame } = entry;
+                if (writeSlots[ticket.slot]) {
+                  await writeSlots[ticket.slot];
+                  writeSlots[ticket.slot] = null;
+                }
+                if (firstWriteErr !== null) throw firstWriteErr;
+                const readBuf = await compositor.finishAsyncReadback!(
+                  ticket,
+                  writeBufs[ticket.slot],
+                );
+                writeSlots[ticket.slot] = bridge
+                  .writeRawFrame(prevFrame, readBuf)
+                  .catch((err) => {
+                    writeErrors.add(err);
+                    if (firstWriteErr === null) firstWriteErr = err;
+                  });
+                planCache.delete(prevFrame);
+              };
+
+              const drainAllWriteSlots = async (): Promise<void> => {
+                for (let s = 0; s < writeSlots.length; s += 1) {
+                  if (writeSlots[s]) {
+                    await writeSlots[s];
+                    writeSlots[s] = null;
+                  }
+                }
+                if (firstWriteErr !== null) throw firstWriteErr;
               };
 
               try {
@@ -305,25 +336,29 @@ export function HeadlessExportView() {
                     recordAssistTel(tel);
 
                     if (tel.backend === 'cpu-fallback' || tel.invalidatedPendingReadbacks === true) {
-                      if (pendingTicket !== null) {
-                        compositor.discardPendingReadbacks?.();
-                        const prevSlot = pendingTicket.slot;
-                        const prevFrame = pendingFrameIdx;
-                        pendingTicket = null;
-                        pendingFrameIdx = -1;
-                        if (writeSlots[prevSlot]) {
-                          await writeSlots[prevSlot];
-                          writeSlots[prevSlot] = null;
+                      compositor.discardPendingReadbacks?.();
+                      if (pendingQueue.length > 0) {
+                        pendingQueue.sort((a, b) => a.frameIdx - b.frameIdx);
+                        await drainAllWriteSlots();
+                        while (pendingQueue.length > 0) {
+                          const entry = pendingQueue.shift()!;
+                          const prevSlot = entry.ticket.slot;
+                          if (writeSlots[prevSlot]) {
+                            await writeSlots[prevSlot];
+                            writeSlots[prevSlot] = null;
+                          }
+                          if (firstWriteErr !== null) throw firstWriteErr;
+                          const prevPlan = getPlan(entry.frameIdx);
+                          await compositor.renderFrame(prevPlan, textures, videoPool);
+                          const prevOut = readSyncIntoSlot(prevSlot);
+                          inWriteFrame = true;
+                          await bridge.writeRawFrame(entry.frameIdx, prevOut);
+                          inWriteFrame = false;
+                          planCache.delete(entry.frameIdx);
                         }
-                        if (firstWriteErr !== null) throw firstWriteErr;
-                        const prevPlan = getPlan(prevFrame);
-                        await compositor.renderFrame(prevPlan, textures, videoPool);
-                        const prevOut = readSyncIntoSlot(prevSlot);
-                        inWriteFrame = true;
-                        await bridge.writeRawFrame(prevFrame, prevOut);
-                        inWriteFrame = false;
-                        planCache.delete(prevFrame);
                         await compositor.renderFrame(plan, textures, videoPool);
+                      } else {
+                        await drainAllWriteSlots();
                       }
 
                       let hasExited = false;
@@ -351,27 +386,8 @@ export function HeadlessExportView() {
                       inWriteFrame = false;
                       planCache.delete(f);
                     } else {
-                      if (pendingTicket !== null) {
-                        const ticket = pendingTicket;
-                        const prevFrame = pendingFrameIdx;
-                        pendingTicket = null;
-                        pendingFrameIdx = -1;
-                        if (writeSlots[ticket.slot]) {
-                          await writeSlots[ticket.slot];
-                          writeSlots[ticket.slot] = null;
-                        }
-                        if (firstWriteErr !== null) throw firstWriteErr;
-                        const readBuf = await compositor.finishAsyncReadback!(
-                          ticket,
-                          writeBufs[ticket.slot],
-                        );
-                        writeSlots[ticket.slot] = bridge
-                          .writeRawFrame(prevFrame, readBuf)
-                          .catch((err) => {
-                            writeErrors.add(err);
-                            if (firstWriteErr === null) firstWriteErr = err;
-                          });
-                        planCache.delete(prevFrame);
+                      while (pendingQueue.length >= MAX_INFLIGHT_READBACKS) {
+                        await finishOldestPending();
                       }
 
                       let hasExited = false;
@@ -388,9 +404,12 @@ export function HeadlessExportView() {
 
                       const nextTicket = compositor.beginAsyncReadback?.(passPixelFormat) ?? null;
                       if (nextTicket) {
-                        pendingTicket = nextTicket;
-                        pendingFrameIdx = f;
+                        pendingQueue.push({ ticket: nextTicket, frameIdx: f });
                       } else {
+                        while (pendingQueue.length > 0) {
+                          await finishOldestPending();
+                        }
+                        await drainAllWriteSlots();
                         const slot = fallbackSlotCursor % PBO_RING_SIZE;
                         fallbackSlotCursor += 1;
                         if (writeSlots[slot]) {
@@ -413,27 +432,8 @@ export function HeadlessExportView() {
                     }
                   }
 
-                  if (firstWriteErr === null && pendingTicket !== null) {
-                    const ticket = pendingTicket;
-                    const prevFrame = pendingFrameIdx;
-                    pendingTicket = null;
-                    pendingFrameIdx = -1;
-                    if (writeSlots[ticket.slot]) {
-                      await writeSlots[ticket.slot];
-                      writeSlots[ticket.slot] = null;
-                    }
-                    if (firstWriteErr !== null) throw firstWriteErr;
-                    const readBuf = await compositor.finishAsyncReadback!(
-                      ticket,
-                      writeBufs[ticket.slot],
-                    );
-                    writeSlots[ticket.slot] = bridge
-                      .writeRawFrame(prevFrame, readBuf)
-                      .catch((err) => {
-                        writeErrors.add(err);
-                        if (firstWriteErr === null) firstWriteErr = err;
-                      });
-                    planCache.delete(prevFrame);
+                  while (firstWriteErr === null && pendingQueue.length > 0) {
+                    await finishOldestPending();
                   }
                   await Promise.all(writeSlots.map((p) => p ?? Promise.resolve()));
                   if (firstWriteErr !== null) throw firstWriteErr;

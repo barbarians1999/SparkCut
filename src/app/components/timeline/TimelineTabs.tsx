@@ -3,6 +3,7 @@ import { ArrowLeft, ChevronDown, Copy, Plus, Smartphone, Trash2 } from 'lucide-r
 import type { ProjectDoc, TimelineDoc } from '../../../core/types';
 import { useT } from '../../i18n/locale';
 import { SegmentedTabsContainer } from '../ui/SegmentedTabs';
+import { ModalShell } from '../ui/ModalShell';
 import { formatAspectRatioText, sequenceReferencesTo } from './timelineUtils';
 
 export interface TimelineTabsProps {
@@ -267,8 +268,11 @@ export function TimelineTabs({
       )}
 
       {confirmDeleteOpen && (
-        <div className="zrjd-modal-backdrop" onClick={() => setConfirmDeleteOpen(false)}>
-          <div className="zrjd-modal zrjd-tl-confirm-modal" onClick={(e) => e.stopPropagation()}>
+        <ModalShell
+          ariaLabel={tt('删除草稿', 'Delete Draft')}
+          onClose={() => setConfirmDeleteOpen(false)}
+          modalClassName="zrjd-tl-confirm-modal"
+        >
             <div className="zrjd-modal-header">
               <h3>{tt('删除草稿', 'Delete Draft')}</h3>
             </div>
@@ -297,8 +301,7 @@ export function TimelineTabs({
                 {tt('确认删除', 'Delete')}
               </button>
             </div>
-          </div>
-        </div>
+        </ModalShell>
       )}
     </div>
   );

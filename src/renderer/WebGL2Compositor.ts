@@ -53,6 +53,10 @@ import {
   pixelMatrixToClipMvp,
 } from './transform25d';
 
+const MAX_FAILED_PROGRAMS = 128;
+const MAX_LUT_TEXTURES = 32;
+const MAX_ASSIST_STATE = 256;
+
 function compileShader(gl: WebGL2RenderingContext, type: number, src: string): WebGLShader {
   const sh = gl.createShader(type);
   if (!sh) throw new Error('WebGL2 createShader failed');
@@ -377,6 +381,10 @@ export class WebGL2Compositor implements UnifiedCompositor {
         prog = linkProgram(gl, vs, frag);
       } catch (err) {
         const error = err instanceof Error ? err : new Error(String(err));
+        if (this.failedPrograms.size >= MAX_FAILED_PROGRAMS) {
+          const oldestKey = this.failedPrograms.keys().next().value;
+          if (oldestKey !== undefined) this.failedPrograms.delete(oldestKey);
+        }
         this.failedPrograms.set(key, error);
         throw error;
       }
@@ -680,10 +688,22 @@ export class WebGL2Compositor implements UnifiedCompositor {
       return this.dummyLut;
     }
     let tex = this.lutTextures.get(lut.data);
-    if (!tex) {
-      tex = this.uploadLut3d(lut.size, lut.data);
+    if (tex) {
+      this.lutTextures.delete(lut.data);
       this.lutTextures.set(lut.data, tex);
+      return tex;
     }
+    const gl = this.gl!;
+    while (this.lutTextures.size >= MAX_LUT_TEXTURES) {
+      const oldest = this.lutTextures.entries().next().value as
+        | [Float32Array, WebGLTexture]
+        | undefined;
+      if (!oldest) break;
+      this.lutTextures.delete(oldest[0]);
+      gl.deleteTexture(oldest[1]);
+    }
+    tex = this.uploadLut3d(lut.size, lut.data);
+    this.lutTextures.set(lut.data, tex);
     return tex;
   }
 
@@ -860,7 +880,22 @@ export class WebGL2Compositor implements UnifiedCompositor {
       const prev = this.assistState.get(key);
       const failures = (prev?.failures ?? 0) + 1;
       const stickyUntil = failures >= 3 ? Infinity : this.frameSeq + 300;
+      if (prev) {
+        this.assistState.delete(key);
+      }
       this.assistState.set(key, { failures, stickyUntil, reason: msg });
+      if (this.assistState.size > MAX_ASSIST_STATE) {
+        for (const [k, entry] of this.assistState) {
+          if (this.frameSeq >= entry.stickyUntil) {
+            this.assistState.delete(k);
+          }
+        }
+        while (this.assistState.size > MAX_ASSIST_STATE) {
+          const oldestKey = this.assistState.keys().next().value;
+          if (oldestKey === undefined) break;
+          this.assistState.delete(oldestKey);
+        }
+      }
     }
     this.frameAssistCount += 1;
     if (this.frameAssistReasons.length < 3 && !this.frameAssistReasons.includes(msg)) {
@@ -2255,7 +2290,9 @@ export class WebGL2Compositor implements UnifiedCompositor {
       }
     }
     this.uploadedSurfaceCache.clear();
+    this.programs.clear();
     this.failedPrograms.clear();
+    this.lutTextures.clear();
     this.assistState.clear();
     this.cpuAssist = null;
     this.freeNv12Textures.clear();

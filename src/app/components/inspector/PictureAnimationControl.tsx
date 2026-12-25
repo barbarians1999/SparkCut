@@ -7,6 +7,7 @@ import {
 import { resolvePictureAnimation, resolvePictureComboAnimation } from '../../../core/keyframes';
 import type { TimelineItem } from '../../../core/types';
 import { useT } from '../../i18n/locale';
+import { toHexColor } from './inspectorUtils';
 import { ScalarControl } from './ScalarControl';
 import { SegmentedTabsContainer, SlideTabPanel } from '../ui/SegmentedTabs';
 import { PictureAnimMiniBadge } from '../library/LibraryLivePreviews';
@@ -61,6 +62,8 @@ const TITLE_ANIM_EN: Record<string, { entrance: string; exit: string }> = {
   'slide-down': { entrance: 'Slide Down', exit: 'Slide Down' },
   'slide-left': { entrance: 'Slide Left', exit: 'Slide Left' },
   'slide-right': { entrance: 'Slide Right', exit: 'Slide Right' },
+  'whip-left': { entrance: 'Whip Left In', exit: 'Whip Left Out' },
+  'whip-right': { entrance: 'Whip Right In', exit: 'Whip Right Out' },
   scale: { entrance: 'Scale Pop', exit: 'Scale Shrink' },
   typewriter: { entrance: 'Typewriter In', exit: 'Typewriter Wipe' },
   wipe: { entrance: 'Wipe Reveal', exit: 'Wipe Hide' },
@@ -186,6 +189,13 @@ export function PictureAnimationControl({
       : options.filter((opt) => opt.id === 'none' || groupFor(opt.id) === group);
 
   const currentOpt = options.find((opt) => opt.id === activeValue);
+  const showTypewriterCursorControls =
+    isText && (item.props?.entrance === 'typewriter' || item.props?.exit === 'typewriter');
+  const typewriterCursorEnabled = item.props?.typewriterCursor === true;
+  const typewriterCursorColorHex = toHexColor(
+    item.props?.typewriterCursorColor,
+    toHexColor(item.props?.color, '#ffffff'),
+  );
 
   return (
     <div className="zrjd-picture-anim" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -338,6 +348,31 @@ export function PictureAnimationControl({
             {tt(
               '组合动画会在片段持续期间循环微微动起来，预览和导出效果完全一致。',
               'Combo motion animates continuously throughout the clip in both preview and export.',
+            )}
+          </div>
+        )}
+        {showTypewriterCursorControls && tab !== 'combo' && (
+          <div className="zrjd-insp-style-pills" style={{ justifyContent: 'space-between' }}>
+            <label className="zrjd-check-row">
+              <input
+                type="checkbox"
+                disabled={disabled}
+                checked={typewriterCursorEnabled}
+                onChange={(e) => onChange('typewriterCursor', e.target.checked)}
+              />
+              <span>{tt('打字机光标', 'Typewriter Cursor')}</span>
+            </label>
+            {typewriterCursorEnabled && (
+              <label className="zrjd-insp-color-chip" title={tt('光标颜色', 'Cursor Color')}>
+                <span>{tt('光标色', 'Color')}</span>
+                <input
+                  type="color"
+                  aria-label={tt('光标颜色', 'Cursor Color')}
+                  disabled={disabled}
+                  value={typewriterCursorColorHex}
+                  onChange={(e) => onChange('typewriterCursorColor', e.target.value)}
+                />
+              </label>
             )}
           </div>
         )}

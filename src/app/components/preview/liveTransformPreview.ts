@@ -22,10 +22,9 @@ import type {
 } from '../../../core/types';
 import { measureCaptionOverlayGeometry } from '../../../layers/captions';
 import { sharedFontRegistry } from '../../../layers/FontRegistry';
-import { measureTextWithSpacing, setCanvasFont } from '../../../layers/canvasBackend';
+import type { Canvas2DContextLike } from '../../../layers/canvasBackend';
 import {
-  TEXT_ANCHOR_MARGIN_X,
-  TEXT_ANCHOR_MARGIN_Y,
+  computeTextLayoutBox,
   resolveTextStyle,
   resolveVectorShape,
 } from '../../../layers/textAndShapes';
@@ -188,48 +187,6 @@ function getMeasureCtx(): CanvasRenderingContext2D | null {
   return measureCtx;
 }
 
-function wrapLinesWidth(
-  ctx: CanvasRenderingContext2D | null,
-  text: string,
-  maxWidth: number,
-  fontSize: number,
-  letterSpacing: number,
-): number[] {
-  const paragraphs = text.split('\n');
-  const widths: number[] = [];
-  const safeMax = Math.max(40, maxWidth);
-  const measureStr = (s: string): number => {
-    if (!s) return 0;
-    if (ctx) {
-      return measureTextWithSpacing(ctx, s, letterSpacing);
-    }
-    let w = 0;
-    for (const ch of s) {
-      w += /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? fontSize : fontSize * 0.56;
-    }
-    return w + Math.max(0, s.length - 1) * letterSpacing;
-  };
-
-  for (const para of paragraphs) {
-    if (!para) {
-      widths.push(0);
-      continue;
-    }
-    let current = '';
-    for (const ch of Array.from(para)) {
-      const next = current + ch;
-      if (current && measureStr(next) > safeMax) {
-        widths.push(measureStr(current));
-        current = ch === ' ' ? '' : ch;
-      } else {
-        current = next;
-      }
-    }
-    if (current) widths.push(measureStr(current));
-  }
-  return widths.length ? widths : [0];
-}
-
 function findMediaAsset(
   project: ProjectDoc,
   item: Pick<TimelineItem, 'sourceAssetId' | 'src'>,
@@ -280,57 +237,12 @@ export function measureItemBaseRect(
   let rect = fullCanvas;
 
   if (item.kind === 'text') {
-    const style = resolveTextStyle(item.props ?? {});
+    const style = resolveTextStyle(item.props ?? {}, sharedFontRegistry);
     const dw = item.width && item.width > 0 ? item.width : 1920;
     const dh = item.height && item.height > 0 ? item.height : 1080;
     const fitScale = Math.min(W / dw, H / dh);
-    const ctx = getMeasureCtx();
-    if (ctx) {
-      setCanvasFont(ctx, {
-        fontStyle: style.fontStyle,
-        fontWeight: style.fontWeight,
-        fontSize: style.fontSize,
-        fontFamily: style.fontFamily,
-        letterSpacing: style.letterSpacing,
-      });
-    }
-    const maxTextW =
-      style.maxWidth !== undefined
-        ? Math.max(80, style.maxWidth)
-        : Math.max(120, dw - TEXT_ANCHOR_MARGIN_X * 2);
-    const lineWidths = wrapLinesWidth(ctx, style.text, maxTextW, style.fontSize, style.letterSpacing);
-    const lineAdvance = style.fontSize * style.lineHeight;
-    const measuredTextW = Math.max(style.fontSize * 0.5, ...lineWidths);
-    const textBlockW =
-      style.maxWidth !== undefined ? Math.max(maxTextW, measuredTextW) : measuredTextW;
-    const textBlockH = Math.max(lineAdvance, lineWidths.length * lineAdvance);
-    const accentLeft = style.accentBarPosition === 'left' ? style.accentBarWidth : 0;
-    const accentTop = style.accentBarPosition === 'top' ? style.accentBarWidth : 0;
-    const extraUnderline =
-      style.underlineMode === 'per-line-baseline'
-        ? style.underlineOffsetPx + style.underlineThickness + 2
-        : 0;
-    const padL = style.backgroundPaddingX + accentLeft;
-    const padR = style.backgroundPaddingX;
-    const padT = style.backgroundPaddingY + accentTop;
-    const padB = style.backgroundPaddingY + extraUnderline;
-    const boxW = textBlockW + padL + padR;
-    const boxH = textBlockH + padT + padB;
-
-    let boxX = (dw - boxW) / 2;
-    let boxY = (dh - boxH) / 2;
-    if (style.anchor === 'top-left') {
-      boxX = TEXT_ANCHOR_MARGIN_X;
-      boxY = TEXT_ANCHOR_MARGIN_Y;
-    } else if (style.anchor === 'middle-left') {
-      boxX = TEXT_ANCHOR_MARGIN_X;
-      boxY = (dh - boxH) / 2;
-    } else {
-      if (style.align === 'left') boxX = TEXT_ANCHOR_MARGIN_X;
-      else if (style.align === 'right') boxX = dw - TEXT_ANCHOR_MARGIN_X - boxW;
-      else boxX = (dw - boxW) / 2;
-      boxY = (dh - boxH) / 2;
-    }
+    const ctx = getMeasureCtx() as unknown as Canvas2DContextLike | null;
+    const { boxW, boxH, boxX, boxY } = computeTextLayoutBox(ctx, style, dw, dh);
 
     rect = {
       x: (W - dw * fitScale) / 2 + boxX * fitScale,

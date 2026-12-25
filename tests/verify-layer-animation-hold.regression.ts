@@ -122,6 +122,8 @@ async function main(): Promise<void> {
     'slide-down',
     'slide-left',
     'slide-right',
+    'whip-left',
+    'whip-right',
     'scale',
     'typewriter',
     'wipe',
@@ -130,8 +132,8 @@ async function main(): Promise<void> {
     'tracking',
   ];
 
-  // 1. Direct raw Canvas render byte-equality check on hold frames for all 16 TextEntrances
-  console.log('=== [1/4] Verifying byte-identical hold output across all 16 TextEntrances ===');
+  // 1. Direct raw Canvas render byte-equality check on hold frames for all 18 TextEntrances
+  console.log('=== [1/4] Verifying byte-identical hold output across all 18 TextEntrances ===');
   for (const ent of entrances) {
     const c1 = createSurfaceCanvas(W, H);
     const c2 = createSurfaceCanvas(W, H);

@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { chmod, unlink } from 'node:fs/promises';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
 import path from 'node:path';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -12,6 +12,8 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import type { SessionOwner } from '../core/contracts';
 import { isPidAlive, atomicWriteFile } from '../core/projectStore';
+import { readJsonBody, sendJson } from '../platform/httpUtils';
+import { readPackageVersion } from '../platform/processUtils';
 import type { SessionEngine } from './SessionEngine';
 import { ALL_MCP_TOOLS } from './toolCatalog';
 
@@ -57,24 +59,6 @@ const MAX_POST_BYTES = 4 * 1024 * 1024;
 const SESSION_IDLE_MS = 60 * 60 * 1000;
 const SESSION_LIMIT = 64;
 const MIN_PERSISTENT_TOKEN_LEN = 16;
-
-function readPackageVersion(): string {
-  const candidates = [
-    path.join(process.cwd(), 'package.json'),
-    path.resolve(import.meta.dirname ?? process.cwd(), '../../package.json'),
-  ];
-  for (const p of candidates) {
-    if (existsSync(p)) {
-      try {
-        const parsed = JSON.parse(readFileSync(p, 'utf8')) as { version?: string };
-        if (typeof parsed.version === 'string' && parsed.version.trim()) return parsed.version.trim();
-      } catch {
-        // ignore
-      }
-    }
-  }
-  return '0.2.6';
-}
 
 function toStructuredObject(value: unknown): Record<string, unknown> {
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
@@ -143,26 +127,6 @@ export async function startStdioMcpServer(
       await server.close();
     },
   };
-}
-
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(body));
-}
-
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let bytes = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    bytes += buf.length;
-    if (bytes > MAX_POST_BYTES) {
-      throw new Error('Request body exceeds 4 MiB limit');
-    }
-    chunks.push(buf);
-  }
-  if (bytes === 0) throw new Error('Empty request body');
-  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
 }
 
 interface ActiveHttpMcpSession {
@@ -298,7 +262,7 @@ export async function startHttpMcpServer(
 
       if (url.pathname === '/api/tool' && req.method === 'POST') {
         try {
-          const body = (await readJsonBody(req)) as { tool?: string; args?: Record<string, unknown> };
+          const body = (await readJsonBody(req, MAX_POST_BYTES)) as { tool?: string; args?: Record<string, unknown> };
           if (!body || typeof body.tool !== 'string') {
             sendJson(res, 400, { ok: false, error: 'Missing tool name' });
             return;
@@ -319,7 +283,7 @@ export async function startHttpMcpServer(
       let parsedBody: unknown;
       if (req.method === 'POST') {
         try {
-          parsedBody = await readJsonBody(req);
+          parsedBody = await readJsonBody(req, MAX_POST_BYTES);
         } catch (err) {
           sendJson(res, 400, {
             jsonrpc: '2.0',

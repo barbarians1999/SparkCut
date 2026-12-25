@@ -1,9 +1,6 @@
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { copyFile, readFile } from 'node:fs/promises';
-import http from 'node:http';
-import net from 'node:net';
 import path from 'node:path';
 import { DirectoryWatchController } from '../electron/directoryWatch';
 import {
@@ -22,12 +19,9 @@ import {
   inspectImageCompatibility,
   inspectImageHeaderBytes,
 } from '../src/media/imageCompatibility';
-import {
-  findElectronBinary,
-  findElectronMainEntry,
-  HeadlessExportRunner,
-} from '../src/server/HeadlessExportRunner';
+import { HeadlessExportRunner } from '../src/server/HeadlessExportRunner';
 import { SessionEngine } from '../src/server/SessionEngine';
+import { ElectronCdpSession } from './cdp-test-harness';
 import {
   assert,
   assertNonBlankSurface,
@@ -36,294 +30,13 @@ import {
   decodeImageToRgba,
   ensureDir,
   getFfmpegBins,
-  REPO_ROOT,
   runProcess,
   synthesizeTestImage,
   synthesizeTestMp4,
   TEST_DATA_ROOT,
 } from './test-helpers';
 
-// ── CDP & Process Helpers ─────────────────────────────────────────────────────
-
-async function getFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 0;
-      srv.close((err) => (err ? reject(err) : resolve(port)));
-    });
-  });
-}
-
-function httpGetJson<T>(url: string): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const req = http.get(url, (res) => {
-      let body = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => {
-        body += chunk;
-      });
-      res.on('end', () => {
-        if ((res.statusCode ?? 500) >= 400) {
-          reject(new Error(`HTTP ${res.statusCode}: ${body}`));
-          return;
-        }
-        try {
-          resolve(JSON.parse(body) as T);
-        } catch (err) {
-          reject(err);
-        }
-      });
-    });
-    req.on('error', reject);
-  });
-}
-
-interface CdpTarget {
-  id: string;
-  type: string;
-  title: string;
-  url: string;
-  webSocketDebuggerUrl?: string;
-}
-
-class CdpClient {
-  private ws: WebSocket;
-  private nextId = 1;
-  private pending = new Map<
-    number,
-    { resolve: (val: unknown) => void; reject: (err: Error) => void }
-  >();
-
-  private constructor(ws: WebSocket) {
-    this.ws = ws;
-    ws.addEventListener('message', (event) => {
-      const raw = typeof event.data === 'string' ? event.data : String(event.data);
-      const msg = JSON.parse(raw) as {
-        id?: number;
-        result?: unknown;
-        error?: { code?: number; message?: string };
-      };
-      if (typeof msg.id === 'number') {
-        const entry = this.pending.get(msg.id);
-        if (entry) {
-          this.pending.delete(msg.id);
-          if (msg.error) {
-            entry.reject(new Error(`CDP error (${msg.error.code}): ${msg.error.message}`));
-          } else {
-            entry.resolve(msg.result);
-          }
-        }
-      }
-    });
-    ws.addEventListener('close', () => {
-      for (const entry of this.pending.values()) {
-        entry.reject(new Error('CDP WebSocket closed'));
-      }
-      this.pending.clear();
-    });
-  }
-
-  static async connect(wsUrl: string): Promise<CdpClient> {
-    const ws = new WebSocket(wsUrl);
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('CDP WebSocket connect timeout')), 10_000);
-      ws.addEventListener('open', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      ws.addEventListener('error', (ev) => {
-        clearTimeout(timer);
-        reject(new Error(`CDP WebSocket error: ${String((ev as { message?: string }).message ?? ev)}`));
-      });
-    });
-    const client = new CdpClient(ws);
-    await client.send('Page.enable');
-    await client.send('Runtime.enable');
-    return client;
-  }
-
-  send<T = Record<string, unknown>>(method: string, params?: Record<string, unknown>): Promise<T> {
-    const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (this.pending.has(id)) {
-          this.pending.delete(id);
-          reject(new Error(`CDP call timed out: ${method}`));
-        }
-      }, 20_000);
-      this.pending.set(id, {
-        resolve: (val) => {
-          clearTimeout(timer);
-          resolve(val as T);
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  async evalJs<T>(expression: string): Promise<T> {
-    const res = await this.send<{
-      result?: { value?: T; description?: string; type?: string };
-      exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (res.exceptionDetails) {
-      throw new Error(
-        `Runtime.evaluate exception: ${res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? 'unknown'}`,
-      );
-    }
-    return res.result?.value as T;
-  }
-
-  async waitFor<T>(fnExpr: string, desc: string, timeoutMs = 15_000): Promise<T> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const val = await this.evalJs<T>(fnExpr);
-        if (val) return val;
-      } catch {
-        // ignore transient eval errors
-      }
-      await new Promise((r) => setTimeout(r, 120));
-    }
-    throw new Error(`Timed out waiting for: ${desc}`);
-  }
-
-  async dispatchMouseDrag(
-    x0: number,
-    y0: number,
-    x1: number,
-    y1: number,
-    steps = 5,
-  ): Promise<void> {
-    await this.send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: Math.round(x0),
-      y: Math.round(y0),
-    });
-    await this.send('Input.dispatchMouseEvent', {
-      type: 'mousePressed',
-      x: Math.round(x0),
-      y: Math.round(y0),
-      button: 'left',
-      clickCount: 1,
-    });
-    for (let i = 1; i <= steps; i += 1) {
-      const t = i / steps;
-      await this.send('Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x: Math.round(x0 + (x1 - x0) * t),
-        y: Math.round(y0 + (y1 - y0) * t),
-        buttons: 1,
-      });
-    }
-    await this.send('Input.dispatchMouseEvent', {
-      type: 'mouseReleased',
-      x: Math.round(x1),
-      y: Math.round(y1),
-      button: 'left',
-      clickCount: 1,
-    });
-  }
-
-  async dispatchClick(x: number, y: number, clickCount = 1): Promise<void> {
-    await this.send('Input.dispatchMouseEvent', {
-      type: 'mouseMoved',
-      x: Math.round(x),
-      y: Math.round(y),
-    });
-    for (let c = 1; c <= clickCount; c += 1) {
-      await this.send('Input.dispatchMouseEvent', {
-        type: 'mousePressed',
-        x: Math.round(x),
-        y: Math.round(y),
-        button: 'left',
-        clickCount: c,
-      });
-      await this.send('Input.dispatchMouseEvent', {
-        type: 'mouseReleased',
-        x: Math.round(x),
-        y: Math.round(y),
-        button: 'left',
-        clickCount: c,
-      });
-    }
-  }
-
-  close(): void {
-    try {
-      this.ws.close();
-    } catch {
-      // ignore
-    }
-  }
-}
-
-async function waitForPageWsUrl(port: number, timeoutMs = 20_000): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const targets = await httpGetJson<CdpTarget[]>(`http://127.0.0.1:${port}/json/list`);
-      const page = targets.find(
-        (t) =>
-          t.type === 'page' &&
-          Boolean(t.webSocketDebuggerUrl) &&
-          !t.url.startsWith('devtools://'),
-      );
-      if (page?.webSocketDebuggerUrl) return page.webSocketDebuggerUrl;
-    } catch {
-      // ignore
-    }
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  throw new Error(`CDP page target did not appear on port ${port}`);
-}
-
-async function listChildPidsWindows(parentPid: number): Promise<number[]> {
-  if (process.platform !== 'win32') return [];
-  const res = await runProcess('pwsh', [
-    '-NoProfile',
-    '-Command',
-    `Get-CimInstance Win32_Process -Filter "ParentProcessId = ${parentPid}" | Select-Object -ExpandProperty ProcessId`,
-  ]).catch(() => ({ stdout: '', stderr: '', exitCode: 1 }));
-  return res.stdout
-    .split(/\r?\n/)
-    .map((s) => Number(s.trim()))
-    .filter((n) => Number.isFinite(n) && n > 0);
-}
-
-async function isPidRunning(pid: number): Promise<boolean> {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function killProcessTree(pid: number): Promise<void> {
-  if (pid <= 0) return;
-  if (process.platform === 'win32') {
-    await runProcess('taskkill', ['/PID', String(pid), '/T', '/F']).catch(() => {});
-  } else {
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // ignore
-    }
-  }
-}
+// Shared CDP & Electron lifecycle helpers live in ./cdp-test-harness
 
 // ── [1/5] Full Visual Frame-by-Frame Parity (WebGL2 vs CPU vs High-Quality Export) ─
 
@@ -1093,7 +806,7 @@ async function testWorkflows(workDir: string): Promise<void> {
     const cam1Asset = imp.imported.find((a) => a.name.includes('cam1_sync'))!;
     const cam2Asset = imp.imported.find((a) => a.name.includes('cam2_sync'))!;
 
-    // 4a: replace_clip_slot preserves startFrame, durationInFrames, transitions, effects, keyframes
+    // 4a: replace_clip_slot updates name/sourceFilename/originalFilePath while preserving startFrame, durationInFrames, transitions, effects, filters, keyframes, transform, fades
     const addSlotRes = (await engine.executeTool(
       'edit_item',
       {
@@ -1113,6 +826,10 @@ async function testWorkflows(workDir: string): Promise<void> {
             track: 'V1',
             startFrame: 30,
             durationInFrames: 60,
+            transform: { x: 48, y: -24, scale: 0.85, rotation: 5, opacity: 0.9 },
+            filters: { brightness: 1.12, contrast: 1.08, saturate: 0.95, blur: 1 },
+            fadeInFrames: 6,
+            fadeOutFrames: 9,
             effects: [{ assetId: 'builtin:fx-sepia', propertyOverrides: { intensity: 0.6 } }],
             keyframes: {
               opacity: [{ frame: 0, value: 0.4 }, { frame: 59, value: 1.0 }],
@@ -1155,10 +872,37 @@ async function testWorkflows(workDir: string): Promise<void> {
     const afterReplace = await readProject(projectId, dataDir);
     const repTl = afterReplace.timelines[afterReplace.activeTimelineId]!;
     const repItem = repTl.items[slotId]!;
+    const fullAssetB = afterReplace.media[assetB.id]!;
     assert(repItem.sourceAssetId === assetB.id, 'replace_clip_slot did not swap sourceAssetId');
+    assert(repItem.src === fullAssetB.src, 'replace_clip_slot did not swap src');
+    assert(repItem.name === fullAssetB.name, `replace_clip_slot did not update name: got ${repItem.name} vs ${fullAssetB.name}`);
+    assert(
+      repItem.sourceFilename === (fullAssetB.sourceFilename ?? fullAssetB.name),
+      `replace_clip_slot did not update sourceFilename: got ${String(repItem.sourceFilename)}`,
+    );
+    assert(
+      repItem.originalFilePath === (fullAssetB.originalFilePath ?? fullAssetB.src),
+      `replace_clip_slot did not update originalFilePath: got ${String(repItem.originalFilePath)}`,
+    );
     assert(repItem.startFrame === 30 && repItem.durationInFrames === 60, 'replace_clip_slot altered slot timing');
     assert((repItem.effects?.length ?? 0) === 1 && repItem.effects![0]!.assetId === 'builtin:fx-sepia', 'replace_clip_slot lost effects');
+    assert(
+      repItem.filters?.brightness === 1.12 &&
+        repItem.filters?.contrast === 1.08 &&
+        repItem.filters?.saturate === 0.95 &&
+        repItem.filters?.blur === 1,
+      `replace_clip_slot lost filters: ${JSON.stringify(repItem.filters)}`,
+    );
     assert((repItem.keyframes?.opacity?.length ?? 0) === 2, 'replace_clip_slot lost keyframes');
+    assert(
+      repItem.transform?.x === 48 &&
+        repItem.transform?.y === -24 &&
+        repItem.transform?.scale === 0.85 &&
+        repItem.transform?.rotation === 5 &&
+        repItem.transform?.opacity === 0.9,
+      `replace_clip_slot lost transform: ${JSON.stringify(repItem.transform)}`,
+    );
+    assert(repItem.fadeInFrames === 6 && repItem.fadeOutFrames === 9, `replace_clip_slot lost fades: in=${repItem.fadeInFrames}, out=${repItem.fadeOutFrames}`);
     assert(Object.values(repTl.transitions).some((tr) => tr.incomingItemId === slotId), 'replace_clip_slot lost transition');
 
     // 4b: sync_multicam audio cross-correlation lag alignment (+0.5s => 15f)
@@ -1446,38 +1190,9 @@ async function testElectronCanvasWysiwygAndSelectivePaste(workDir: string): Prom
   doc.timelines.main = tl;
   await saveProject(parseProjectDoc(doc), uiDataDir);
 
-  const electronBin = findElectronBinary(REPO_ROOT);
-  const mainEntry = findElectronMainEntry(REPO_ROOT);
-  const cdpPort = await getFreePort();
-  const env: NodeJS.ProcessEnv = { ...process.env, ZRJD2_DATA_DIR: uiDataDir };
-  delete env.ELECTRON_RUN_AS_NODE;
-  delete env.ZRJD_SMOKE;
-
-  const child = spawn(
-    electronBin,
-    [mainEntry, `--remote-debugging-port=${cdpPort}`, '--remote-allow-origins=*'],
-    { cwd: REPO_ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
-  );
-  const electronPid = child.pid ?? 0;
-  let stderr = '';
-  child.stderr?.on('data', (d: Buffer) => {
-    stderr += d.toString('utf8');
-  });
-  const exitPromise = new Promise<number>((resolve) => {
-    child.on('close', (code) => resolve(code ?? 1));
-  });
-
-  let cdp: CdpClient | null = null;
+  const session = await ElectronCdpSession.launch({ dataDir: uiDataDir, viewport: { width: 1440, height: 900 } });
+  const cdp = session.cdp;
   try {
-    const wsUrl = await waitForPageWsUrl(cdpPort, 25_000);
-    cdp = await CdpClient.connect(wsUrl);
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: 1440,
-      height: 900,
-      deviceScaleFactor: 1,
-      mobile: false,
-    });
-
     await cdp.waitFor(
       `Boolean(document.querySelector('.zrjd-dashboard') && document.querySelector('.zrjd-project-actions .zrjd-btn-primary'))`,
       'Dashboard ready',
@@ -1859,30 +1574,9 @@ async function testElectronCanvasWysiwygAndSelectivePaste(workDir: string): Prom
     );
 
     // Clean close & verify 0 orphan processes
-    await cdp.waitFor(`!document.querySelector('[data-save-state="saving"]')`, 'Final save settled');
-    await new Promise((r) => setTimeout(r, 250));
-    await cdp.evalJs(`window.zrjdApi.windowControl('close')`).catch(() => {});
-    const closeRace = await Promise.race([
-      exitPromise.then((code) => ({ kind: 'exit' as const, code })),
-      new Promise<{ kind: 'timeout' }>((resolve) => setTimeout(() => resolve({ kind: 'timeout' }), 10_000)),
-    ]);
-    if (closeRace.kind === 'timeout' || closeRace.code !== 0) {
-      await killProcessTree(electronPid);
-      throw new Error(`Electron did not exit cleanly (race=${JSON.stringify(closeRace)}). stderr:\n${stderr}`);
-    }
-    cdp.close();
-    cdp = null;
-    await new Promise((r) => setTimeout(r, 350));
-    if (electronPid > 0) {
-      assert(!(await isPidRunning(electronPid)), `Electron PID ${electronPid} still running`);
-      const leftovers = await listChildPidsWindows(electronPid);
-      assert(leftovers.length === 0, `Orphan child processes: ${leftovers.join(', ')}`);
-    }
+    await session.close({ method: 'ipc', timeoutMs: 10_000, settleSave: true, label: 'M2FullParity' });
   } finally {
-    if (cdp) cdp.close();
-    if (electronPid > 0 && (await isPidRunning(electronPid))) {
-      await killProcessTree(electronPid);
-    }
+    await session.close({ method: 'kill', requireZeroExit: false, verifyNoOrphans: false });
   }
 
   console.log('PASS: Electron CDP Canvas WYSIWYG, Selective Paste & Batch Explainer verified.');

@@ -1,34 +1,20 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, watch, type Dirent, type FSWatcher } from 'node:fs';
+import { existsSync, watch, type Dirent, type FSWatcher } from 'node:fs';
 import { mkdir, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { DirectoryWatchRule, WatchImportEvent } from '../src/core/contracts';
-import { atomicWriteFile, readProject, resolveUserDataRoot } from '../src/core/projectStore';
+import { resolveUserDataRoot } from '../src/core/paths';
+import { atomicWriteFile, readProject } from '../src/core/projectStore';
 import { getPlatformAdapter } from '../src/platform/index';
+import {
+  DEFAULT_IGNORED_DIR_NAMES,
+  SUPPORTED_MEDIA_EXTS,
+  scanMediaFilesRecursive,
+  streamSha1Hex,
+} from '../src/platform/processUtils';
 import type { SessionEngine } from '../src/server/SessionEngine';
 
-const WATCH_SUPPORTED_EXTS = new Set([
-  '.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v',
-  '.png', '.jpg', '.jpeg', '.jfif', '.webp', '.bmp', '.tiff', '.tif', '.avif', '.heic', '.heif',
-  '.gif', '.svg',
-  '.mp3', '.wav', '.aac', '.m4a', '.flac', '.ogg', '.opus',
-]);
-
-const IGNORED_DIRS = new Set(['.git', 'node_modules', '__pycache__', '.venv']);
 const STREAM_HASH_MAX_BYTES = 32 * 1024 * 1024;
-
-function streamSha1Hex(filePath: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = createHash('sha1');
-    const stream = createReadStream(filePath);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('error', (err) => {
-      stream.destroy();
-      reject(err);
-    });
-    stream.on('end', () => resolve(hash.digest('hex')));
-  });
-}
 
 export function normalizeWatchRules(rawRules: readonly Partial<DirectoryWatchRule>[]): DirectoryWatchRule[] {
   const adapter = getPlatformAdapter();
@@ -257,7 +243,7 @@ export class DirectoryWatchController {
       const rel = String(filename);
       const fullPath = path.resolve(baseDir, rel);
       const ext = path.extname(fullPath).toLowerCase();
-      if (WATCH_SUPPORTED_EXTS.has(ext)) {
+      if (SUPPORTED_MEDIA_EXTS.has(ext)) {
         handle.pendingFiles.add(fullPath);
         this.scheduleFlush(handle);
       } else if (!ext) {
@@ -320,7 +306,7 @@ export class DirectoryWatchController {
           }
           const fullPath = path.resolve(baseDir, String(filename));
           const ext = path.extname(fullPath).toLowerCase();
-          if (WATCH_SUPPORTED_EXTS.has(ext)) {
+          if (SUPPORTED_MEDIA_EXTS.has(ext)) {
             handle.pendingFiles.add(fullPath);
             this.scheduleFlush(handle);
           } else if (!ext) {
@@ -354,7 +340,7 @@ export class DirectoryWatchController {
       visited.add(real);
       const entries = await readdir(dir, { withFileTypes: true }).catch(() => [] as Dirent[]);
       for (const entry of entries) {
-        if (!entry.isDirectory() || IGNORED_DIRS.has(entry.name)) continue;
+        if (!entry.isDirectory() || DEFAULT_IGNORED_DIR_NAMES.has(entry.name)) continue;
         const full = path.join(dir, entry.name);
         out.push(full);
         await walk(full);
@@ -365,35 +351,10 @@ export class DirectoryWatchController {
   }
 
   private async collectMediaFiles(dirPath: string, recursive: boolean): Promise<string[]> {
-    const out: string[] = [];
-    const visited = new Set<string>();
-    const walk = async (dir: string) => {
-      const real = await realpath(dir).catch(() => null);
-      if (!real || visited.has(real)) return;
-      visited.add(real);
-      const entries = await readdir(dir, { withFileTypes: true }).catch(() => [] as Dirent[]);
-      entries.sort((a, b) => a.name.localeCompare(b.name));
-      for (const entry of entries) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (IGNORED_DIRS.has(entry.name)) continue;
-          if (recursive) await walk(full);
-        } else if (entry.isFile() || entry.isSymbolicLink()) {
-          const st = await stat(full).catch(() => null);
-          if (!st) continue;
-          if (st.isDirectory()) {
-            if (recursive && !IGNORED_DIRS.has(entry.name)) await walk(full);
-          } else if (st.isFile()) {
-            const ext = path.extname(entry.name).toLowerCase();
-            if (WATCH_SUPPORTED_EXTS.has(ext)) {
-              out.push(full);
-            }
-          }
-        }
-      }
-    };
-    await walk(dirPath);
-    return out;
+    return scanMediaFilesRecursive(dirPath, DEFAULT_IGNORED_DIR_NAMES, {
+      recursive,
+      allowedExts: SUPPORTED_MEDIA_EXTS,
+    });
   }
 
   private async scanDirectoryAndImport(rule: DirectoryWatchRule): Promise<WatchImportEvent[]> {
@@ -467,7 +428,7 @@ export class DirectoryWatchController {
     for (const rawPath of rawFiles) {
       const absPath = adapter.normalizePath(rawPath);
       const ext = path.extname(absPath).toLowerCase();
-      if (!WATCH_SUPPORTED_EXTS.has(ext)) continue;
+      if (!SUPPORTED_MEDIA_EXTS.has(ext)) continue;
 
       const fileStat = await stat(absPath).catch(() => null);
       if (!fileStat?.isFile() || fileStat.size === 0) {

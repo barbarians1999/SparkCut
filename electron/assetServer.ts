@@ -11,6 +11,7 @@ import { extractFilmstripSprite } from '../src/media/FilmstripService';
 import type { PreviewQualityMode, ProxyManager } from '../src/media/ProxyManager';
 import type { DualModeVideoDecodePool } from '../src/media/VideoDecodePool';
 import { extractWaveformPeaks } from '../src/media/WaveformService';
+import { readJsonBody, sendJson as sendJsonBase } from '../src/platform/httpUtils';
 import { getPlatformAdapter } from '../src/platform/index';
 import type { HeadlessExportJob } from '../src/server/HeadlessExportRunner';
 
@@ -47,8 +48,6 @@ const MIME_TYPES: Record<string, string> = {
 export interface HeadlessJobDescriptor {
   readonly job: HeadlessExportJob;
   readonly projectDoc: ProjectDoc;
-  readonly pipePort: number;
-  readonly pipeToken: string;
 }
 
 export interface AssetServerFontStore {
@@ -103,17 +102,11 @@ function normalizeLocalFileParam(raw: string): string {
   return trimmed;
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > 1024 * 1024) throw new Error('Body too large');
-    chunks.push(buf);
-  }
-  if (total === 0) return {};
-  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+async function readJsonObject(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const parsed = await readJsonBody(req, 1024 * 1024, { allowEmpty: true });
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {};
 }
 
 async function sendStaticFile(
@@ -261,11 +254,7 @@ function attachAbortOnDisconnect(req: IncomingMessage, res: ServerResponse): {
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Access-Control-Allow-Origin': '*',
-  });
-  res.end(JSON.stringify(payload));
+  sendJsonBase(res, status, payload, { 'Access-Control-Allow-Origin': '*' });
 }
 
 function parseOptionalNumber(raw: string | null): number | undefined {
@@ -329,7 +318,7 @@ export async function startLocalAssetServer(
           sendJson(res, 503, { ok: false, error: 'Decode pool unavailable' });
           return;
         }
-        const body = await readJsonBody(req);
+        const body = await readJsonObject(req);
         const assetId = String(body.assetId ?? '');
         const rawSrcPath = String(body.srcPath ?? '');
         const frameIndex = Number(body.frameIndex ?? 0);
@@ -679,7 +668,7 @@ export async function startLocalAssetServer(
           return;
         }
         const pool = options.getDecodePool();
-        const body = await readJsonBody(req);
+        const body = await readJsonObject(req);
         const ids = Array.isArray(body.activeAssetIds)
           ? body.activeAssetIds.map((v) => String(v))
           : [];
@@ -727,6 +716,17 @@ export async function startLocalAssetServer(
         if (target && targetStat?.isFile()) {
           await sendStaticFile(res, target, undefined, undefined, targetStat);
           return;
+        }
+        if (rel.startsWith('fonts/')) {
+          const base = path.posix.basename(rel);
+          if (base && base !== 'fonts') {
+            const flatTarget = resolveInsideRoot(options.assetsDir, path.posix.join('fonts', base));
+            const flatStat = flatTarget ? await stat(flatTarget).catch(() => null) : null;
+            if (flatTarget && flatStat?.isFile()) {
+              await sendStaticFile(res, flatTarget, undefined, undefined, flatStat);
+              return;
+            }
+          }
         }
       }
 
