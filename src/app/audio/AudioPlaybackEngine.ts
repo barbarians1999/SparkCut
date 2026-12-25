@@ -432,6 +432,15 @@ export class AudioPlaybackEngine {
   private projectDoc: ProjectDoc | null = null;
   private structuralFingerprint = '';
   private fullFingerprint = '';
+  private lastAudioInputRefs: {
+    projectId: string;
+    timelineId: string;
+    fps: number;
+    mediaRef: ProjectDoc['media'];
+    itemsRef: ProjectDoc['timelines'][string]['items'];
+    transitionsRef: ProjectDoc['timelines'][string]['transitions'];
+    trackSig: string;
+  } | null = null;
   private zeroVolumeItemIds = new Set<string>();
   private readonly bufferPool = new AudioAssetBufferPool();
   private prebufferedWindow: PreparedAudioWindow | null = null;
@@ -528,6 +537,43 @@ export class AudioPlaybackEngine {
   }
 
   setProjectContext(doc: ProjectDoc, timelineId: string, totalDurationSec: number): void {
+    const tl = doc.timelines[timelineId];
+    if (tl) {
+      let trackSig = '';
+      for (const tid of tl.trackOrder) {
+        const tr = tl.tracks[tid];
+        if (!tr || tr.kind === 'caption') continue;
+        const r = tr.audioRouting;
+        trackSig += `${tid}:${tr.kind ?? ''}:${tr.hidden ? 1 : 0}:${tr.muted ? 1 : 0}:${tr.soloed ? 1 : 0}:${tr.role ?? ''}:${r?.gainDb ?? 0}:${r?.duckByTrack ?? ''}:${r?.duckDepthDb ?? ''}:${r?.duckAttackMs ?? ''}:${r?.duckReleaseMs ?? ''}|`;
+      }
+      const prevRefs = this.lastAudioInputRefs;
+      if (
+        prevRefs &&
+        prevRefs.projectId === doc.id &&
+        prevRefs.timelineId === timelineId &&
+        prevRefs.fps === tl.fps &&
+        prevRefs.mediaRef === doc.media &&
+        prevRefs.itemsRef === tl.items &&
+        prevRefs.transitionsRef === tl.transitions &&
+        prevRefs.trackSig === trackSig
+      ) {
+        this.projectDoc = doc;
+        this.totalDurationSec = Math.max(0, totalDurationSec);
+        return;
+      }
+      this.lastAudioInputRefs = {
+        projectId: doc.id,
+        timelineId,
+        fps: tl.fps,
+        mediaRef: doc.media,
+        itemsRef: tl.items,
+        transitionsRef: tl.transitions,
+        trackSig,
+      };
+    } else {
+      this.lastAudioInputRefs = null;
+    }
+
     const timelineChanged = this.projectId !== doc.id || this.timelineId !== timelineId;
     const nextStructuralFp = computeAudioTimelineFingerprint(doc, timelineId, {
       includeScalarVolume: false,
@@ -624,6 +670,7 @@ export class AudioPlaybackEngine {
       this.projectDoc = null;
       this.structuralFingerprint = '';
       this.fullFingerprint = '';
+      this.lastAudioInputRefs = null;
       this.prebufferedWindow = null;
       this.zeroVolumeItemIds.clear();
     }

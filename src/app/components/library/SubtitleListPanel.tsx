@@ -218,7 +218,12 @@ interface SubtitleCueRowProps {
   caretRequest: CaretRequest | null;
   registerRowEl: (cueId: string, el: HTMLDivElement | null) => void;
   registerFlushTextEdit: (fn: (() => void) | null, expected?: () => void) => void;
-  onSelectAndSeek: (cueId: string, startMs: number, endMs?: number) => void;
+  onSelectAndSeek: (
+    cueId: string,
+    startMs: number,
+    endMs?: number,
+    opts?: { preserveFrameIfInsideCue?: boolean },
+  ) => void;
   onStartEditText: (cueId: string) => void;
   onSwitchEditText: (cueId: string, startMs: number, endMs: number, caretOffset: number) => void;
   onCommitEditText: (cueId: string, cueIndex: number, nextText: string, prevText: string) => void;
@@ -413,7 +418,9 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
       ref={rowRefCallback}
       className={`zrjd-sublist-row${isSelected ? ' is-selected' : ''}${isActive ? ' is-active' : ''}`}
       tabIndex={0}
-      onClick={() => onSelectAndSeek(cueId, startMs, endMs)}
+      onClick={() =>
+        onSelectAndSeek(cueId, startMs, endMs, { preserveFrameIfInsideCue: true })
+      }
       onKeyDown={handleRowKeyDown}
     >
       <div className="zrjd-sublist-row-head">
@@ -497,7 +504,7 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
               e.stopPropagation();
               if (actionsDisabled) return;
               if (!isSelected || !isActive) {
-                onSelectAndSeek(cueId, startMs, endMs);
+                onSelectAndSeek(cueId, startMs, endMs, { preserveFrameIfInsideCue: true });
               }
               onStartEditTime(cueId);
             }}
@@ -736,7 +743,7 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
           onClick={(e) => {
             e.stopPropagation();
             if (!isSelected && !isAnyEditingText) {
-              onSelectAndSeek(cueId, startMs, endMs);
+              onSelectAndSeek(cueId, startMs, endMs, { preserveFrameIfInsideCue: true });
             }
           }}
           onDoubleClick={(e) => {
@@ -923,6 +930,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
     isPlaying: false,
     activeCueId: null,
   });
+  const lastFollowedActiveCueRef = useRef<string | null>(null);
   const caretSeqRef = useRef(0);
   const mutatingRef = useRef(false);
   const flushActiveTextEditRef = useRef<(() => void) | null>(null);
@@ -1152,31 +1160,42 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
 
       const metrics = virtualMetricsRef.current;
       if (!container || !metrics || idx >= metrics.offsets.length) return;
-      const listOffsetTop = listItemsRef.current
-        ? measureListOffsetTop(listItemsRef.current, container)
-        : viewportRef.current.listOffsetTop;
+      const useCachedViewport = isPlayingRef.current && viewportRef.current.viewportHeight > 0;
+      const listOffsetTop = useCachedViewport
+        ? viewportRef.current.listOffsetTop
+        : listItemsRef.current
+          ? measureListOffsetTop(listItemsRef.current, container)
+          : viewportRef.current.listOffsetTop;
+      const viewportHeight = useCachedViewport
+        ? viewportRef.current.viewportHeight
+        : container.clientHeight || viewportRef.current.viewportHeight;
       const rowOffset = metrics.offsets[idx]!;
       const rowHeight = metrics.heights[idx]!;
       const maxScrollTop = Math.max(
         0,
-        Math.max(container.scrollHeight, listOffsetTop + metrics.totalHeight) - container.clientHeight,
+        (useCachedViewport
+          ? listOffsetTop + metrics.totalHeight
+          : Math.max(container.scrollHeight, listOffsetTop + metrics.totalHeight)) -
+          viewportHeight,
       );
       const targetTop = computeVirtualCenteredScrollTop(
         listOffsetTop,
         rowOffset,
         rowHeight,
-        container.clientHeight,
+        viewportHeight,
         maxScrollTop,
       );
       const behavior = resolveSubtitleScrollBehavior(
         container.scrollTop,
         targetTop,
-        container.clientHeight,
+        viewportHeight,
         preferred,
       );
       if (behavior === 'auto') {
         container.scrollTop = targetTop;
-        const nextViewportHeight = container.clientHeight || viewportRef.current.viewportHeight;
+        const nextViewportHeight = useCachedViewport
+          ? viewportHeight
+          : container.clientHeight || viewportRef.current.viewportHeight;
         setViewport((prev) =>
           Math.abs(prev.scrollTop - targetTop) < 1 &&
           prev.listOffsetTop === listOffsetTop &&
@@ -1256,42 +1275,44 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
     scrollToCueId(activeCueId, 'auto');
   }, [followPlayhead, isPlaying, activeCueId, editingTextId, editingTimeId, searchQuery, scrollToCueId]);
 
-  // Sync selected cue with the active cue during playback so there aren't two separate highlights
+  // Track active cue locally during playback to avoid root App re-renders on every cue change;
+  // commit selection back to parent once when playback pauses.
   useEffect(() => {
     const prev = prevPlaybackSyncRef.current;
     prevPlaybackSyncRef.current = { isPlaying, activeCueId };
-    if (!isPlaying) return;
-    const enteredPlayback = !prev.isPlaying;
-    const activeCueChanged = prev.activeCueId !== activeCueId;
-    if (!enteredPlayback && !activeCueChanged) return;
-    if (
-      !onSelectCue ||
-      !activeCueId ||
-      !selectedCueId ||
-      selectedCueId === activeCueId ||
-      editingTextId ||
-      editingTimeId
-    ) {
+    if (isPlaying) {
+      if (
+        followPlayhead &&
+        activeCueId &&
+        !editingTextId &&
+        !editingTimeId &&
+        !(searchQuery.trim() && !visibleCueIdSet.has(activeCueId)) &&
+        !(captionTracks.length > 1 && selectedCueId && !rowNumberById.has(selectedCueId))
+      ) {
+        lastFollowedActiveCueRef.current = activeCueId;
+      }
       return;
     }
-    if (searchQuery.trim() && !visibleCueIdSet.has(activeCueId)) return;
-    if (captionTracks.length > 1 && !rowNumberById.has(selectedCueId)) return;
-    onSelectCue(activeCueId, { fromPlaybackFollow: true });
-    if (typeof document !== 'undefined') {
-      const activeEl = document.activeElement as HTMLElement | null;
-      const focusedRow = activeEl?.closest?.('.zrjd-sublist-row') ?? null;
-      const nextRow = rowElsRef.current.get(activeCueId) ?? null;
-      const isEditableFocus =
-        activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'TEXTAREA';
-      if (focusedRow && nextRow && focusedRow !== nextRow && !isEditableFocus) {
-        nextRow.focus({ preventScroll: true });
-      }
+    const lastFollowed = lastFollowedActiveCueRef.current;
+    lastFollowedActiveCueRef.current = null;
+    if (
+      prev.isPlaying &&
+      followPlayhead &&
+      onSelectCue &&
+      selectedCueId &&
+      lastFollowed &&
+      lastFollowed !== selectedCueId &&
+      !editingTextId &&
+      !editingTimeId
+    ) {
+      onSelectCue(lastFollowed, { fromPlaybackFollow: true });
     }
   }, [
     activeCueId,
     captionTracks.length,
     editingTextId,
     editingTimeId,
+    followPlayhead,
     isPlaying,
     onSelectCue,
     rowNumberById,
@@ -1306,13 +1327,24 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
   );
 
   const handleSelectAndSeek = useCallback(
-    (cueId: string, startMs: number, endMs?: number) => {
+    (
+      cueId: string,
+      startMs: number,
+      endMs?: number,
+      opts?: { preserveFrameIfInsideCue?: boolean },
+    ) => {
       localListSelectRef.current = { cueId, at: performance.now() };
       onSelectCue?.(cueId);
+      if (opts?.preserveFrameIfInsideCue && !isPlayingRef.current && typeof endMs === 'number') {
+        const curMs = getLivePlayheadMs();
+        if (curMs >= startMs && curMs < endMs) {
+          return;
+        }
+      }
       const targetFrame = resolveCueSeekFrame(startMs, endMs, fps);
       onSeekFrame?.(targetFrame);
     },
-    [fps, onSeekFrame, onSelectCue],
+    [fps, getLivePlayheadMs, onSeekFrame, onSelectCue],
   );
 
   const requestEditWithCaret = useCallback((cueId: string, offset: number) => {
@@ -1355,7 +1387,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
       if (editingTextIdRef.current && editingTextIdRef.current !== cueId) {
         flushActiveTextEditRef.current?.();
       }
-      handleSelectAndSeek(cueId, startMs, endMs);
+      handleSelectAndSeek(cueId, startMs, endMs, { preserveFrameIfInsideCue: true });
       requestEditWithCaret(cueId, caretOffset);
     },
     [handleSelectAndSeek, requestEditWithCaret],
@@ -1777,6 +1809,15 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
   ]);
 
   const trimmedSearchQuery = searchQuery.trim();
+  const shouldFollowHighlight =
+    isPlaying &&
+    followPlayhead &&
+    Boolean(activeCueId) &&
+    !editingTextId &&
+    !editingTimeId &&
+    !(trimmedSearchQuery && !visibleCueIdSet.has(activeCueId!)) &&
+    !(captionTracks.length > 1 && selectedCueId && !rowNumberById.has(selectedCueId));
+  const effectiveSelectedCueId = shouldFollowHighlight ? activeCueId : selectedCueId;
   const renderCueRow = (cue: (typeof filteredCues)[number]) => (
     <SubtitleCueRow
       key={cue.id}
@@ -1789,7 +1830,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
       endMs={cue.endMs}
       prevCueId={prevCueById.get(cue.id) ?? null}
       nextCueId={nextCueById.get(cue.id) ?? null}
-      isSelected={selectedCueId === cue.id}
+      isSelected={effectiveSelectedCueId === cue.id}
       isActive={activeCueId === cue.id}
       isEditingText={editingTextId === cue.id}
       isAnyEditingText={editingTextId !== null}

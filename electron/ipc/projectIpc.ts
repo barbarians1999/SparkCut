@@ -4,6 +4,17 @@ import { ipcMain } from 'electron';
 import { isPidAlive, readProject, readProjectLock } from '../../src/core/projectStore';
 import type { MainIpcContext } from './types';
 
+const AUDIO_ENQUEUE_TOOLS = new Set([
+  'import_asset',
+  'import_assets',
+  'import_folder',
+  'replace_asset',
+  'add_audio',
+  'import_from_project',
+  'restore_version',
+  'manage_versions',
+]);
+
 export function registerProjectIpc(ctx: MainIpcContext): void {
   const { sessionEngine, dataDir, enqueueProjectAudioAssets, getMainWindow } = ctx;
 
@@ -20,10 +31,10 @@ export function registerProjectIpc(ctx: MainIpcContext): void {
   );
 
   ipcMain.handle('zrjd:open-project', async (_ev, projectId: string) => {
-    await sessionEngine.executeTool('target_project', { projectId }, 'ui');
     const doc = await readProject(projectId, dataDir);
+    sessionEngine.targetLoadedProject(doc.id);
     enqueueProjectAudioAssets(doc);
-    return { ok: true, doc, history: sessionEngine.getUiHistoryStats(projectId) };
+    return { ok: true, doc, history: sessionEngine.getUiHistoryStats(doc.id) };
   });
 
   ipcMain.handle(
@@ -61,10 +72,52 @@ export function registerProjectIpc(ctx: MainIpcContext): void {
     'zrjd:execute-tool',
     async (_ev, toolName: string, args: Record<string, unknown> = {}) => {
       const payload = { ...args };
+      const uiSyncMode =
+        payload._uiSyncMode === 'meta' || payload._uiSyncMode === 'full'
+          ? payload._uiSyncMode
+          : undefined;
+      delete payload._uiSyncMode;
+      if (uiSyncMode) {
+        payload._suppressUiCommitBroadcast = true;
+      }
       if (payload.autoCommit === undefined && !payload.editSessionId) {
         payload.autoCommit = true;
       }
-      return sessionEngine.executeTool(toolName, payload, 'ui');
+      const res = await sessionEngine.executeTool(toolName, payload, 'ui');
+      if (!uiSyncMode) {
+        return res;
+      }
+      const pid =
+        typeof payload.projectId === 'string' && payload.projectId.trim()
+          ? payload.projectId.trim()
+          : sessionEngine.getActiveProjectId() ?? '';
+      if (!pid) return res;
+      const base =
+        res && typeof res === 'object' && !Array.isArray(res)
+          ? (res as Record<string, unknown>)
+          : { result: res };
+      if (uiSyncMode === 'meta') {
+        const lastDoc = sessionEngine.getLastCommittedDoc(pid);
+        return {
+          ...base,
+          _uiSync: {
+            revision: lastDoc?.revision,
+            history: sessionEngine.getUiHistoryStats(pid),
+          },
+        };
+      }
+      const doc = sessionEngine.getLastCommittedDoc(pid) ?? (await readProject(pid, dataDir));
+      if (AUDIO_ENQUEUE_TOOLS.has(toolName)) {
+        enqueueProjectAudioAssets(doc);
+      }
+      return {
+        ...base,
+        _uiSync: {
+          doc,
+          revision: doc.revision,
+          history: sessionEngine.getUiHistoryStats(pid),
+        },
+      };
     },
   );
 

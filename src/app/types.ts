@@ -287,7 +287,14 @@ export interface ZrjdApi {
   readExportHistory: (opts?: { limit?: number; projectId?: string }) => Promise<{ ok: boolean; exports: ExportJobRecord[] }>;
   exportPreviewFrames: (params: Record<string, unknown>) => Promise<HeadlessExportResult>;
   onProjectCommitted: (
-    callback: (event: { projectId: string; revision: number; sessionId: string; summary?: string }) => void,
+    callback: (event: {
+      projectId: string;
+      revision: number;
+      sessionId: string;
+      summary?: string;
+      owner?: 'ui' | 'mcp' | 'cli';
+      suppressUiReload?: boolean;
+    }) => void,
   ) => () => void;
   reportSmokeTelemetry: (telemetry: Record<string, unknown>) => Promise<{ ok: boolean }>;
 

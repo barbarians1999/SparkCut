@@ -166,6 +166,27 @@ interface VirtualizedTrackLaneProps {
   onSetSelectedCueId?: (cueId: string | null) => void;
 }
 
+function areVirtualizedTrackLanePropsEqual(
+  prev: VirtualizedTrackLaneProps,
+  next: VirtualizedTrackLaneProps,
+): boolean {
+  const keys = Object.keys(next) as Array<keyof VirtualizedTrackLaneProps>;
+  for (const k of keys) {
+    if (k === 'timeline') continue;
+    if (!Object.is(prev[k], next[k])) return false;
+  }
+  if (prev.timeline === next.timeline) return true;
+  if (trackKindOfTimeline(next.timeline, next.trackId) !== 'caption') {
+    return (
+      prev.timeline.fps === next.timeline.fps &&
+      prev.timeline.items === next.timeline.items &&
+      prev.timeline.tracks[next.trackId] === next.timeline.tracks[next.trackId] &&
+      prev.timeline.itemOrderByTrack[next.trackId] === next.timeline.itemOrderByTrack[next.trackId]
+    );
+  }
+  return false;
+}
+
 const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
   timeline,
   trackId,
@@ -560,7 +581,7 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
       })}
     </div>
   );
-});
+}, areVirtualizedTrackLanePropsEqual);
 
 export interface ViewportTrackCanvasProps {
   lanesRef: RefObject<HTMLDivElement | null>;

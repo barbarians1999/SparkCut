@@ -44,6 +44,14 @@ export class SessionEngine {
     return this.lockManager.getUiHistoryStats(projectId);
   }
 
+  getLastCommittedDoc(projectId: string): import('../core/types').ProjectDoc | undefined {
+    return this.lockManager.getLastCommittedDoc(projectId);
+  }
+
+  targetLoadedProject(projectId: string): void {
+    this.lockManager.targetLoadedProject(projectId);
+  }
+
   async dispose(): Promise<void> {
     await this.lockManager.dispose();
     this.exportRunner.dispose();

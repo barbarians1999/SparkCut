@@ -563,7 +563,17 @@ export function TimelinePanel({
   }, [effectiveQualityMode, onTogglePreviewQualityMode]);
 
   // O(N) Precomputed Timeline Indices
-  const timelineIndices = useMemo(() => buildTimelineIndices(timeline), [timeline]);
+  const timelineIndices = useMemo(
+    () => buildTimelineIndices(timeline),
+    [
+      timeline.linkGroups,
+      timeline.items,
+      timeline.markers,
+      timeline.transitions,
+      timeline.trackOrder,
+      timeline.itemOrderByTrack,
+    ],
+  );
 
   // Multi-selection state (controlled via selectedIds/onSelectIds or fallback)
   const [internalSelectedIds, setInternalSelectedIds] = useState<string[]>([]);
@@ -1245,7 +1255,7 @@ export function TimelinePanel({
     if (!hasCaptionTrack) return EMPTY_SNAP_TARGETS;
     const excluded = new Set<string>(dragExcludedKey ? dragExcludedKey.split(',') : []);
     return collectSnapTargets(timeline, excluded, 0, timeline.markers);
-  }, [dragExcludedKey, hasCaptionTrack, timeline]);
+  }, [dragExcludedKey, hasCaptionTrack, timeline.items, timeline.markers]);
 
   const getPlayheadFrame = useCallback(() => playheadFrameRef.current, []);
 

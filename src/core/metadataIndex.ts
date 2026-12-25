@@ -153,6 +153,30 @@ export function resolveMetadataIndexPath(opts?: MetadataIndexOptions): string {
   return path.join(resolveRebuildableCacheRoot(opts?.cacheDir, opts?.dataDir), 'metadata-index.sqlite');
 }
 
+const initializedDbPaths = new Set<string>();
+const lastMediaFingerprintByProject = new Map<string, { dbPath: string; fp: string }>();
+
+function fnv1aStr(hash: number, str: string): number {
+  let h = hash >>> 0;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  h ^= 0xff;
+  return Math.imul(h, 0x01000193) >>> 0;
+}
+
+function computeMediaPoolFingerprint(mediaList: ProjectDoc['media'][string][]): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (const a of mediaList) {
+    const s = `${a.id}|${a.kind}|${a.name}|${a.src}|${a.originalFilePath ?? ''}|${a.sourceContentHash ?? ''}|${a.durationInFrames}|${a.width ?? ''}|${a.height ?? ''}|${a.fps ?? ''}|${a.sourceSize ?? ''}`;
+    h1 = fnv1aStr(h1, s);
+    h2 = fnv1aStr(h2 ^ s.length, s);
+  }
+  return `${mediaList.length}:${h1.toString(16)}-${h2.toString(16)}`;
+}
+
 export class MetadataIndex {
   readonly dbPath: string;
 
@@ -161,19 +185,26 @@ export class MetadataIndex {
   }
 
   private removeDbFiles(): void {
+    initializedDbPaths.delete(this.dbPath);
+    for (const [pid, entry] of lastMediaFingerprintByProject.entries()) {
+      if (entry.dbPath === this.dbPath) lastMediaFingerprintByProject.delete(pid);
+    }
     unlinkIfExists(this.dbPath);
     unlinkIfExists(`${this.dbPath}-wal`);
     unlinkIfExists(`${this.dbPath}-shm`);
     unlinkIfExists(`${this.dbPath}-journal`);
   }
 
-  private configureAndInitWritable(db: DatabaseSync): void {
+  private configureAndInitWritable(db: DatabaseSync, forceSchema: boolean): void {
     db.exec(`
-      PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
       PRAGMA synchronous = NORMAL;
     `);
-    db.exec(SCHEMA_SQL);
+    if (forceSchema || !initializedDbPaths.has(this.dbPath)) {
+      db.exec('PRAGMA journal_mode = WAL;');
+      db.exec(SCHEMA_SQL);
+      initializedDbPaths.add(this.dbPath);
+    }
   }
 
   /**
@@ -181,11 +212,16 @@ export class MetadataIndex {
    * If the database file is corrupt, deletes and recreates it automatically.
    */
   openWritable(): DatabaseSync {
-    mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    const dbExists = existsSync(this.dbPath);
+    if (!dbExists) {
+      initializedDbPaths.delete(this.dbPath);
+      mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    }
+    const needSchema = !dbExists || !initializedDbPaths.has(this.dbPath);
     let db: DatabaseSync | null = null;
     try {
       db = new DatabaseSync(this.dbPath, { timeout: 5000 });
-      this.configureAndInitWritable(db);
+      this.configureAndInitWritable(db, needSchema);
       return db;
     } catch (err) {
       if (db) {
@@ -201,7 +237,7 @@ export class MetadataIndex {
       this.removeDbFiles();
       const rebuilt = new DatabaseSync(this.dbPath, { timeout: 5000 });
       try {
-        this.configureAndInitWritable(rebuilt);
+        this.configureAndInitWritable(rebuilt, true);
         return rebuilt;
       } catch (rebuildErr) {
         try {
@@ -281,8 +317,11 @@ export class MetadataIndex {
     const timelineCount = Object.keys(doc.timelines).length;
     const mediaList = Object.values(doc.media);
     const mediaCount = mediaList.length;
+    const nextMediaFp = computeMediaPoolFingerprint(mediaList);
+    const prevFp = lastMediaFingerprintByProject.get(doc.id);
+    const mediaUnchanged = Boolean(prevFp && prevFp.dbPath === this.dbPath && prevFp.fp === nextMediaFp);
 
-    this.withWrite((db) => {
+    const runUpsert = (db: DatabaseSync) => {
       db.exec('BEGIN IMMEDIATE');
       try {
         db.prepare(
@@ -315,36 +354,39 @@ export class MetadataIndex {
           now,
         );
 
-        db.prepare('DELETE FROM media_assets WHERE project_id = ?').run(doc.id);
-        const insertAsset = db.prepare(
-          `INSERT INTO media_assets (
-            project_id, asset_id, kind, name, src, original_file_path,
-            sha256, duration_sec, width, height, fps, size_bytes, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        );
-        for (const asset of mediaList) {
-          const durationSec =
-            typeof asset.fps === 'number' && asset.fps > 0
-              ? asset.durationInFrames / asset.fps
-              : null;
-          insertAsset.run(
-            doc.id,
-            asset.id,
-            asset.kind,
-            asset.name,
-            asset.src,
-            asset.originalFilePath ?? null,
-            asset.sourceContentHash ?? null,
-            durationSec,
-            typeof asset.width === 'number' ? asset.width : null,
-            typeof asset.height === 'number' ? asset.height : null,
-            typeof asset.fps === 'number' ? asset.fps : null,
-            typeof asset.sourceSize === 'number' ? asset.sourceSize : null,
-            now,
+        if (!mediaUnchanged) {
+          db.prepare('DELETE FROM media_assets WHERE project_id = ?').run(doc.id);
+          const insertAsset = db.prepare(
+            `INSERT INTO media_assets (
+              project_id, asset_id, kind, name, src, original_file_path,
+              sha256, duration_sec, width, height, fps, size_bytes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           );
+          for (const asset of mediaList) {
+            const durationSec =
+              typeof asset.fps === 'number' && asset.fps > 0
+                ? asset.durationInFrames / asset.fps
+                : null;
+            insertAsset.run(
+              doc.id,
+              asset.id,
+              asset.kind,
+              asset.name,
+              asset.src,
+              asset.originalFilePath ?? null,
+              asset.sourceContentHash ?? null,
+              durationSec,
+              typeof asset.width === 'number' ? asset.width : null,
+              typeof asset.height === 'number' ? asset.height : null,
+              typeof asset.fps === 'number' ? asset.fps : null,
+              typeof asset.sourceSize === 'number' ? asset.sourceSize : null,
+              now,
+            );
+          }
         }
 
         db.exec('COMMIT');
+        lastMediaFingerprintByProject.set(doc.id, { dbPath: this.dbPath, fp: nextMediaFp });
       } catch (err) {
         try {
           db.exec('ROLLBACK');
@@ -353,7 +395,19 @@ export class MetadataIndex {
         }
         throw err;
       }
-    });
+    };
+
+    try {
+      this.withWrite(runUpsert);
+    } catch (err) {
+      if (isCorruptionError(err)) {
+        initializedDbPaths.delete(this.dbPath);
+        lastMediaFingerprintByProject.delete(doc.id);
+        this.withWrite(runUpsert);
+        return;
+      }
+      throw err;
+    }
   }
 
   markProjectDeleted(projectId: string, deleted: boolean, projectDir?: string): void {
@@ -374,6 +428,7 @@ export class MetadataIndex {
   }
 
   removeProject(projectId: string): void {
+    lastMediaFingerprintByProject.delete(projectId);
     this.withWrite((db) => {
       db.exec('BEGIN IMMEDIATE');
       try {

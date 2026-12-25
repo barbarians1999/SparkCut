@@ -357,42 +357,65 @@ export async function startLocalAssetServer(
             ? Math.max(1, Math.min(16, Math.round(body.stride)))
             : 1;
 
-        const surface =
-          typeof pool.getFrameSurface === 'function'
-            ? await pool.getFrameSurface(
-                assetId,
-                resolvedSrcPath,
-                frameIndex,
-                fps,
-                acceptNv12 ? 'nv12' : 'rgba',
-                rawStride > 1 ? { strideHint: rawStride } : undefined,
-              )
-            : await pool.getFrame(assetId, resolvedSrcPath, frameIndex, fps);
+        const abortGuard = attachAbortOnDisconnect(req, res);
+        try {
+          if (abortGuard.signal.aborted || res.destroyed || res.writableEnded) return;
+          const decodeOpts: { strideHint?: number; signal?: AbortSignal } = {
+            signal: abortGuard.signal,
+            ...(rawStride > 1 ? { strideHint: rawStride } : {}),
+          };
+          const surface =
+            typeof pool.getFrameSurface === 'function'
+              ? await pool.getFrameSurface(
+                  assetId,
+                  resolvedSrcPath,
+                  frameIndex,
+                  fps,
+                  acceptNv12 ? 'nv12' : 'rgba',
+                  decodeOpts,
+                )
+              : await pool.getFrame(assetId, resolvedSrcPath, frameIndex, fps);
 
-        const header = Buffer.allocUnsafe(12);
-        header.writeUInt32LE(surface.width, 0);
-        header.writeUInt32LE(surface.height, 4);
-        if (isNv12Surface(surface)) {
-          const colorSpaceCode =
-            surface.colorSpace === 'bt709' ? 0 : surface.colorSpace === 'bt601' ? 1 : 2;
-          const flags =
-            0x100 | (colorSpaceCode << 9) | (surface.colorRange === 'pc' ? 0x800 : 0);
-          header.writeUInt32LE(flags >>> 0, 8);
-        } else {
-          header.writeUInt32LE(surface.premultiplied ? 1 : 0, 8);
+          if (abortGuard.signal.aborted || res.destroyed || res.writableEnded) return;
+
+          const header = Buffer.allocUnsafe(12);
+          header.writeUInt32LE(surface.width, 0);
+          header.writeUInt32LE(surface.height, 4);
+          if (isNv12Surface(surface)) {
+            const colorSpaceCode =
+              surface.colorSpace === 'bt709' ? 0 : surface.colorSpace === 'bt601' ? 1 : 2;
+            const flags =
+              0x100 | (colorSpaceCode << 9) | (surface.colorRange === 'pc' ? 0x800 : 0);
+            header.writeUInt32LE(flags >>> 0, 8);
+          } else {
+            header.writeUInt32LE(surface.premultiplied ? 1 : 0, 8);
+          }
+          const payload = Buffer.from(
+            surface.data.buffer,
+            surface.data.byteOffset,
+            surface.data.byteLength,
+          );
+          if (abortGuard.signal.aborted || res.destroyed || res.writableEnded) return;
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': header.length + payload.length,
+            'Access-Control-Allow-Origin': '*',
+          });
+          res.write(header);
+          res.end(payload);
+        } catch (err) {
+          if (
+            abortGuard.signal.aborted ||
+            (err instanceof Error && err.name === 'AbortError') ||
+            res.destroyed ||
+            res.writableEnded
+          ) {
+            return;
+          }
+          throw err;
+        } finally {
+          abortGuard.cleanup();
         }
-        const payload = Buffer.from(
-          surface.data.buffer,
-          surface.data.byteOffset,
-          surface.data.byteLength,
-        );
-        res.writeHead(200, {
-          'Content-Type': 'application/octet-stream',
-          'Content-Length': header.length + payload.length,
-          'Access-Control-Allow-Origin': '*',
-        });
-        res.write(header);
-        res.end(payload);
         return;
       }
 

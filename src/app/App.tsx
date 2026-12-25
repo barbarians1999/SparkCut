@@ -8,6 +8,7 @@ import type {
 } from '../core/contracts';
 import type { ProjectSummary } from '../core/projectStore';
 import { createDefaultTimelineDoc, timelineDurationFrames } from '../core/schema';
+import { applyCaptionsActionImmutable } from '../core/captionsMutations';
 import type {
   ClipEffectValue,
   MediaAsset,
@@ -1154,8 +1155,11 @@ export function App() {
   }, [activeProject, activeTimelineId]);
 
   const totalFrames = useMemo(
-    () => (activeTimeline ? Math.max(1, timelineDurationFrames(activeTimeline)) : 1),
-    [activeTimeline],
+    () =>
+      activeTimeline
+        ? Math.max(1, timelineDurationFrames(activeTimeline))
+        : 1,
+    [activeTimeline?.items, activeTimeline?.fps],
   );
 
   const shuttleSpeedRef = useRef(shuttleSpeed);
@@ -1361,57 +1365,293 @@ export function App() {
     return `ui:item:${parts.join('|')}`;
   };
 
+  const uiMutationChainRef = useRef<Promise<void>>(Promise.resolve());
+  const coalescedCaptionWriteRef = useRef<{
+    key: string;
+    projectId: string;
+    timelineId: string;
+    args: Record<string, unknown>;
+    flushTimer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  const lastOptimisticHistoryKeyRef = useRef<{ key: string; at: number } | null>(null);
+  const enqueueProjectProxiesRef = useRef(enqueueProjectProxies);
+  enqueueProjectProxiesRef.current = enqueueProjectProxies;
+
+  const applyCommittedDocInPlace = useCallback(
+    (doc: ProjectDoc, history?: { undoDepth: number; redoDepth: number }) => {
+      const prevDoc = activeProjectRef.current;
+      activeProjectRef.current = doc;
+      setActiveProject(doc);
+      if (history) {
+        setHistoryStats(history);
+      }
+      if (!prevDoc || prevDoc.media !== doc.media) {
+        enqueueProjectProxiesRef.current(doc);
+      }
+      const prevTlId = activeTimelineIdRef.current;
+      const nextTlId = doc.timelines[prevTlId] ? prevTlId : doc.activeTimelineId;
+      if (nextTlId !== prevTlId) {
+        setActiveTimelineId(nextTlId);
+      }
+      const nextTl = doc.timelines[nextTlId] ?? Object.values(doc.timelines)[0];
+      if (nextTl) {
+        activeTimelineRef.current = nextTl;
+        const nextItems = nextTl.items ?? {};
+        setSelectedIds((prev) => {
+          const filtered = prev.filter((id) => Boolean(nextItems[id]));
+          return filtered.length === prev.length ? prev : filtered;
+        });
+        setSelectedItemId((prev) => (prev && nextItems[prev] ? prev : null));
+        setSelectedLibraryAssetId((prev) => (prev && doc.media[prev] ? prev : null));
+        const maxFrame = Math.max(0, timelineDurationFrames(nextTl) - 1);
+        const curPlayhead = getPlayheadFrame();
+        const clamped = Math.max(0, Math.min(maxFrame, curPlayhead));
+        if (clamped !== curPlayhead) {
+          playheadFrameRef.current = clamped;
+          setPlayheadFrame(clamped);
+        }
+      }
+    },
+    [],
+  );
+
+  const dispatchBackgroundCaptionWrite = useCallback(
+    (projectId: string, timelineId: string, deterministicArgs: Record<string, unknown>) => {
+      inFlightUiToolCountRef.current += 1;
+      setSaveState('saving');
+      beginRendererBusy();
+      let persistFailed = false;
+      const run = uiMutationChainRef.current
+        .catch(() => {})
+        .then(async () => {
+          const res = await window.zrjdApi.executeTool('edit_captions', {
+            projectId,
+            timelineId,
+            autoCommit: true,
+            ...deterministicArgs,
+            _uiSyncMode: 'meta',
+          });
+          lastFailedMutationRef.current = null;
+          const syncMeta =
+            res && typeof res === 'object'
+              ? (res._uiSync as { history?: { undoDepth: number; redoDepth: number } } | undefined)
+              : undefined;
+          if (syncMeta?.history) {
+            setHistoryStats(syncMeta.history);
+          }
+        })
+        .catch(async (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (isPersistenceError('edit_captions', msg)) {
+            persistFailed = true;
+            lastFailedMutationRef.current = { toolName: 'edit_captions', args: deterministicArgs };
+            setSaveState('error');
+          }
+          showToast(msg);
+          if (activeProjectIdRef.current === projectId) {
+            await openProjectByIdRef.current(projectId, true);
+          }
+        })
+        .finally(() => {
+          inFlightUiToolCountRef.current = Math.max(0, inFlightUiToolCountRef.current - 1);
+          if (!persistFailed && inFlightUiToolCountRef.current === 0) {
+            setSaveState('saved');
+          }
+          endRendererBusy();
+        });
+      uiMutationChainRef.current = run;
+    },
+    [beginRendererBusy, endRendererBusy, showToast],
+  );
+
+  const flushCoalescedCaptionWrite = useCallback(() => {
+    const pending = coalescedCaptionWriteRef.current;
+    if (!pending) return;
+    coalescedCaptionWriteRef.current = null;
+    if (pending.flushTimer !== null) {
+      clearTimeout(pending.flushTimer);
+    }
+    dispatchBackgroundCaptionWrite(pending.projectId, pending.timelineId, pending.args);
+  }, [dispatchBackgroundCaptionWrite]);
+
+  useEffect(() => {
+    return () => {
+      flushCoalescedCaptionWrite();
+    };
+  }, [flushCoalescedCaptionWrite]);
+
+  const handleUpdateCaptions = useCallback(
+    async (args: Record<string, unknown>): Promise<Record<string, unknown> | boolean> => {
+      const proj = activeProjectRef.current;
+      const tl = activeTimelineRef.current;
+      if (!proj || !tl) return false;
+
+      let updatedTl: typeof tl;
+      let result: Record<string, unknown>;
+      let deterministicArgs: Record<string, unknown>;
+      try {
+        const applied = applyCaptionsActionImmutable(tl, args);
+        updatedTl = applied.timeline;
+        result = applied.result;
+        deterministicArgs = applied.deterministicArgs;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast(msg);
+        return false;
+      }
+
+      const now = Date.now();
+      const coalesceKey =
+        typeof deterministicArgs.historyCoalesceKey === 'string' &&
+        deterministicArgs.historyCoalesceKey.trim()
+          ? deterministicArgs.historyCoalesceKey.trim()
+          : undefined;
+
+      // Optimistic zero-latency UI update (only caption track objects change; items/video/audio refs stay ===)
+      const nextDoc: ProjectDoc = {
+        ...proj,
+        revision: proj.revision + 1,
+        updatedAt: new Date().toISOString(),
+        timelines: {
+          ...proj.timelines,
+          [tl.id]: updatedTl,
+        },
+      };
+      activeProjectRef.current = nextDoc;
+      activeTimelineRef.current = updatedTl;
+      setActiveProject(nextDoc);
+
+      const action = String(args.action ?? '').trim();
+      const isReadOnlyCaptionAction =
+        action === 'source_list' ||
+        (action === 'template' && !args.templatePreset && !args.preset) ||
+        (action === 'track' && args.list === true);
+      if (!isReadOnlyCaptionAction) {
+        const lastKey = lastOptimisticHistoryKeyRef.current;
+        const shouldCoalesceHistory =
+          Boolean(coalesceKey && lastKey && lastKey.key === coalesceKey && now - lastKey.at <= 1000);
+        if (!shouldCoalesceHistory) {
+          setHistoryStats((prev) => ({
+            undoDepth: Math.min(100, prev.undoDepth + 1),
+            redoDepth: 0,
+          }));
+        }
+        lastOptimisticHistoryKeyRef.current = coalesceKey ? { key: coalesceKey, at: now } : null;
+
+        if (coalesceKey && (action === 'style' || action === 'layout')) {
+          const prevPending = coalescedCaptionWriteRef.current;
+          if (
+            prevPending &&
+            (prevPending.key !== coalesceKey ||
+              prevPending.projectId !== proj.id ||
+              prevPending.timelineId !== tl.id)
+          ) {
+            flushCoalescedCaptionWrite();
+          }
+          const existing = coalescedCaptionWriteRef.current;
+          if (existing?.flushTimer) {
+            clearTimeout(existing.flushTimer);
+          }
+          const flushTimer = setTimeout(() => {
+            flushCoalescedCaptionWrite();
+          }, 90);
+          coalescedCaptionWriteRef.current = {
+            key: coalesceKey,
+            projectId: proj.id,
+            timelineId: tl.id,
+            args: deterministicArgs,
+            flushTimer,
+          };
+        } else {
+          flushCoalescedCaptionWrite();
+          dispatchBackgroundCaptionWrite(proj.id, tl.id, deterministicArgs);
+        }
+      }
+
+      return result;
+    },
+    [dispatchBackgroundCaptionWrite, flushCoalescedCaptionWrite, showToast],
+  );
+
   const runUiToolWithResult = useCallback(
     async (
       toolName: string,
       args: Record<string, unknown>,
     ): Promise<Record<string, unknown> | undefined> => {
-      if (!activeProject) return undefined;
+      if (toolName === 'edit_captions') {
+        const res = await handleUpdateCaptions(args);
+        return res && typeof res === 'object' ? res : undefined;
+      }
+      const proj = activeProjectRef.current;
+      if (!proj) return undefined;
+      const targetTimelineId = activeTimelineRef.current?.id ?? proj.activeTimelineId;
+      flushCoalescedCaptionWrite();
       inFlightUiToolCountRef.current += 1;
       setSaveState('saving');
       beginRendererBusy();
       let persistFailed = false;
-      try {
-        const res = await window.zrjdApi.executeTool(toolName, {
-          projectId: activeProject.id,
-          timelineId: activeTimeline?.id ?? activeProject.activeTimelineId,
-          autoCommit: true,
-          ...args,
+      const prevTask = uiMutationChainRef.current;
+      let capturedResult: Record<string, unknown> | undefined;
+      const run = prevTask
+        .catch(() => {})
+        .then(async () => {
+          const res = await window.zrjdApi.executeTool(toolName, {
+            projectId: proj.id,
+            timelineId: targetTimelineId,
+            autoCommit: true,
+            ...args,
+            _uiSyncMode: 'full',
+          });
+          lastFailedMutationRef.current = null;
+          const syncPayload =
+            res && typeof res === 'object'
+              ? (res._uiSync as
+                  | { doc?: ProjectDoc; history?: { undoDepth: number; redoDepth: number } }
+                  | undefined)
+              : undefined;
+          if (syncPayload?.doc) {
+            if (activeProjectIdRef.current === proj.id) {
+              applyCommittedDocInPlace(syncPayload.doc, syncPayload.history);
+            }
+          } else if (activeProjectIdRef.current === proj.id) {
+            await openProjectByIdRef.current(proj.id, true);
+          }
+          capturedResult = res;
+        })
+        .catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (isPersistenceError(toolName, msg)) {
+            persistFailed = true;
+            lastFailedMutationRef.current = { toolName, args };
+            setSaveState('error');
+          }
+          showToast(msg);
+          capturedResult = undefined;
+        })
+        .finally(() => {
+          inFlightUiToolCountRef.current = Math.max(0, inFlightUiToolCountRef.current - 1);
+          if (!persistFailed && inFlightUiToolCountRef.current === 0) {
+            setSaveState('saved');
+          }
+          endRendererBusy();
         });
-        await openProjectById(activeProject.id, true);
-        lastFailedMutationRef.current = null;
-        return res;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (isPersistenceError(toolName, msg)) {
-          persistFailed = true;
-          lastFailedMutationRef.current = { toolName, args };
-          setSaveState('error');
-        }
-        showToast(msg);
-        return undefined;
-      } finally {
-        inFlightUiToolCountRef.current = Math.max(0, inFlightUiToolCountRef.current - 1);
-        if (!persistFailed && inFlightUiToolCountRef.current === 0) {
-          setSaveState('saved');
-        }
-        endRendererBusy();
-      }
+      uiMutationChainRef.current = run;
+      await run;
+      return capturedResult;
     },
-    [activeProject, activeTimeline?.id, beginRendererBusy, endRendererBusy, openProjectById, showToast],
+    [
+      applyCommittedDocInPlace,
+      beginRendererBusy,
+      endRendererBusy,
+      flushCoalescedCaptionWrite,
+      handleUpdateCaptions,
+      showToast,
+    ],
   );
 
   const runUiTool = useCallback(
     async (toolName: string, args: Record<string, unknown>): Promise<void> => {
       await runUiToolWithResult(toolName, args);
-    },
-    [runUiToolWithResult],
-  );
-
-  const handleUpdateCaptions = useCallback(
-    async (args: Record<string, unknown>) => {
-      const res = await runUiToolWithResult('edit_captions', args);
-      return res ?? false;
     },
     [runUiToolWithResult],
   );
@@ -4032,7 +4272,7 @@ export function App() {
           }}
           onApplyEffect={handleApplyVisualEffect}
           onCommitCaptionCueText={async (trackId, cueIndex, text) => {
-            await runUiTool('edit_captions', {
+            await handleUpdateCaptions({
               action: 'cue_update',
               captionTrackId: trackId,
               trackId,
@@ -4040,10 +4280,11 @@ export function App() {
             });
           }}
           onCommitCaptionLayout={async (trackId, layoutPatch) => {
-            await runUiTool('edit_captions', {
+            await handleUpdateCaptions({
               action: 'layout',
               captionTrackId: trackId,
               trackId,
+              historyCoalesceKey: `ui:cap-layout:${trackId}:${Object.keys(layoutPatch).sort().join(',')}`,
               json: layoutPatch,
             });
           }}
@@ -4157,6 +4398,7 @@ export function App() {
           selectedCueSeq={selectedCueSeq}
           onSelectCue={handleSelectCue}
           isPlaying={effectivePlaying}
+          preferStyleTabWhenCueSelected={libraryTab === 'captions'}
           onUpdateCaptions={handleUpdateCaptions}
           onOpenTranscriptWorkspace={handleOpenTranscriptWorkspace}
           onSetZoom={handleInspectorSetZoom}

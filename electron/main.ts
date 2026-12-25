@@ -272,6 +272,7 @@ async function runDesktopApp(): Promise<void> {
     dataDir,
     cacheDir,
     onProjectCommitted: (event) => {
+      if (event.suppressUiReload === true) return;
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('zrjd:project-committed', event);
       }

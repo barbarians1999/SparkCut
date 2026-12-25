@@ -179,6 +179,7 @@ export interface InspectorPanelProps {
   selectedCueSeq?: number;
   onSelectCue?: (cueId: string | null, opts?: { fromPlaybackFollow?: boolean }) => void;
   isPlaying?: boolean;
+  preferStyleTabWhenCueSelected?: boolean;
   onUpdateCaptions?: (args: Record<string, unknown>) => Promise<UpdateCaptionsResult>;
   onOpenTranscriptWorkspace?: () => void;
   onOpenEffectsLibrary?: () => void;
@@ -218,6 +219,7 @@ export const InspectorPanel = memo(function InspectorPanel({
   selectedCueSeq = 0,
   onSelectCue,
   isPlaying = false,
+  preferStyleTabWhenCueSelected = false,
   onUpdateCaptions,
   onOpenTranscriptWorkspace,
   onOpenEffectsLibrary,
@@ -266,9 +268,17 @@ export const InspectorPanel = memo(function InspectorPanel({
     return ids.length > 0 ? ids : ['C1'];
   }, [timeline]);
 
+  const prevCueSelectedForTabRef = useRef(false);
   useEffect(() => {
     setCaptionTrackOverride(null);
-  }, [selectedCueId]);
+    const hasCue = Boolean(selectedCueId);
+    if (hasCue && !prevCueSelectedForTabRef.current && preferStyleTabWhenCueSelected) {
+      setCaptionInspectorTab('style');
+    } else if (!hasCue && prevCueSelectedForTabRef.current && !preferStyleTabWhenCueSelected) {
+      setCaptionInspectorTab('list');
+    }
+    prevCueSelectedForTabRef.current = hasCue;
+  }, [selectedCueId, preferStyleTabWhenCueSelected]);
 
   const cueTrackLookup = useMemo(() => {
     const map = new Map<string, TrackId>();
@@ -610,19 +620,23 @@ export const InspectorPanel = memo(function InspectorPanel({
     const capOpacityPct = Math.round((capLayout.opacity ?? 1) * 100);
 
     const commitCaptionStyle = (patch: Record<string, unknown>) => {
+      const keys = Object.keys(patch).sort().join(',');
       void onUpdateCaptions({
         action: 'style',
         captionTrackId: activeCaptionTrackId,
         trackId: activeCaptionTrackId,
+        ...(keys ? { historyCoalesceKey: `ui:cap-style:${activeCaptionTrackId}:${keys}` } : {}),
         json: patch,
       });
     };
 
     const commitCaptionLayout = (patch: Record<string, unknown>) => {
+      const keys = Object.keys(patch).sort().join(',');
       void onUpdateCaptions({
         action: 'layout',
         captionTrackId: activeCaptionTrackId,
         trackId: activeCaptionTrackId,
+        ...(keys ? { historyCoalesceKey: `ui:cap-layout:${activeCaptionTrackId}:${keys}` } : {}),
         json: patch,
       });
     };

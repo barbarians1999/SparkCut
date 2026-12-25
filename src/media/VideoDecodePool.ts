@@ -374,6 +374,42 @@ interface PendingStrideUpgrade {
   readyPipe: DecoderStreamPipe | null;
 }
 
+function makeDecodeAbortError(message = '视频解码请求已取消'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
+function awaitWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(makeDecodeAbortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(makeDecodeAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+interface InFlightDecodeEntry {
+  promise: Promise<DecodedFrameSurface>;
+  pinned: boolean;
+  signals: Set<AbortSignal>;
+}
+
 export class DualModeVideoDecodePool implements IVideoDecodePool {
   readonly mode: 'preview' | 'export';
   private readonly maxPreviewPipes: number;
@@ -396,8 +432,8 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
   private readonly frameCache = new Map<string, CacheEntry>();
   private cacheBytesUsed = 0;
 
-  // In-flight request deduplication
-  private readonly inFlight = new Map<string, Promise<DecodedFrameSurface>>();
+  // In-flight request deduplication (with abort-refcounting so cancelling one prefetch never cancels a live caller)
+  private readonly inFlight = new Map<string, InFlightDecodeEntry>();
 
   // Open persistent pipes (preview caps at maxPreviewPipes with O(1) LRU eviction; export keeps active cursors)
   private readonly openPipes = new Map<string, DecoderStreamPipe>();
@@ -980,10 +1016,14 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
     frameIndex: number,
     fps = 30,
     preferredFormat: 'rgba' | 'nv12' = 'rgba',
-    opts?: { strideHint?: number },
+    opts?: { strideHint?: number; signal?: AbortSignal },
   ): Promise<DecodedFrameSurface> {
     if (this.disposed) {
       throw new Error('VideoDecodePool 已释放。');
+    }
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      throw makeDecodeAbortError();
     }
     const adapter = getPlatformAdapter();
     const srcPath = adapter.normalizePath(rawSrcPath);
@@ -1007,12 +1047,33 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
     if (hit) return hit;
 
     const existingFlight = this.inFlight.get(cacheKey);
-    if (existingFlight) return existingFlight;
+    if (existingFlight) {
+      if (!signal) {
+        existingFlight.pinned = true;
+      } else {
+        existingFlight.signals.add(signal);
+      }
+      return awaitWithAbortSignal(existingFlight.promise, signal);
+    }
 
     const genAtStart = this.getAssetGen(assetId);
+    const flightEntry: InFlightDecodeEntry = {
+      promise: Promise.resolve(undefined as unknown as DecodedFrameSurface),
+      pinned: !signal,
+      signals: signal ? new Set<AbortSignal>([signal]) : new Set<AbortSignal>(),
+    };
+    const isFlightAborted = (): boolean => {
+      if (flightEntry.pinned || flightEntry.signals.size === 0) return false;
+      for (const s of flightEntry.signals) {
+        if (!s.aborted) return false;
+      }
+      return true;
+    };
 
     const task = (async (): Promise<DecodedFrameSurface> => {
+      if (isFlightAborted()) throw makeDecodeAbortError();
       const meta = await this.getMeta(srcPath, safeFps);
+      if (isFlightAborted()) throw makeDecodeAbortError();
       const srcWidth = meta.width ?? 1920;
       const srcHeight = meta.height ?? 1080;
       const srcFps = meta.fps ?? safeFps;
@@ -1049,14 +1110,11 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
 
       const pipeKey = `${assetId}::${srcPath}::${actualFormat}`;
       const hwCandidates = await this.hwDecodePromise;
+      if (isFlightAborted()) throw makeDecodeAbortError();
       const preferredHw: HwDecodeMethod = this.swOnlyAssets.has(pipeKey)
         ? 'none'
         : (hwCandidates[0] ?? 'none');
 
-      const maxForwardStep =
-        this.mode === 'export'
-          ? 24
-          : Math.min(64, Math.max(36, Math.round(safeFps * 1.5)));
       const explicitStride =
         this.mode === 'preview' &&
         typeof opts?.strideHint === 'number' &&
@@ -1065,8 +1123,14 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
           ? Math.max(1, Math.min(16, Math.round(opts.strideHint)))
           : 1;
 
-      return this.enqueuePipeTask(pipeKey, () =>
-        this.withPreviewDecodeSlot(async () => {
+      return this.enqueuePipeTask(pipeKey, () => {
+        if (isFlightAborted()) {
+          throw makeDecodeAbortError();
+        }
+        return this.withPreviewDecodeSlot(async () => {
+          if (isFlightAborted()) {
+            throw makeDecodeAbortError();
+          }
           const queuedHit = this.touchCache(actualCacheKey);
           if (queuedHit) return queuedHit;
 
@@ -1086,6 +1150,13 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
             }
             this.lastRequestByPipe.set(pipeKey, { frame: safeFrame, step: requestDelta });
           }
+
+          const maxForwardStep =
+            this.mode === 'export'
+              ? 24
+              : effectiveStride === 1
+                ? Math.min(150, Math.max(90, Math.round(safeFps * 4)))
+                : Math.min(64, Math.max(36, Math.round(safeFps * 1.5)));
 
           const effectiveHw: HwDecodeMethod = this.swOnlyAssets.has(pipeKey) ? 'none' : preferredHw;
 
@@ -1226,6 +1297,9 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
                 this.openPipes.delete(pipeKey);
                 await this.trackPipeDispose(pipe);
               }
+              if (isFlightAborted()) {
+                throw makeDecodeAbortError();
+              }
               if (this.disposed || this.getAssetGen(assetId) !== genAtStart) {
                 throw new Error(`视频解码已取消 (${assetId})`);
               }
@@ -1360,7 +1434,12 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
           try {
             return await decodeViaPipe(effectiveHw);
           } catch (err) {
-            if (this.disposed || this.getAssetGen(assetId) !== genAtStart) {
+            if (
+              this.disposed ||
+              this.getAssetGen(assetId) !== genAtStart ||
+              (err instanceof Error && err.name === 'AbortError') ||
+              isFlightAborted()
+            ) {
               throw err;
             }
             if (effectiveHw !== 'none') {
@@ -1375,14 +1454,19 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
             }
             throw err;
           }
-        }),
-      );
+        });
+      });
     })().finally(() => {
-      this.inFlight.delete(cacheKey);
+      if (this.inFlight.get(cacheKey) === flightEntry) {
+        this.inFlight.delete(cacheKey);
+      }
     });
 
-    this.inFlight.set(cacheKey, task);
-    return task;
+    flightEntry.promise = task;
+    // Prevent unhandled rejection if every caller aborted early while the underlying promise later rejects.
+    task.catch(() => {});
+    this.inFlight.set(cacheKey, flightEntry);
+    return awaitWithAbortSignal(task, signal);
   }
 
   /** Export mode helper: close open decoders whose assets are no longer active at current frame. */

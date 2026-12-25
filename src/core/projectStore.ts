@@ -59,11 +59,47 @@ interface VersionEnvelope {
   doc: ProjectDoc;
 }
 
+const MAX_VALIDATED_DOC_CACHE = 16;
+const validatedDocCache = new Map<string, { mtimeMs: number; size: number; doc: ProjectDoc }>();
+const ensuredProjectDirs = new Set<string>();
+const metadataIndexCache = new Map<string, MetadataIndex>();
+
+function getValidatedDocCached(jsonPath: string, mtimeMs: number, size: number): ProjectDoc | null {
+  const key = path.resolve(jsonPath);
+  const entry = validatedDocCache.get(key);
+  if (!entry || entry.mtimeMs !== mtimeMs || entry.size !== size) return null;
+  validatedDocCache.delete(key);
+  validatedDocCache.set(key, entry);
+  return structuredClone(entry.doc);
+}
+
+function setValidatedDocCached(jsonPath: string, mtimeMs: number, size: number, doc: ProjectDoc): void {
+  const key = path.resolve(jsonPath);
+  validatedDocCache.delete(key);
+  while (validatedDocCache.size >= MAX_VALIDATED_DOC_CACHE) {
+    const oldest = validatedDocCache.keys().next().value;
+    if (oldest === undefined) break;
+    validatedDocCache.delete(oldest);
+  }
+  validatedDocCache.set(key, { mtimeMs, size, doc: structuredClone(doc) });
+}
+
+function evictProjectCaches(projectId: string, dataDir?: string): void {
+  const dir = path.resolve(getProjectDir(projectId, dataDir));
+  const jsonKey = path.resolve(getProjectJsonPath(projectId, dataDir));
+  validatedDocCache.delete(jsonKey);
+  ensuredProjectDirs.delete(dir);
+}
+
 export function getMetadataIndex(opts?: { cacheDir?: string; dataDir?: string }): MetadataIndex {
-  return new MetadataIndex({
-    cacheDir: resolveRebuildableCacheRoot(opts?.cacheDir, opts?.dataDir),
-    dataDir: opts?.dataDir,
-  });
+  const cacheDir = resolveRebuildableCacheRoot(opts?.cacheDir, opts?.dataDir);
+  const key = path.resolve(cacheDir);
+  let idx = metadataIndexCache.get(key);
+  if (!idx) {
+    idx = new MetadataIndex({ cacheDir, dataDir: opts?.dataDir });
+    metadataIndexCache.set(key, idx);
+  }
+  return idx;
 }
 
 function syncProjectToIndex(
@@ -180,13 +216,17 @@ export function atomicWriteFileSync(filePath: string, content: string | Uint8Arr
 }
 
 export async function ensureProjectDirs(projectId: string, dataDir?: string): Promise<string> {
-  const dir = getProjectDir(projectId, dataDir);
+  const dir = path.resolve(getProjectDir(projectId, dataDir));
+  if (ensuredProjectDirs.has(dir) && existsSync(dir)) {
+    return dir;
+  }
   await Promise.all([
     mkdir(dir, { recursive: true }),
     mkdir(getProjectMediaDir(projectId, dataDir), { recursive: true }),
     mkdir(getProjectCacheDir(projectId, dataDir), { recursive: true }),
     mkdir(getProjectVersionsDir(projectId, dataDir), { recursive: true }),
   ]);
+  ensuredProjectDirs.add(dir);
   return dir;
 }
 
@@ -218,29 +258,41 @@ export async function createProject(opts: {
 
 export async function readProject(projectId: string, dataDir?: string): Promise<ProjectDoc> {
   const jsonPath = getProjectJsonPath(projectId, dataDir);
-  if (!existsSync(jsonPath)) {
+  let st;
+  try {
+    st = await stat(jsonPath);
+  } catch {
+    validatedDocCache.delete(path.resolve(jsonPath));
     throw new Error(`工程 "${projectId}" 不存在。`);
   }
+  const cached = getValidatedDocCached(jsonPath, st.mtimeMs, st.size);
+  if (cached) return cached;
   const raw = await readFile(jsonPath, 'utf8');
-  return parseProjectDoc(JSON.parse(raw));
+  const parsed = parseProjectDoc(JSON.parse(raw));
+  setValidatedDocCached(jsonPath, st.mtimeMs, st.size, parsed);
+  return parsed;
 }
 
 export async function saveProject(
   doc: ProjectDoc,
   dataDir?: string,
-  opts?: { bumpRevision?: boolean },
+  opts?: { bumpRevision?: boolean; alreadyValidated?: boolean },
 ): Promise<ProjectDoc> {
   const nextDoc: ProjectDoc = {
     ...doc,
     revision: opts?.bumpRevision === false ? doc.revision : doc.revision + 1,
     updatedAt: new Date().toISOString(),
   };
-  const validated = parseProjectDoc(nextDoc);
+  const validated = opts?.alreadyValidated === true ? nextDoc : parseProjectDoc(nextDoc);
   await ensureProjectDirs(validated.id, dataDir);
-  await atomicWriteFile(
-    getProjectJsonPath(validated.id, dataDir),
-    JSON.stringify(validated, null, 2),
-  );
+  const jsonPath = getProjectJsonPath(validated.id, dataDir);
+  await atomicWriteFile(jsonPath, JSON.stringify(validated, null, 2));
+  try {
+    const st = await stat(jsonPath);
+    setValidatedDocCached(jsonPath, st.mtimeMs, st.size, validated);
+  } catch {
+    validatedDocCache.delete(path.resolve(jsonPath));
+  }
   syncProjectToIndex(validated, dataDir);
   return validated;
 }
@@ -329,6 +381,7 @@ export async function deleteProject(
   }
   if (opts?.hard) {
     await rm(srcDir, { recursive: true, force: true });
+    evictProjectCaches(id, opts?.dataDir);
     removeProjectFromIndex(id, opts?.dataDir);
     return;
   }
@@ -339,6 +392,7 @@ export async function deleteProject(
     await rm(dstDir, { recursive: true, force: true });
   }
   await rename(srcDir, dstDir);
+  evictProjectCaches(id, opts?.dataDir);
   markProjectDeletedInIndex(id, true, dstDir, opts?.dataDir);
 }
 
@@ -357,6 +411,7 @@ export async function restoreProject(
   }
   await mkdir(path.dirname(dstDir), { recursive: true });
   await rename(trashDir, dstDir);
+  evictProjectCaches(id, dataDir);
   const doc = await readProject(id, dataDir);
   syncProjectToIndex(doc, dataDir, { deleted: false, projectDir: dstDir });
   return doc;
@@ -494,10 +549,14 @@ export async function restoreVersionSnapshot(
     revision: current.revision + 1,
     updatedAt: new Date().toISOString(),
   };
-  await atomicWriteFile(
-    getProjectJsonPath(current.id, dataDir),
-    JSON.stringify(restored, null, 2),
-  );
+  const jsonPath = getProjectJsonPath(current.id, dataDir);
+  await atomicWriteFile(jsonPath, JSON.stringify(restored, null, 2));
+  try {
+    const st = await stat(jsonPath);
+    setValidatedDocCached(jsonPath, st.mtimeMs, st.size, restored);
+  } catch {
+    validatedDocCache.delete(path.resolve(jsonPath));
+  }
   syncProjectToIndex(restored, dataDir);
   return restored;
 }
@@ -625,10 +684,13 @@ export async function acquireProjectLock(
     pid?: number;
     recoverStale?: boolean;
     dataDir?: string;
+    skipFsync?: boolean;
   },
 ): Promise<ProjectLockInfo> {
   const dir = getProjectDir(projectId, opts.dataDir);
-  await mkdir(dir, { recursive: true });
+  if (!ensuredProjectDirs.has(path.resolve(dir)) || !existsSync(dir)) {
+    await mkdir(dir, { recursive: true });
+  }
   const lockPath = getProjectLockPath(projectId, opts.dataDir);
   const info: ProjectLockInfo = {
     owner: opts.owner,
@@ -643,7 +705,9 @@ export async function acquireProjectLock(
       const handle = await open(tmpPath, 'wx');
       try {
         await handle.writeFile(JSON.stringify(info, null, 2), 'utf8');
-        await handle.sync();
+        if (!opts.skipFsync) {
+          await handle.sync();
+        }
       } finally {
         await handle.close();
       }

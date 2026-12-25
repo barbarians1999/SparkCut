@@ -3,12 +3,13 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, readdir, readFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { EditSessionState, SessionOwner } from '../../core/contracts';
-import { resolveDataRoot, resolveRebuildableCacheRoot } from '../../core/paths';
+import { resolveDataRoot, resolveRebuildableCacheRoot, sanitizeId } from '../../core/paths';
 import {
   ProjectHistoryStack,
   acquireProjectLock,
   atomicWriteFile,
   getProjectDir,
+  getProjectJsonPath,
   getProjectLockPath,
   getProjectVersionsDir,
   isPidAlive,
@@ -28,6 +29,8 @@ export interface ProjectCommittedEvent {
   readonly revision: number;
   readonly sessionId: string;
   readonly summary?: string;
+  readonly owner?: SessionOwner;
+  readonly suppressUiReload?: boolean;
 }
 
 export interface AssetsImportedEvent {
@@ -87,6 +90,7 @@ export class SessionLockManager {
   readonly autoCommitQueueByProject = new Map<string, Promise<void>>();
   readonly activeAutoCommitSessionIds = new Set<string>();
   private readonly uiHistoryByProject = new Map<string, ProjectHistoryStack>();
+  private readonly lastCommittedDocByProject = new Map<string, ProjectDoc>();
 
   constructor(options: SessionEngineOptions = {}) {
     this.dataDir = resolveDataRoot(options.dataDir);
@@ -121,6 +125,15 @@ export class SessionLockManager {
     return this.getUiHistory(projectId).stats();
   }
 
+  getLastCommittedDoc(projectId: string): ProjectDoc | undefined {
+    return this.lastCommittedDocByProject.get(projectId);
+  }
+
+  targetLoadedProject(projectId: string): void {
+    this.activeProjectId = projectId;
+    this.readOnlyTarget = false;
+  }
+
   async dispose(): Promise<void> {
     await Promise.allSettled([...this.autoCommitQueueByProject.values()]);
     const entries = [...this.sessions.entries()];
@@ -142,6 +155,7 @@ export class SessionLockManager {
     }
     this.autoCommitQueueByProject.clear();
     this.uiHistoryByProject.clear();
+    this.lastCommittedDocByProject.clear();
   }
 
   getActiveProjectId(): string | null {
@@ -186,6 +200,7 @@ export class SessionLockManager {
       }
     }
     this.uiHistoryByProject.delete(projectId);
+    this.lastCommittedDocByProject.delete(projectId);
     if (this.activeProjectId === projectId) this.activeProjectId = null;
   }
 
@@ -295,6 +310,14 @@ export class SessionLockManager {
       if (list.length === 1) return list[0]!.id;
       throw new Error('未指定目标工程，请先调用 target_project 或传入 projectId。');
     }
+    try {
+      const sanitized = sanitizeId(ref);
+      if (sanitized === ref && existsSync(getProjectJsonPath(sanitized, this.dataDir))) {
+        return sanitized;
+      }
+    } catch {
+      // Fall through to full project listing/prefix lookup
+    }
     const projects = await listProjects({ includeDeleted: false, dataDir: this.dataDir });
     const exact = projects.find((p) => p.id === ref);
     if (exact) return exact.id;
@@ -353,9 +376,10 @@ export class SessionLockManager {
       }
     }
 
+    const isAutoCommit = internalOpts?.isAutoCommit === true;
     this.pendingBeginProjects.add(projectId);
     const sessionId = `sess-${Date.now()}-${randomUUID().slice(0, 6)}`;
-    if (internalOpts?.isAutoCommit) {
+    if (isAutoCommit) {
       this.activeAutoCommitSessionIds.add(sessionId);
     }
     let lockAcquired = false;
@@ -365,6 +389,7 @@ export class SessionLockManager {
         sessionId,
         recoverStale: false,
         dataDir: this.dataDir,
+        skipFsync: isAutoCommit,
       });
       lockAcquired = true;
 
@@ -383,17 +408,19 @@ export class SessionLockManager {
       const internal: InternalEditSession = {
         state,
         workingDoc: structuredClone(doc),
-        baseDoc: structuredClone(doc),
+        baseDoc: isAutoCommit ? doc : structuredClone(doc),
         history: new ProjectHistoryStack(100),
       };
       this.sessions.set(sessionId, internal);
       this.sessionIdByProject.set(projectId, sessionId);
       this.activeProjectId = projectId;
       this.readOnlyTarget = false;
-      await this.persistSessionState(state);
+      if (!isAutoCommit) {
+        await this.persistSessionState(state);
+      }
       return { ...state, editSessionId: sessionId };
     } catch (err) {
-      if (internalOpts?.isAutoCommit) {
+      if (isAutoCommit) {
         this.activeAutoCommitSessionIds.delete(sessionId);
       }
       if (lockAcquired) {
@@ -749,6 +776,7 @@ export class SessionLockManager {
     }
 
     for (const pid of affectedProjects) {
+      this.lastCommittedDocByProject.delete(pid);
       const mappedSid = this.sessionIdByProject.get(pid);
       if (mappedSid) {
         const mem = this.sessions.get(mappedSid);
@@ -765,10 +793,13 @@ export class SessionLockManager {
     };
   }
 
-  async reviewEditSession(args: {
-    editSessionId?: string;
-    summary?: string;
-  }): Promise<Record<string, unknown>> {
+  async reviewEditSession(
+    args: {
+      editSessionId?: string;
+      summary?: string;
+    },
+    internalOpts?: { isAutoCommit?: boolean; suppressUiReload?: boolean },
+  ): Promise<Record<string, unknown>> {
     const sid =
       args.editSessionId?.trim() ||
       (this.activeProjectId ? this.sessionIdByProject.get(this.activeProjectId) : undefined);
@@ -780,13 +811,18 @@ export class SessionLockManager {
       throw new Error(`编辑会话 "${sid}" 当前状态为 "${sess.state.status}"，无法重复提交。`);
     }
 
-    // Validate & normalize all timelines before atomic save
-    const validated = parseProjectDoc(sess.workingDoc);
-    for (const [tid, tl] of Object.entries(validated.timelines)) {
-      validated.timelines[tid] = normalizeTimelineDoc(tl);
+    const isAutoCommit = internalOpts?.isAutoCommit === true;
+    // Normalize all timelines then validate once before atomic save
+    for (const [tid, tl] of Object.entries(sess.workingDoc.timelines)) {
+      sess.workingDoc.timelines[tid] = normalizeTimelineDoc(tl);
     }
+    const validated = parseProjectDoc(sess.workingDoc);
 
-    const committedDoc = await saveProject(validated, this.dataDir, { bumpRevision: true });
+    const committedDoc = await saveProject(validated, this.dataDir, {
+      bumpRevision: true,
+      alreadyValidated: true,
+    });
+    this.lastCommittedDocByProject.set(committedDoc.id, committedDoc);
     const now = new Date().toISOString();
     sess.state = {
       ...sess.state,
@@ -794,11 +830,15 @@ export class SessionLockManager {
       updatedAt: now,
       ...(args.summary ? { summary: args.summary } : {}),
     };
-    await this.persistSessionState(sess.state);
+    if (!isAutoCommit) {
+      await this.persistSessionState(sess.state);
+    }
     await releaseProjectLock(sess.state.projectId, sid, this.dataDir);
     sess.history.clear();
     this.sessions.delete(sid);
-    void this.pruneClosedSessionFiles(sess.state.projectId).catch(() => {});
+    if (!isAutoCommit) {
+      void this.pruneClosedSessionFiles(sess.state.projectId).catch(() => {});
+    }
     if (this.sessionIdByProject.get(sess.state.projectId) === sid) {
       this.sessionIdByProject.delete(sess.state.projectId);
     }
@@ -811,6 +851,8 @@ export class SessionLockManager {
       revision: committedDoc.revision,
       sessionId: sid,
       summary: args.summary,
+      owner: sess.state.owner,
+      ...(internalOpts?.suppressUiReload ? { suppressUiReload: true } : {}),
     });
 
     return {
@@ -824,7 +866,10 @@ export class SessionLockManager {
     };
   }
 
-  async discardEditSession(args: { editSessionId?: string }): Promise<Record<string, unknown>> {
+  async discardEditSession(
+    args: { editSessionId?: string },
+    internalOpts?: { isAutoCommit?: boolean },
+  ): Promise<Record<string, unknown>> {
     const sid =
       args.editSessionId?.trim() ||
       (this.activeProjectId ? this.sessionIdByProject.get(this.activeProjectId) : undefined);
@@ -832,17 +877,22 @@ export class SessionLockManager {
       return { ok: true, status: 'already-closed', editSessionId: sid ?? null };
     }
     const sess = this.sessions.get(sid)!;
-    sess.workingDoc = structuredClone(sess.baseDoc);
+    const isAutoCommit = internalOpts?.isAutoCommit === true;
+    sess.workingDoc = isAutoCommit ? sess.baseDoc : structuredClone(sess.baseDoc);
     sess.history.clear();
     sess.state = {
       ...sess.state,
       status: 'discarded',
       updatedAt: new Date().toISOString(),
     };
-    await this.persistSessionState(sess.state);
+    if (!isAutoCommit) {
+      await this.persistSessionState(sess.state);
+    }
     await releaseProjectLock(sess.state.projectId, sid, this.dataDir);
     this.sessions.delete(sid);
-    void this.pruneClosedSessionFiles(sess.state.projectId).catch(() => {});
+    if (!isAutoCommit) {
+      void this.pruneClosedSessionFiles(sess.state.projectId).catch(() => {});
+    }
     if (this.sessionIdByProject.get(sess.state.projectId) === sid) {
       this.sessionIdByProject.delete(sess.state.projectId);
     }
@@ -901,6 +951,7 @@ export class SessionLockManager {
     }
 
     if (lockRes.recovered || force || args.action === 'discard') {
+      this.lastCommittedDocByProject.delete(projectId);
       await this.forceReleaseStaleSessions(projectId, { forceAll: force });
     }
 
@@ -939,6 +990,7 @@ export class SessionLockManager {
     const autoCommit = args.autoCommit === true;
 
     if (!explicitSessionId && autoCommit) {
+      const suppressUiReload = args._suppressUiCommitBroadcast === true;
       const targetProjectId = await this.resolveProjectIdByRef(
         typeof args.projectId === 'string' ? args.projectId : undefined,
       );
@@ -964,25 +1016,27 @@ export class SessionLockManager {
           typeof args.historyCoalesceKey === 'string' && args.historyCoalesceKey.trim()
             ? args.historyCoalesceKey.trim()
             : undefined;
-        const snapshotBefore = structuredClone(sess.workingDoc);
+        const snapshotBefore = sess.baseDoc;
         try {
           const result = await mutator(sess.workingDoc, sess, { useUiHistory });
-          sess.workingDoc = parseProjectDoc(sess.workingDoc);
-          if (opts?.recordHistory !== false) {
-            sess.history.pushSnapshot(snapshotBefore, coalesceKey);
-            if (isUiAutoCommit) {
-              this.getUiHistory(sess.state.projectId).pushSnapshot(snapshotBefore, coalesceKey);
-            }
+          if (isUiAutoCommit && opts?.recordHistory !== false) {
+            this.getUiHistory(sess.state.projectId).pushSnapshot(snapshotBefore, coalesceKey);
           }
           sess.state = {
             ...sess.state,
             updatedAt: new Date().toISOString(),
           };
-          await this.reviewEditSession({ editSessionId: sessionId, summary: 'autoCommit' });
+          await this.reviewEditSession(
+            { editSessionId: sessionId, summary: 'autoCommit' },
+            { isAutoCommit: true, suppressUiReload },
+          );
           return result;
         } catch (err) {
           sess.workingDoc = snapshotBefore;
-          await this.discardEditSession({ editSessionId: sessionId }).catch(() => {});
+          await this.discardEditSession(
+            { editSessionId: sessionId },
+            { isAutoCommit: true },
+          ).catch(() => {});
           throw err;
         } finally {
           this.activeAutoCommitSessionIds.delete(sessionId);

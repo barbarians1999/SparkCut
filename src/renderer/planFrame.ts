@@ -52,6 +52,7 @@ export interface PlanFrameOptions {
   customShaders?: Record<string, SerializableFxDef>;
   transparentBackground?: boolean;
   isolatedItemId?: string;
+  skipOverlays?: boolean;
 }
 
 const MAX_SEQUENCE_DEPTH = 16;
@@ -440,26 +441,130 @@ export function paginateWords(
   return pages;
 }
 
+function isPagesSortedByStart(pages: readonly CaptionPage[]): boolean {
+  for (let i = 1; i < pages.length; i += 1) {
+    if (pages[i]!.start < pages[i - 1]!.start) return false;
+  }
+  return true;
+}
+
 function activePageAtMs(
   pages: readonly CaptionPage[],
   ms: number,
   pacing: 'word' | 'phrase' = 'phrase',
+  sortedByStart = true,
 ): CaptionPage | null {
-  for (let i = pages.length - 1; i >= 0; i -= 1) {
-    const p = pages[i]!;
-    if (ms >= p.start) {
-      if (pacing === 'word' && p.end > p.start) {
-        const until = pages[i + 1] ? Math.min(pages[i + 1]!.start, p.end) : p.end;
+  if (pages.length === 0) return null;
+  if (!sortedByStart) {
+    for (let i = pages.length - 1; i >= 0; i -= 1) {
+      const p = pages[i]!;
+      if (ms >= p.start) {
+        if (pacing === 'word' && p.end > p.start) {
+          const until = pages[i + 1] ? Math.min(pages[i + 1]!.start, p.end) : p.end;
+          return ms < until ? p : null;
+        }
+        const until = pages[i + 1]
+          ? Math.min(pages[i + 1]!.start, p.end + LINGER_MS)
+          : p.end + LINGER_MS;
         return ms < until ? p : null;
       }
-      const until = pages[i + 1]
-        ? Math.min(pages[i + 1]!.start, p.end + LINGER_MS)
-        : p.end + LINGER_MS;
-      return ms < until ? p : null;
+    }
+    return null;
+  }
+  let lo = 0;
+  let hi = pages.length - 1;
+  let hit = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (pages[mid]!.start <= ms) {
+      hit = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
     }
   }
-  return null;
+  if (hit < 0) return null;
+  const p = pages[hit]!;
+  const next = pages[hit + 1];
+  if (pacing === 'word' && p.end > p.start) {
+    const until = next ? Math.min(next.start, p.end) : p.end;
+    return ms < until ? p : null;
+  }
+  const until = next
+    ? Math.min(next.start, p.end + LINGER_MS)
+    : p.end + LINGER_MS;
+  return ms < until ? p : null;
 }
+
+function computeWordsStamp(words: readonly TranscriptWord[] | undefined): number {
+  if (!words?.length) return 0;
+  let h = (2166136261 ^ words.length) >>> 0;
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i]!;
+    h = Math.imul(
+      h ^
+        Math.round(w.start * 1000) ^
+        (Math.round(w.end * 1000) << 1) ^
+        (w.deleted ? 0x55555 : 0),
+      16777619,
+    );
+    const t = w.text;
+    h = Math.imul(h ^ t.length, 16777619);
+    for (let j = 0; j < t.length; j += 1) {
+      h = Math.imul(h ^ t.charCodeAt(j), 16777619);
+    }
+  }
+  return h >>> 0;
+}
+
+function computeWordOverridesStamp(
+  overrides: CaptionsData['wordOverrides'],
+): number {
+  if (!overrides) return 0;
+  const keys = Object.keys(overrides);
+  if (!keys.length) return 0;
+  let h = (2166136261 ^ keys.length) >>> 0;
+  for (let i = 0; i < keys.length; i += 1) {
+    const k = keys[i]!;
+    const ov = overrides[Number(k)];
+    h = Math.imul(h ^ (Number(k) | 0), 16777619);
+    if (!ov) continue;
+    h = Math.imul(
+      h ^
+        (ov.hidden ? 1 : 0) ^
+        (ov.forceBreak ? 2 : 0) ^
+        (Math.round((ov.timingOffsetMs ?? 0) * 1000) << 2),
+      16777619,
+    );
+    if (ov.text) {
+      for (let j = 0; j < ov.text.length; j += 1) {
+        h = Math.imul(h ^ ov.text.charCodeAt(j), 16777619);
+      }
+    }
+  }
+  return h >>> 0;
+}
+
+interface CachedCaptionPagination {
+  fps: number;
+  pacing: 'word' | 'phrase';
+  maxPerPage: number;
+  offsetFrames: number;
+  wordsRef: readonly TranscriptWord[] | undefined;
+  wordsLen: number;
+  wordsStamp: number;
+  firstWordRef: TranscriptWord | undefined;
+  lastWordRef: TranscriptWord | undefined;
+  wordOverridesRef: CaptionsData['wordOverrides'];
+  wordOverridesStamp: number;
+  sourceMode: CaptionsData['sourceMode'];
+  sourceItemId: CaptionsData['sourceItemId'];
+  sourcesRef: CaptionsData['sources'];
+  pages: CaptionPage[];
+  sortedByStart: boolean;
+}
+
+const captionPaginationCache = new WeakMap<CaptionsData, CachedCaptionPagination>();
 
 function resolveLaneWords(
   captions: CaptionsData,
@@ -503,21 +608,104 @@ function buildPlannedCaptionOverlay(
   captions: CaptionsData,
   trackId: string,
 ): PlannedCaptionOverlay {
-  const items = Object.values(timeline.items);
-  const timelineMs = (frame * 1000) / Math.max(1, timeline.fps);
+  const safeFps = Math.max(1, timeline.fps);
+  const timelineMs = (frame * 1000) / safeFps;
   const style = captionStyleFor(captions.template);
   const maxPerPage = captions.styleOverride?.wordsPerPage ?? style.wordsPerPage ?? 6;
   const activePages: CaptionPage[] = [];
 
   if (captions.sourceEntries?.length) {
+    const items = Object.values(timeline.items);
     for (const entry of captions.sourceEntries) {
       if (entry.visible === false) continue;
       const words = resolveLaneWords(captions, items, timeline.fps, entry);
       const pages = paginateWords(words, captions.pacing, maxPerPage);
-      const hit = activePageAtMs(pages, timelineMs, captions.pacing);
+      const hit = activePageAtMs(pages, timelineMs, captions.pacing, isPagesSortedByStart(pages));
       if (hit) activePages.push(hit);
     }
+  } else if (
+    captions.sourceMode !== 'timeline' &&
+    !captions.sources?.length &&
+    !captions.sourceItemId
+  ) {
+    const offsetFrames = captions.offsetFrames ?? 0;
+    const rawWordsRef = captions.words;
+    const wordsLen = rawWordsRef?.length ?? 0;
+    const firstWordRef = wordsLen > 0 ? rawWordsRef![0] : undefined;
+    const lastWordRef = wordsLen > 0 ? rawWordsRef![wordsLen - 1] : undefined;
+    const wordsStamp = computeWordsStamp(rawWordsRef);
+    const wordOverridesStamp = computeWordOverridesStamp(captions.wordOverrides);
+    const cached = captionPaginationCache.get(captions);
+    let pages: CaptionPage[];
+    let sortedByStart: boolean;
+    if (
+      cached &&
+      cached.fps === safeFps &&
+      cached.pacing === captions.pacing &&
+      cached.maxPerPage === maxPerPage &&
+      cached.offsetFrames === offsetFrames &&
+      cached.wordsRef === rawWordsRef &&
+      cached.wordsLen === wordsLen &&
+      cached.wordsStamp === wordsStamp &&
+      cached.firstWordRef === firstWordRef &&
+      cached.lastWordRef === lastWordRef &&
+      cached.wordOverridesRef === captions.wordOverrides &&
+      cached.wordOverridesStamp === wordOverridesStamp &&
+      cached.sourceMode === captions.sourceMode &&
+      cached.sourceItemId === captions.sourceItemId &&
+      cached.sourcesRef === captions.sources
+    ) {
+      pages = cached.pages;
+      sortedByStart = cached.sortedByStart;
+    } else {
+      const offMs = (offsetFrames / safeFps) * 1000;
+      const rawWords = (rawWordsRef ?? [])
+        .filter((w) => !w.deleted)
+        .map((w) => ({ ...w, start: w.start + offMs, end: w.end + offMs }));
+      const words: TranscriptWord[] = [];
+      const breakBefore = new Set<number>();
+      for (let i = 0; i < rawWords.length; i += 1) {
+        const ov = captions.wordOverrides?.[i];
+        if (ov?.hidden) continue;
+        if (ov?.forceBreak && words.length > 0) breakBefore.add(words.length);
+        const w = rawWords[i]!;
+        const shift = ov?.timingOffsetMs ?? 0;
+        words.push(
+          ov?.text || shift
+            ? {
+                ...w,
+                ...(ov?.text ? { text: ov.text } : {}),
+                start: w.start + shift,
+                end: w.end + shift,
+              }
+            : w,
+        );
+      }
+      pages = paginateWords(words, captions.pacing, maxPerPage, breakBefore);
+      sortedByStart = isPagesSortedByStart(pages);
+      captionPaginationCache.set(captions, {
+        fps: safeFps,
+        pacing: captions.pacing,
+        maxPerPage,
+        offsetFrames,
+        wordsRef: rawWordsRef,
+        wordsLen,
+        wordsStamp,
+        firstWordRef,
+        lastWordRef,
+        wordOverridesRef: captions.wordOverrides,
+        wordOverridesStamp,
+        sourceMode: captions.sourceMode,
+        sourceItemId: captions.sourceItemId,
+        sourcesRef: captions.sources,
+        pages,
+        sortedByStart,
+      });
+    }
+    const hit = activePageAtMs(pages, timelineMs, captions.pacing, sortedByStart);
+    if (hit) activePages.push(hit);
   } else {
+    const items = Object.values(timeline.items);
     const rawWords = resolveLaneWords(captions, items, timeline.fps);
     const words: TranscriptWord[] = [];
     const breakBefore = new Set<number>();
@@ -539,7 +727,7 @@ function buildPlannedCaptionOverlay(
       );
     }
     const pages = paginateWords(words, captions.pacing, maxPerPage, breakBefore);
-    const hit = activePageAtMs(pages, timelineMs, captions.pacing);
+    const hit = activePageAtMs(pages, timelineMs, captions.pacing, isPagesSortedByStart(pages));
     if (hit) activePages.push(hit);
   }
 
@@ -1036,11 +1224,12 @@ export function planFrame(
   if (internal.postSequenceEffects.length > 0) {
     applyPostEffectsToPlanNodes(internal, internal.postSequenceEffects);
   }
-  const { primary: captions, overlays: captionOverlays } = isolatedId
+  const skipOverlays = Boolean(isolatedId || options.skipOverlays);
+  const { primary: captions, overlays: captionOverlays } = skipOverlays
     ? { primary: undefined, overlays: [] as PlannedCaptionOverlay[] }
     : resolveCaptionsOverlays(timeline, safeFrame);
   const watermark: PlannedWatermark | undefined =
-    !isolatedId && timeline.watermark?.enabled && timeline.watermark.text
+    !skipOverlays && timeline.watermark?.enabled && timeline.watermark.text
       ? { ...timeline.watermark }
       : undefined;
 

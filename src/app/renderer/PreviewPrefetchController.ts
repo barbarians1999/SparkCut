@@ -119,14 +119,24 @@ function collectTargetsFromPlan(
   }
 }
 
-function collectUpcomingCutBoundaryFrames(
-  timeline: TimelineDoc,
-  currentFrame: number,
-  fps: number,
-  lookaheadSec: number,
-): number[] {
-  const horizonFrames = Math.max(1, Math.ceil(lookaheadSec * Math.max(1, fps)));
-  const maxFrame = currentFrame + horizonFrames;
+interface CachedCutBoundaries {
+  transitionsRef: TimelineDoc['transitions'];
+  tracksRef: TimelineDoc['tracks'];
+  sortedFrames: number[];
+}
+
+const cutBoundaryCache = new WeakMap<TimelineDoc['items'], CachedCutBoundaries>();
+
+function getSortedCutBoundaryFrames(timeline: TimelineDoc): number[] {
+  const cached = cutBoundaryCache.get(timeline.items);
+  if (
+    cached &&
+    cached.transitionsRef === timeline.transitions &&
+    cached.tracksRef === timeline.tracks
+  ) {
+    return cached.sortedFrames;
+  }
+
   const frames = new Set<number>();
 
   for (const item of Object.values(timeline.items)) {
@@ -135,9 +145,7 @@ function collectUpcomingCutBoundaryFrames(
     if (item.kind !== 'video' && item.kind !== 'gif' && item.kind !== 'sequence') continue;
     const track = timeline.tracks[item.track];
     if (track?.hidden || track?.kind === 'audio' || track?.kind === 'caption') continue;
-    if (item.startFrame > currentFrame && item.startFrame <= maxFrame) {
-      frames.add(item.startFrame);
-    }
+    frames.add(item.startFrame);
   }
 
   for (const tr of Object.values(timeline.transitions)) {
@@ -150,12 +158,47 @@ function collectUpcomingCutBoundaryFrames(
     const L = Math.max(1, Math.floor(tr.durationInFrames));
     const half = Math.floor(L / 2);
     const winStart = incoming.startFrame - half;
-    if (winStart > currentFrame && winStart <= maxFrame) {
-      frames.add(winStart);
+    frames.add(winStart);
+  }
+
+  const sortedFrames = Array.from(frames).sort((a, b) => a - b);
+  cutBoundaryCache.set(timeline.items, {
+    transitionsRef: timeline.transitions,
+    tracksRef: timeline.tracks,
+    sortedFrames,
+  });
+  return sortedFrames;
+}
+
+function collectUpcomingCutBoundaryFrames(
+  timeline: TimelineDoc,
+  currentFrame: number,
+  fps: number,
+  lookaheadSec: number,
+): number[] {
+  const horizonFrames = Math.max(1, Math.ceil(lookaheadSec * Math.max(1, fps)));
+  const maxFrame = currentFrame + horizonFrames;
+  const sorted = getSortedCutBoundaryFrames(timeline);
+  if (sorted.length === 0) return [];
+
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sorted[mid]! <= currentFrame) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
     }
   }
 
-  return Array.from(frames).sort((a, b) => a - b);
+  const out: number[] = [];
+  for (let i = lo; i < sorted.length; i += 1) {
+    const f = sorted[i]!;
+    if (f > maxFrame) break;
+    out.push(f);
+  }
+  return out;
 }
 
 export class PreviewPrefetchController {
@@ -261,7 +304,7 @@ export class PreviewPrefetchController {
       const seen = new Set<string>();
       for (let offset = 0; offset <= 2; offset += 1) {
         const f = safeFrame + offset;
-        const plan = planFrame(doc, timelineId, f);
+        const plan = planFrame(doc, timelineId, f, { skipOverlays: true });
         collectTargetsFromPlan(plan, f, seen, targets);
       }
       this.replaceQueueAndPump(targets);
@@ -346,7 +389,12 @@ export class PreviewPrefetchController {
     // Track streams active on the current anchor frame so cut-boundary lookahead
     // never hijacks an in-use sequential FFmpeg decoder pipe on the same asset/file.
     const currentTargets: PrefetchTarget[] = [];
-    collectTargetsFromPlan(planFrame(doc, timelineId, safeFrame), safeFrame, new Set<string>(), currentTargets);
+    collectTargetsFromPlan(
+      planFrame(doc, timelineId, safeFrame, { skipOverlays: true }),
+      safeFrame,
+      new Set<string>(),
+      currentTargets,
+    );
     for (const ct of currentTargets) {
       const sKey = this.streamKey(ct);
       activeStreams.add(sKey);
@@ -414,7 +462,7 @@ export class PreviewPrefetchController {
       );
       for (const bf of boundaryFrames) {
         const alignedBf = stride > 1 ? Math.ceil(bf / stride) * stride : bf;
-        const plan = planFrame(doc, timelineId, alignedBf);
+        const plan = planFrame(doc, timelineId, alignedBf, { skipOverlays: true });
         const boundaryTargets: PrefetchTarget[] = [];
         collectTargetsFromPlan(plan, alignedBf, new Set<string>(), boundaryTargets);
         for (const bt of boundaryTargets) {

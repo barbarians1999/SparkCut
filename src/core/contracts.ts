@@ -278,6 +278,7 @@ export interface VideoDecodePool {
     frameIndex: number,
     fps: number,
     preferredFormat?: 'rgba' | 'nv12',
+    opts?: { strideHint?: number; signal?: AbortSignal },
   ): Promise<DecodedFrameSurface>;
   getStats?(): {
     mode: 'preview' | 'export';

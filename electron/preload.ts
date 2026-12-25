@@ -86,11 +86,25 @@ contextBridge.exposeInMainWorld('zrjdApi', {
   exportPreviewFrames: (params: Record<string, unknown>) =>
     ipcRenderer.invoke('zrjd:export-preview-frames', params),
   onProjectCommitted: (
-    callback: (event: { projectId: string; revision: number; sessionId: string; summary?: string }) => void,
+    callback: (event: {
+      projectId: string;
+      revision: number;
+      sessionId: string;
+      summary?: string;
+      owner?: 'ui' | 'mcp' | 'cli';
+      suppressUiReload?: boolean;
+    }) => void,
   ) => {
     const listener = (
       _ev: Electron.IpcRendererEvent,
-      payload: { projectId: string; revision: number; sessionId: string; summary?: string },
+      payload: {
+        projectId: string;
+        revision: number;
+        sessionId: string;
+        summary?: string;
+        owner?: 'ui' | 'mcp' | 'cli';
+        suppressUiReload?: boolean;
+      },
     ) => {
       callback(payload);
     };

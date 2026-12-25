@@ -1,9 +1,13 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { AudioPlaybackEngine } from '../src/app/audio/AudioPlaybackEngine';
 import {
   computeCaptionBoxResizeLayout,
   computeTextBoxResizeUpdate,
   measureItemBaseRect,
 } from '../src/app/components/preview/liveTransformPreview';
+import { applyCaptionsActionImmutable } from '../src/core/captionsMutations';
+import { getProjectLockPath, readProject, saveProject } from '../src/core/projectStore';
 import type { TimelineItem } from '../src/core/types';
 import { captionStyleFor } from '../src/core/catalogs';
 import { createDefaultTimelineDoc, createEmptyProjectDoc } from '../src/core/schema';
@@ -13,6 +17,7 @@ import {
 } from '../src/layers/captions';
 import { resolveTextStyle } from '../src/layers/textAndShapes';
 import { planFrame } from '../src/renderer/planFrame';
+import { SessionEngine } from '../src/server/SessionEngine';
 import { applyCaptionsAction } from '../src/server/authoringHelpers';
 import {
   buildFontWeightSelectOptions,
@@ -45,7 +50,7 @@ import {
   splitTextByHighlightQuery,
   type SubtitleListCueLike,
 } from '../src/app/utils/subtitleListUtils';
-import { assert } from './test-helpers';
+import { assert, cleanDir, TEST_DATA_ROOT } from './test-helpers';
 
 function assertThrowsSync(fn: () => unknown, expectedSubstr: string, label: string): void {
   let threw = false;
@@ -1188,9 +1193,297 @@ function runTextBoxResizeTests(): void {
   );
 }
 
-runPureUtilTests();
-runCaptionsIntegrationTests();
-runPerformanceCheck();
-runCaptionBoxResizeTests();
-runTextBoxResizeTests();
-console.log('ALL SUBTITLE LIST TESTS PASSED');
+async function runOptimizationRegressionTests(): Promise<void> {
+  console.log('=== [6/6] Optimization regressions: immutable captions, planFrame cache, autoCommit perf ===');
+
+  // 1. applyCaptionsActionImmutable preserves === refs & deterministic IDs replay identically
+  {
+    const baseTl = createDefaultTimelineDoc({ id: 'main', name: 'main', fps: 30, width: 1920, height: 1080 });
+    baseTl.items['v1'] = {
+      id: 'v1',
+      name: 'clip',
+      kind: 'video',
+      track: 'V1',
+      startFrame: 0,
+      durationInFrames: 300,
+      width: 1920,
+      height: 1080,
+    };
+    baseTl.itemOrderByTrack.V1 = ['v1'];
+    baseTl.tracks.V1 = { ...baseTl.tracks.V1, kind: 'video', name: 'V1' };
+    baseTl.tracks.C1 = {
+      kind: 'caption',
+      name: 'C1',
+      captions: {
+        enabled: true,
+        template: 'black-bar',
+        pacing: 'word',
+        words: [
+          { id: 'w-init-1', text: '第一句字幕内容', start: 0, end: 2000 },
+          { id: 'w-init-2', text: '第二句字幕内容', start: 2200, end: 4200 },
+        ],
+      },
+    };
+    baseTl.captions = baseTl.tracks.C1.captions!;
+
+    const replayTl = structuredClone(baseTl);
+
+    // cue_add
+    const addImm = applyCaptionsActionImmutable(baseTl, {
+      action: 'cue_add',
+      captionTrackId: 'C1',
+      json: { text: '新增字幕', startMs: 4500, endMs: 6500 },
+    });
+    assert(addImm.timeline.items === baseTl.items, 'immutable cue_add preserves items ref');
+    assert(addImm.timeline.transitions === baseTl.transitions, 'immutable cue_add preserves transitions ref');
+    assert(addImm.timeline.markers === baseTl.markers, 'immutable cue_add preserves markers ref');
+    assert(addImm.timeline.tracks.V1 === baseTl.tracks.V1, 'immutable cue_add preserves V1 track ref');
+    assert(
+      addImm.timeline.itemOrderByTrack.V1 === baseTl.itemOrderByTrack.V1,
+      'immutable cue_add preserves V1 order ref',
+    );
+    const addReplay = applyCaptionsAction(replayTl, addImm.deterministicArgs);
+    assert(
+      (addImm.result.cue as { id?: string })?.id === (addReplay.result.cue as { id?: string })?.id,
+      'cue_add deterministicArgs replays identical ID',
+    );
+
+    // cue_split
+    const splitImm = applyCaptionsActionImmutable(addImm.timeline, {
+      action: 'cue_split',
+      captionTrackId: 'C1',
+      json: {
+        cueId: 'w-init-1',
+        index: 0,
+        leftText: '第一句',
+        rightText: '字幕内容',
+        splitMs: 1000,
+      },
+    });
+    assert(splitImm.timeline.items === baseTl.items, 'immutable cue_split preserves items ref');
+    const splitReplay = applyCaptionsAction(replayTl, splitImm.deterministicArgs);
+    assert(
+      (splitImm.result.rightCue as { id?: string })?.id === (splitReplay.result.rightCue as { id?: string })?.id,
+      'cue_split deterministicArgs replays identical rightCue ID',
+    );
+
+    // cue_merge
+    const splitRightId = (splitImm.result.rightCue as { id: string }).id;
+    const mergeImm = applyCaptionsActionImmutable(splitImm.timeline, {
+      action: 'cue_merge',
+      captionTrackId: 'C1',
+      json: { cueIds: ['w-init-1', splitRightId], mergedText: '第一句字幕内容' },
+    });
+    assert(mergeImm.timeline.items === baseTl.items, 'immutable cue_merge preserves items ref');
+    const mergeReplay = applyCaptionsAction(replayTl, mergeImm.deterministicArgs);
+    assert(
+      (mergeImm.result.mergedCue as { id?: string })?.id === (mergeReplay.result.mergedCue as { id?: string })?.id,
+      'cue_merge deterministicArgs replays identical mergedCue ID',
+    );
+
+    // import_srt
+    const srt = '1\n00:00:00,000 --> 00:00:01,500\n甲\n\n2\n00:00:02,000 --> 00:00:03,500\n乙\n';
+    const importImm = applyCaptionsActionImmutable(mergeImm.timeline, {
+      action: 'import_srt',
+      captionTrackId: 'C1',
+      json: { srt, mode: 'replace' },
+    });
+    assert(importImm.timeline.items === baseTl.items, 'immutable import_srt preserves items ref');
+    const importReplay = applyCaptionsAction(replayTl, importImm.deterministicArgs);
+    const immWords = importImm.timeline.tracks.C1!.captions!.words ?? [];
+    const replayWords = replayTl.tracks.C1!.captions!.words ?? [];
+    assert(
+      immWords.length === 2 &&
+        replayWords.length === 2 &&
+        immWords[0]!.id === replayWords[0]!.id &&
+        immWords[1]!.id === replayWords[1]!.id,
+      `import_srt deterministicArgs replays identical IDs (${JSON.stringify(importImm.result)} vs ${JSON.stringify(importReplay.result)})`,
+    );
+  }
+
+  // 2. planFrame 500 cues × 1000 calls < 40 ms & catches both immutable and in-place edits
+  {
+    const proj = createEmptyProjectDoc({ id: 'plan-perf', name: 'plan-perf', fps: 30, width: 1920, height: 1080 });
+    const tl = createDefaultTimelineDoc({ id: 'main', name: 'main', fps: 30, width: 1920, height: 1080 });
+    const words = Array.from({ length: 500 }, (_, i) => ({
+      id: `cue-${i}`,
+      text: `第${i}句字幕文本`,
+      start: i * 1000,
+      end: i * 1000 + 850,
+    }));
+    tl.tracks.C1 = {
+      kind: 'caption',
+      name: 'C1',
+      captions: {
+        enabled: true,
+        template: 'black-bar',
+        pacing: 'word',
+        words,
+      },
+    };
+    tl.captions = tl.tracks.C1.captions!;
+    proj.timelines.main = tl;
+
+    // Warmup once
+    const initialPlan = planFrame(proj, 'main', 250 * 30 + 5);
+    assert(
+      initialPlan.captions?.activePages[0]?.words[0]?.text === '第250句字幕文本',
+      'initial planFrame cue 250 text matches',
+    );
+
+    const t0 = performance.now();
+    for (let i = 0; i < 1000; i += 1) {
+      const f = ((i * 7) % 500) * 30 + 5;
+      const p = planFrame(proj, 'main', f);
+      if (!p.captions?.activePages.length) {
+        throw new Error(`Expected active caption page at frame ${f}`);
+      }
+    }
+    const elapsedMs = performance.now() - t0;
+    console.log(`planFrame 500 cues x 1000 calls: ${elapsedMs.toFixed(2)} ms`);
+    assert(
+      elapsedMs < 40,
+      `Expected planFrame 500 cues x 1000 calls < 40 ms, got ${elapsedMs.toFixed(2)} ms`,
+    );
+
+    // In-place middle-char edit must invalidate cache
+    tl.tracks.C1!.captions!.words![250]!.text = '第2X0句字幕文本';
+    const afterInPlace = planFrame(proj, 'main', 250 * 30 + 5);
+    assert(
+      afterInPlace.captions?.activePages[0]?.words[0]?.text === '第2X0句字幕文本',
+      'planFrame reflects in-place middle-character CaptionsData edit',
+    );
+
+    // Immutable edit must reflect immediately
+    const imm = applyCaptionsActionImmutable(tl, {
+      action: 'cue_update',
+      captionTrackId: 'C1',
+      json: { cues: [{ cueId: 'cue-250', index: 250, text: '不可变更新后' }] },
+    });
+    proj.timelines.main = imm.timeline;
+    const afterImm = planFrame(proj, 'main', 250 * 30 + 5);
+    assert(
+      afterImm.captions?.activePages[0]?.words[0]?.text === '不可变更新后',
+      'planFrame reflects immutable CaptionsData edit',
+    );
+  }
+
+  // 3. 20 consecutive autoCommit edit_captions calls on 180-asset / 150-item / 450-cue project
+  {
+    const dataDir = await cleanDir(path.join(TEST_DATA_ROOT, 'subtitle_autocommit_perf'));
+    const engine = new SessionEngine({ dataDir });
+    const created = (await engine.executeTool('create_project', {
+      name: 'subtitle-perf',
+      fps: 30,
+      width: 1920,
+      height: 1080,
+    })) as { id: string };
+    const projectId = created.id;
+    const doc = await readProject(projectId, dataDir);
+    for (let i = 0; i < 180; i += 1) {
+      doc.media[`asset-${i}`] = {
+        id: `asset-${i}`,
+        name: `media-${i}.mp4`,
+        kind: 'video',
+        src: `C:/fake/media-${i}.mp4`,
+        durationInFrames: 300,
+        width: 1920,
+        height: 1080,
+      };
+    }
+    const tl = doc.timelines[doc.activeTimelineId]!;
+    tl.itemOrderByTrack.V1 = [];
+    for (let i = 0; i < 150; i += 1) {
+      const id = `item-${i}`;
+      tl.items[id] = {
+        id,
+        name: `clip-${i}`,
+        kind: 'video',
+        track: 'V1',
+        sourceAssetId: `asset-${i}`,
+        src: `C:/fake/media-${i}.mp4`,
+        startFrame: i * 90,
+        durationInFrames: 90,
+        width: 1920,
+        height: 1080,
+      };
+      tl.itemOrderByTrack.V1.push(id);
+    }
+    tl.tracks.C1 = {
+      kind: 'caption',
+      name: 'C1',
+      captions: {
+        enabled: true,
+        template: 'black-bar',
+        pacing: 'word',
+        words: Array.from({ length: 450 }, (_, i) => ({
+          id: `c-${i}`,
+          text: `原始字幕${i}`,
+          start: i * 1000,
+          end: i * 1000 + 800,
+        })),
+      },
+    };
+    tl.captions = tl.tracks.C1.captions!;
+    await saveProject(doc, dataDir);
+    engine.targetLoadedProject(projectId);
+
+    const t0 = performance.now();
+    for (let i = 0; i < 20; i += 1) {
+      await engine.executeTool(
+        'edit_captions',
+        {
+          projectId,
+          autoCommit: true,
+          action: 'cue_update',
+          captionTrackId: 'C1',
+          json: { cues: [{ cueId: `c-${i}`, index: i, text: `已修改字幕${i}` }] },
+        },
+        'ui',
+      );
+    }
+    const elapsedMs = performance.now() - t0;
+    console.log(
+      `20x autoCommit edit_captions (180 media, 150 items, 450 cues): ${elapsedMs.toFixed(1)} ms (${(elapsedMs / 20).toFixed(1)} ms/edit)`,
+    );
+    const lockPath = getProjectLockPath(projectId, dataDir);
+    assert(!existsSync(lockPath), 'edit.lock must not remain after autoCommit edits');
+
+    const after20 = await readProject(projectId, dataDir);
+    assert(
+      after20.timelines[after20.activeTimelineId]!.tracks.C1!.captions!.words![19]!.text === '已修改字幕19',
+      '20th edit persisted',
+    );
+
+    await engine.executeTool('undo_last_change', { projectId, autoCommit: true, historyScope: 'ui' }, 'ui');
+    const afterUndo = await readProject(projectId, dataDir);
+    assert(
+      afterUndo.timelines[afterUndo.activeTimelineId]!.tracks.C1!.captions!.words![19]!.text === '原始字幕19',
+      'undo_last_change reverted 20th edit',
+    );
+
+    await engine.executeTool('redo_last_change', { projectId, autoCommit: true, historyScope: 'ui' }, 'ui');
+    const afterRedo = await readProject(projectId, dataDir);
+    assert(
+      afterRedo.timelines[afterRedo.activeTimelineId]!.tracks.C1!.captions!.words![19]!.text === '已修改字幕19',
+      'redo_last_change re-applied 20th edit',
+    );
+
+    await engine.dispose();
+  }
+}
+
+async function runAll(): Promise<void> {
+  runPureUtilTests();
+  runCaptionsIntegrationTests();
+  runPerformanceCheck();
+  runCaptionBoxResizeTests();
+  runTextBoxResizeTests();
+  await runOptimizationRegressionTests();
+  console.log('ALL SUBTITLE LIST TESTS PASSED');
+}
+
+void runAll().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
