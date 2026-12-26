@@ -34,7 +34,7 @@ contextBridge.exposeInMainWorld('zrjdApi', {
   }) => ipcRenderer.invoke('zrjd:create-project', opts),
   openProject: (projectId: string) =>
     ipcRenderer.invoke('zrjd:open-project', projectId),
-  deleteProject: (projectId: string, opts?: { permanent?: boolean }) =>
+  deleteProject: (projectId: string, opts?: { permanent?: boolean; fromTrash?: boolean }) =>
     ipcRenderer.invoke('zrjd:delete-project', projectId, opts),
   restoreProject: (projectId: string) =>
     ipcRenderer.invoke('zrjd:restore-project', projectId),

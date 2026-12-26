@@ -134,12 +134,13 @@ export const MCP_TOOL_CATALOG: readonly CatalogToolEntry[] = [
     category: 'control',
     tool: {
       name: 'delete_project',
-      description: 'Delete a project (soft-delete to .trash by default; pass permanent=true to purge). Blocked if locked by an active edit session.',
+      description: 'Delete a project (soft-delete to .trash by default; pass permanent=true to purge an active or trashed project; pass fromTrash=true to target only .trash). Blocked if an active target is locked by an active edit session.',
       inputSchema: {
         type: 'object',
         properties: {
           projectId: { type: 'string' },
           permanent: { type: 'boolean' },
+          fromTrash: { type: 'boolean' },
           expectedName: { type: 'string' },
           confirmName: { type: 'string' },
           force: { type: 'boolean' },

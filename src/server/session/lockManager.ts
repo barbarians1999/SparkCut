@@ -12,6 +12,7 @@ import {
   getProjectJsonPath,
   getProjectLockPath,
   getProjectVersionsDir,
+  getTrashProjectJsonPath,
   isPidAlive,
   listProjects,
   listVersionSnapshots,
@@ -303,7 +304,10 @@ export class SessionLockManager {
     }
   }
 
-  async resolveProjectIdByRef(rawRef?: string): Promise<string> {
+  async resolveProjectIdByRef(
+    rawRef?: string,
+    opts?: { includeDeleted?: boolean; preferDeleted?: boolean },
+  ): Promise<string> {
     const ref = rawRef?.trim() || this.activeProjectId || '';
     if (!ref) {
       const list = await listProjects({ dataDir: this.dataDir });
@@ -312,16 +316,28 @@ export class SessionLockManager {
     }
     try {
       const sanitized = sanitizeId(ref);
-      if (sanitized === ref && existsSync(getProjectJsonPath(sanitized, this.dataDir))) {
-        return sanitized;
+      if (sanitized === ref) {
+        if (opts?.preferDeleted && existsSync(getTrashProjectJsonPath(sanitized, this.dataDir))) {
+          return sanitized;
+        }
+        if (!opts?.preferDeleted && existsSync(getProjectJsonPath(sanitized, this.dataDir))) {
+          return sanitized;
+        }
+        if (opts?.includeDeleted && existsSync(getTrashProjectJsonPath(sanitized, this.dataDir))) {
+          return sanitized;
+        }
       }
     } catch {
       // Fall through to full project listing/prefix lookup
     }
-    const projects = await listProjects({ includeDeleted: false, dataDir: this.dataDir });
-    const exact = projects.find((p) => p.id === ref);
+    const projects = await listProjects({
+      includeDeleted: opts?.includeDeleted === true,
+      dataDir: this.dataDir,
+    });
+    const pool = opts?.preferDeleted ? projects.filter((p) => p.deleted === true) : projects;
+    const exact = pool.find((p) => p.id === ref);
     if (exact) return exact.id;
-    const prefixMatches = projects.filter((p) => p.id.startsWith(ref));
+    const prefixMatches = pool.filter((p) => p.id.startsWith(ref));
     if (prefixMatches.length === 1) return prefixMatches[0]!.id;
     if (prefixMatches.length > 1) {
       throw new Error(`工程前缀 "${ref}" 匹配到多个工程: ${prefixMatches.map((p) => p.id).join(', ')}`);

@@ -10,11 +10,13 @@ import {
   createProject,
   deleteProject,
   duplicateProject,
+  getProjectDir,
   isPidAlive,
   listProjects,
   listVersionSnapshots,
   readProject,
   readProjectLock,
+  readTrashedProject,
   renameProject,
   restoreProject,
 } from '../../core/projectStore';
@@ -358,10 +360,18 @@ export const TOOL_HANDLERS: Record<string, ToolHandlerEntry> = {
   delete_project: {
     readOnly: false,
     run: async ({ args, ctx }) => {
+      const permanent = args.permanent === true;
+      const fromTrash = args.fromTrash === true;
       const projectId = await ctx.lockManager.resolveProjectIdByRef(
         typeof args.projectId === 'string' ? args.projectId : undefined,
+        { includeDeleted: permanent || fromTrash, preferDeleted: fromTrash },
       );
-      const doc = await readProject(projectId, ctx.lockManager.dataDir).catch(() => null);
+      const doc = fromTrash
+        ? await readTrashedProject(projectId, ctx.lockManager.dataDir).catch(() => null)
+        : (await readProject(projectId, ctx.lockManager.dataDir).catch(() => null)) ??
+          (permanent
+            ? await readTrashedProject(projectId, ctx.lockManager.dataDir).catch(() => null)
+            : null);
       const expectedName = typeof args.expectedName === 'string'
         ? args.expectedName.trim()
         : typeof args.confirmName === 'string'
@@ -370,19 +380,35 @@ export const TOOL_HANDLERS: Record<string, ToolHandlerEntry> = {
       if (expectedName && doc && expectedName !== doc.name) {
         throw new Error(`工程名确认不匹配: 期望 "${expectedName}"，实际 "${doc.name}"。`);
       }
-      const lock = await readProjectLock(projectId, ctx.lockManager.dataDir);
-      if (lock && isPidAlive(lock.pid) && args.force !== true) {
-        throw new Error(`工程 "${projectId}" 正在被编辑会话锁定 (${lock.sessionId})，请先提交或撤销。`);
+      const activeExistsBefore = existsSync(getProjectDir(projectId, ctx.lockManager.dataDir));
+      if (!fromTrash && activeExistsBefore) {
+        const lock = await readProjectLock(projectId, ctx.lockManager.dataDir);
+        if (lock && isPidAlive(lock.pid) && args.force !== true) {
+          throw new Error(`工程 "${projectId}" 正在被编辑会话锁定 (${lock.sessionId})，请先提交或撤销。`);
+        }
       }
-      await deleteProject(projectId, { hard: args.permanent === true, dataDir: ctx.lockManager.dataDir });
-      ctx.lockManager.clearProjectStateOnDelete(projectId);
-      return { ok: true, projectId, permanent: args.permanent === true };
+      await deleteProject(projectId, {
+        hard: permanent,
+        fromTrash,
+        dataDir: ctx.lockManager.dataDir,
+      });
+      if (!existsSync(getProjectDir(projectId, ctx.lockManager.dataDir))) {
+        ctx.lockManager.clearProjectStateOnDelete(projectId);
+      }
+      return { ok: true, projectId, permanent };
     },
   },
   restore_project: {
     readOnly: false,
     run: async ({ args, ctx }) => {
-      const projectId = String(args.projectId ?? '').trim();
+      const rawRef = typeof args.projectId === 'string' ? args.projectId.trim() : '';
+      if (!rawRef) {
+        throw new Error('请指定要恢复的工程 ID。');
+      }
+      const projectId = await ctx.lockManager.resolveProjectIdByRef(rawRef, {
+        includeDeleted: true,
+        preferDeleted: true,
+      });
       const restored = await restoreProject(projectId, ctx.lockManager.dataDir);
       return {
         ok: true,

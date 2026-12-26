@@ -26,6 +26,7 @@ import {
   resolveRestoredProjectPlayhead,
   saveProjectPlayheadState,
 } from './utils/projectPlayheadMemory';
+import { stripIpcErrorPrefix } from './utils/formatErrorMessage';
 import { AudioPlaybackEngine } from './audio/AudioPlaybackEngine';
 import { sharedFontRegistry } from '../layers/FontRegistry';
 import type { HwPolicy } from '../platform/types';
@@ -699,7 +700,7 @@ export function App() {
   );
 
   const showToast = useCallback((msg: string) => {
-    setToast(msg);
+    setToast(stripIpcErrorPrefix(msg));
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(null), 4000);
   }, []);
@@ -3910,7 +3911,10 @@ export function App() {
           }}
           onDeleteProject={async (id, permanent) => {
             try {
-              await window.zrjdApi.deleteProject(id, { permanent });
+              await window.zrjdApi.deleteProject(id, {
+                permanent,
+                ...(permanent ? { fromTrash: true } : {}),
+              });
               if (permanent) {
                 clearProjectPlayheadState(id);
               }
@@ -3922,6 +3926,7 @@ export function App() {
               );
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err));
+              void refreshProjects({ showLoading: false });
             }
           }}
           onRestoreProject={async (id) => {
@@ -3931,6 +3936,7 @@ export function App() {
               showToast(tt('已从回收站恢复', 'Project restored'));
             } catch (err) {
               showToast(err instanceof Error ? err.message : String(err));
+              void refreshProjects({ showLoading: false });
             }
           }}
           onRenameProject={async (id, name) => {

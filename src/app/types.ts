@@ -238,7 +238,10 @@ export interface ZrjdApi {
     doc: ProjectDoc;
     history?: { undoDepth: number; redoDepth: number };
   }>;
-  deleteProject: (projectId: string, opts?: { permanent?: boolean }) => Promise<{ ok: boolean }>;
+  deleteProject: (
+    projectId: string,
+    opts?: { permanent?: boolean; fromTrash?: boolean },
+  ) => Promise<{ ok: boolean }>;
   restoreProject: (projectId: string) => Promise<{ ok: boolean; id: string }>;
   duplicateProject: (projectId: string, opts?: { name?: string }) => Promise<{ ok: boolean; newProjectId: string }>;
   renameProject: (projectId: string, name: string) => Promise<{ ok: boolean }>;

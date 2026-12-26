@@ -87,7 +87,9 @@ function setValidatedDocCached(jsonPath: string, mtimeMs: number, size: number, 
 function evictProjectCaches(projectId: string, dataDir?: string): void {
   const dir = path.resolve(getProjectDir(projectId, dataDir));
   const jsonKey = path.resolve(getProjectJsonPath(projectId, dataDir));
+  const trashJsonKey = path.resolve(getTrashProjectJsonPath(projectId, dataDir));
   validatedDocCache.delete(jsonKey);
+  validatedDocCache.delete(trashJsonKey);
   ensuredProjectDirs.delete(dir);
 }
 
@@ -142,6 +144,14 @@ export function getProjectsRoot(dataDir?: string): string {
 
 export function getTrashRoot(dataDir?: string): string {
   return path.join(getProjectsRoot(dataDir), '.trash');
+}
+
+export function getTrashProjectDir(projectId: string, dataDir?: string): string {
+  return path.join(getTrashRoot(dataDir), sanitizeId(projectId));
+}
+
+export function getTrashProjectJsonPath(projectId: string, dataDir?: string): string {
+  return path.join(getTrashProjectDir(projectId, dataDir), 'project.zrjd2.json');
 }
 
 export function getProjectDir(projectId: string, dataDir?: string): string {
@@ -256,6 +266,25 @@ export async function createProject(opts: {
   return doc;
 }
 
+async function renameWithRetry(src: string, dst: string, maxAttempts = 5): Promise<void> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      await rename(src, dst);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+        await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+        continue;
+      }
+      break;
+    }
+  }
+  throw lastErr;
+}
+
 export async function readProject(projectId: string, dataDir?: string): Promise<ProjectDoc> {
   const jsonPath = getProjectJsonPath(projectId, dataDir);
   let st;
@@ -264,6 +293,23 @@ export async function readProject(projectId: string, dataDir?: string): Promise<
   } catch {
     validatedDocCache.delete(path.resolve(jsonPath));
     throw new Error(`工程 "${projectId}" 不存在。`);
+  }
+  const cached = getValidatedDocCached(jsonPath, st.mtimeMs, st.size);
+  if (cached) return cached;
+  const raw = await readFile(jsonPath, 'utf8');
+  const parsed = parseProjectDoc(JSON.parse(raw));
+  setValidatedDocCached(jsonPath, st.mtimeMs, st.size, parsed);
+  return parsed;
+}
+
+export async function readTrashedProject(projectId: string, dataDir?: string): Promise<ProjectDoc> {
+  const jsonPath = getTrashProjectJsonPath(projectId, dataDir);
+  let st;
+  try {
+    st = await stat(jsonPath);
+  } catch {
+    validatedDocCache.delete(path.resolve(jsonPath));
+    throw new Error(`回收站中找不到工程 "${projectId}"。`);
   }
   const cached = getValidatedDocCached(jsonPath, st.mtimeMs, st.size);
   if (cached) return cached;
@@ -372,28 +418,58 @@ export async function listProjects(opts?: {
 
 export async function deleteProject(
   projectId: string,
-  opts?: { hard?: boolean; dataDir?: string },
+  opts?: { hard?: boolean; fromTrash?: boolean; dataDir?: string },
 ): Promise<void> {
   const id = sanitizeId(projectId);
-  const srcDir = getProjectDir(id, opts?.dataDir);
-  if (!existsSync(srcDir)) {
-    throw new Error(`工程 "${id}" 不存在。`);
-  }
+  const activeDir = getProjectDir(id, opts?.dataDir);
+  const trashDir = getTrashProjectDir(id, opts?.dataDir);
+  const activeExists = existsSync(activeDir);
+  const trashExists = existsSync(trashDir);
+
   if (opts?.hard) {
-    await rm(srcDir, { recursive: true, force: true });
+    const targetTrash = opts.fromTrash === true || !activeExists;
+    if (targetTrash) {
+      if (!trashExists) {
+        throw new Error(opts.fromTrash ? `回收站中找不到工程 "${id}"。` : `工程 "${id}" 不存在。`);
+      }
+      await rm(trashDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      evictProjectCaches(id, opts?.dataDir);
+      if (!activeExists) {
+        removeProjectFromIndex(id, opts?.dataDir);
+      } else {
+        try {
+          const doc = await readProject(id, opts?.dataDir);
+          syncProjectToIndex(doc, opts?.dataDir, { deleted: false, projectDir: activeDir });
+        } catch {
+          // Non-fatal: active project remains authoritative on disk
+        }
+      }
+      return;
+    }
+    await rm(activeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     evictProjectCaches(id, opts?.dataDir);
-    removeProjectFromIndex(id, opts?.dataDir);
+    if (!trashExists) {
+      removeProjectFromIndex(id, opts?.dataDir);
+    } else {
+      markProjectDeletedInIndex(id, true, trashDir, opts?.dataDir);
+    }
     return;
+  }
+
+  if (!activeExists) {
+    if (trashExists) {
+      throw new Error(`工程 "${id}" 已在回收站中。`);
+    }
+    throw new Error(`工程 "${id}" 不存在。`);
   }
   const trashRoot = getTrashRoot(opts?.dataDir);
   await mkdir(trashRoot, { recursive: true });
-  const dstDir = path.join(trashRoot, id);
-  if (existsSync(dstDir)) {
-    await rm(dstDir, { recursive: true, force: true });
+  if (trashExists) {
+    await rm(trashDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
-  await rename(srcDir, dstDir);
+  await renameWithRetry(activeDir, trashDir);
   evictProjectCaches(id, opts?.dataDir);
-  markProjectDeletedInIndex(id, true, dstDir, opts?.dataDir);
+  markProjectDeletedInIndex(id, true, trashDir, opts?.dataDir);
 }
 
 export async function restoreProject(
@@ -401,7 +477,7 @@ export async function restoreProject(
   dataDir?: string,
 ): Promise<ProjectDoc> {
   const id = sanitizeId(projectId);
-  const trashDir = path.join(getTrashRoot(dataDir), id);
+  const trashDir = getTrashProjectDir(id, dataDir);
   const dstDir = getProjectDir(id, dataDir);
   if (!existsSync(trashDir)) {
     throw new Error(`回收站中找不到工程 "${id}"。`);
@@ -410,7 +486,7 @@ export async function restoreProject(
     throw new Error(`工程 "${id}" 已存在，无法还原。`);
   }
   await mkdir(path.dirname(dstDir), { recursive: true });
-  await rename(trashDir, dstDir);
+  await renameWithRetry(trashDir, dstDir);
   evictProjectCaches(id, dataDir);
   const doc = await readProject(id, dataDir);
   syncProjectToIndex(doc, dataDir, { deleted: false, projectDir: dstDir });

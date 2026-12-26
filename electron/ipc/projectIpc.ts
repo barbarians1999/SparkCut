@@ -39,10 +39,14 @@ export function registerProjectIpc(ctx: MainIpcContext): void {
 
   ipcMain.handle(
     'zrjd:delete-project',
-    (_ev, projectId: string, opts?: { permanent?: boolean }) =>
+    (_ev, projectId: string, opts?: { permanent?: boolean; fromTrash?: boolean }) =>
       sessionEngine.executeTool(
         'delete_project',
-        { projectId, permanent: opts?.permanent === true },
+        {
+          projectId,
+          permanent: opts?.permanent === true,
+          ...(opts?.fromTrash === true ? { fromTrash: true } : {}),
+        },
         'ui',
       ),
   );

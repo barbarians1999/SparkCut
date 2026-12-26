@@ -29,6 +29,7 @@ async function main(): Promise<void> {
     { name: 'verify-isolation', bin: process.execPath, args: [tsxCli, 'tests/verify-isolation.ts'], timeoutMs: 60_000 },
     { name: 'verify-audio-startup-clock', bin: process.execPath, args: [tsxCli, 'tests/verify-audio-startup-clock.ts'], timeoutMs: 60_000 },
     { name: 'verify-project-playhead-memory', bin: process.execPath, args: [tsxCli, 'tests/verify-project-playhead-memory.ts'], timeoutMs: 60_000 },
+    { name: 'verify-trash-delete', bin: process.execPath, args: [tsxCli, 'tests/verify-trash-delete.regression.ts'], timeoutMs: 60_000 },
     { name: 'verify-timeline-zoom-anchor', bin: process.execPath, args: [tsxCli, 'tests/verify-timeline-zoom-anchor.regression.ts'], timeoutMs: 60_000 },
     { name: 'verify-subtitle-list', bin: process.execPath, args: [tsxCli, 'tests/verify-subtitle-list.ts'], timeoutMs: 60_000 },
     { name: 'verify-shard1-backend-regression', bin: process.execPath, args: [tsxCli, 'tests/verify-shard1-backend-regression.ts'], timeoutMs: 120_000 },
