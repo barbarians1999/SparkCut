@@ -873,8 +873,8 @@ export function createDefaultTimelineDoc(opts?: {
     interaction: {
       mainTrackId: 'V1',
       snapping: true,
-      mainTrackMagnet: true,
-      magnet: true,
+      mainTrackMagnet: false,
+      magnet: false,
       linkage: true,
       previewAxis: false,
       dragCollisionMode: 'forbid',

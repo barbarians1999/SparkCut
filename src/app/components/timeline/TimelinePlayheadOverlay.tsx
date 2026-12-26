@@ -1,11 +1,11 @@
 import { memo, useEffect, useLayoutEffect, useRef, type MutableRefObject } from 'react';
-import { usePlayheadFrame } from '../../renderer/playheadStore';
+import { getPlayheadFrame, subscribePlayhead, usePlayheadFrame } from '../../renderer/playheadStore';
 import { formatFramesTimecode } from './timelineUtils';
 
 export interface TimelinePlayheadOverlayProps {
   pxPerFrame: number;
   lanesRef: MutableRefObject<HTMLDivElement | null>;
-  scrollSyncRef?: MutableRefObject<(() => void) | null>;
+  scrollSyncRef?: MutableRefObject<((scrollLeft?: number) => void) | null>;
   playheadFrameOverride?: number;
 }
 
@@ -15,49 +15,75 @@ export const TimelinePlayheadOverlay = memo(function TimelinePlayheadOverlay({
   scrollSyncRef,
   playheadFrameOverride,
 }: TimelinePlayheadOverlayProps) {
-  const storePlayheadFrame = usePlayheadFrame();
-  const frame = playheadFrameOverride !== undefined ? playheadFrameOverride : storePlayheadFrame;
   const needleRef = useRef<HTMLDivElement | null>(null);
+  const pxPerFrameRef = useRef(pxPerFrame);
+  pxPerFrameRef.current = pxPerFrame;
+  const overrideRef = useRef(playheadFrameOverride);
+  overrideRef.current = playheadFrameOverride;
+  const cachedScrollLeftRef = useRef(0);
+  const lastPaintedLeftRef = useRef<number | null>(null);
+  const lastPaintedScrollRef = useRef<number | null>(null);
 
-  const syncScrollOffset = useRef<() => void>(() => {});
-  syncScrollOffset.current = () => {
+  const applyTransformAndLeft = useRef<(scrollLeft?: number, forceReadScroll?: boolean) => void>(() => {});
+  applyTransformAndLeft.current = (explicitScrollLeft?: number, forceReadScroll = false) => {
     const needle = needleRef.current;
-    const scroller = lanesRef.current;
     if (!needle) return;
-    const scrollLeft = scroller ? scroller.scrollLeft : 0;
-    needle.style.transform = `translate3d(${-scrollLeft}px, 0, 0)`;
+    if (explicitScrollLeft !== undefined) {
+      cachedScrollLeftRef.current = explicitScrollLeft;
+    } else if (forceReadScroll && lanesRef.current) {
+      cachedScrollLeftRef.current = lanesRef.current.scrollLeft;
+    }
+    const frame = overrideRef.current !== undefined ? overrideRef.current : getPlayheadFrame();
+    const leftPx = frame * pxPerFrameRef.current;
+    if (lastPaintedLeftRef.current !== leftPx) {
+      lastPaintedLeftRef.current = leftPx;
+      needle.style.left = `${leftPx}px`;
+    }
+    const scrollLeft = cachedScrollLeftRef.current;
+    if (lastPaintedScrollRef.current !== scrollLeft) {
+      lastPaintedScrollRef.current = scrollLeft;
+      needle.style.transform = `translate3d(${-scrollLeft}px, 0, 0)`;
+    }
   };
 
   useLayoutEffect(() => {
-    syncScrollOffset.current();
-  }, [frame, pxPerFrame]);
+    // Only position using cached scrollLeft — never force a synchronous layout read on frame ticks.
+    applyTransformAndLeft.current(undefined, false);
+  }, [pxPerFrame, playheadFrameOverride]);
 
   useEffect(() => {
-    const sync = () => syncScrollOffset.current();
+    const onPlayhead = () => applyTransformAndLeft.current(undefined, false);
+    const unsub = playheadFrameOverride === undefined ? subscribePlayhead(onPlayhead) : null;
+    const sync = (explicitScrollLeft?: number) => {
+      applyTransformAndLeft.current(explicitScrollLeft, explicitScrollLeft === undefined);
+    };
     if (scrollSyncRef) {
       scrollSyncRef.current = sync;
     }
     const scroller = lanesRef.current;
+    const onScroll = () => sync(scroller ? scroller.scrollLeft : 0);
     if (scroller) {
-      scroller.addEventListener('scroll', sync, { passive: true });
+      scroller.addEventListener('scroll', onScroll, { passive: true });
     }
     sync();
     return () => {
+      unsub?.();
       if (scroller) {
-        scroller.removeEventListener('scroll', sync);
+        scroller.removeEventListener('scroll', onScroll);
       }
       if (scrollSyncRef && scrollSyncRef.current === sync) {
         scrollSyncRef.current = null;
       }
     };
-  }, [lanesRef, scrollSyncRef]);
+  }, [lanesRef, scrollSyncRef, playheadFrameOverride]);
 
+  const initialFrame = playheadFrameOverride !== undefined ? playheadFrameOverride : getPlayheadFrame();
   return (
     <div
       ref={needleRef}
       className="zrjd-playhead"
       data-overlay-playhead="true"
-      style={{ left: `${frame * pxPerFrame}px` }}
+      style={{ left: `${initialFrame * pxPerFrame}px` }}
     >
       <div className="zrjd-playhead-cap" />
       <div className="zrjd-playhead-line" />

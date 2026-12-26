@@ -42,6 +42,7 @@ const MIME_TYPES: Record<string, string> = {
   '.m4v': 'video/mp4',
   '.mov': 'video/quicktime',
   '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
   '.ico': 'image/x-icon',
 };
 
@@ -720,7 +721,14 @@ export async function startLocalAssetServer(
           return;
         }
         const rawTarget = url.searchParams.get('src') ?? url.searchParams.get('path') ?? '';
-        const targetPath = normalizeLocalFileParam(rawTarget);
+        const rawPath = normalizeLocalFileParam(rawTarget);
+        const queryQuality = url.searchParams.get('quality');
+        const queryAssetId = url.searchParams.get('assetId') ?? '';
+        const pm = queryQuality === 'smooth' && queryAssetId ? resolveProxyManager() : null;
+        const targetPath =
+          rawPath && pm && queryAssetId
+            ? pm.resolvePlaybackPath(queryAssetId, rawPath, 'preview', 'smooth')
+            : rawPath;
         const targetStat = targetPath ? await stat(targetPath).catch(() => null) : null;
         if (!targetPath || !targetStat || !targetStat.isFile()) {
           res.writeHead(404);

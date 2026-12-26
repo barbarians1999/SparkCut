@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FramePlan, PlannedLayer, ReadbackPixelFormat, ReadbackTicket } from '../../core/contracts';
-import type { ClipEffect, TransitionDirection, TransitionType } from '../../core/types';
 import { sharedFontRegistry } from '../../layers/FontRegistry';
 import { planFrame } from '../../renderer/planFrame';
-import { createUnifiedCompositor } from '../../renderer/UnifiedCompositor';
+import {
+  buildTimelineWarmupSpec,
+  createUnifiedCompositor,
+} from '../../renderer/UnifiedCompositor';
 import { BrowserLayerTextureProvider } from '../renderer/BrowserLayerTextureProvider';
 import { RendererVideoPool } from '../renderer/RendererVideoPool';
 
@@ -123,39 +125,8 @@ export function HeadlessExportView() {
         const initTel = await compositor.init(canvas);
         let warmupStats: { compiledPrograms: number; warnings: string[] } | null = null;
         if (initTel.backend === 'webgl2') {
-          const fxItems: ClipEffect[] = [];
-          const transitions: Array<{
-            type: TransitionType;
-            direction?: TransitionDirection;
-            customFrag?: string;
-            customUniforms?: Record<string, number>;
-          }> = [];
-          let hasMosaic = false;
-          let hasMask = false;
-          for (const item of Object.values(timeline.items)) {
-            if (item.disabled) continue;
-            if (Array.isArray(item.effects) && item.effects.length > 0) {
-              fxItems.push(...item.effects);
-            }
-            if (item.kind === 'mosaic' || item.mosaic) hasMosaic = true;
-            if (item.mask) hasMask = true;
-          }
-          for (const tr of Object.values(timeline.transitions)) {
-            if (tr.enabled === false) continue;
-            transitions.push({
-              type: tr.type,
-              direction: tr.direction,
-              customFrag: tr.customFrag,
-              customUniforms: tr.customUniforms,
-            });
-          }
-          const warmRes = await compositor.warmup({
-            fxItems,
-            transitions,
-            customShaders: projectDoc.customShaders,
-            hasMosaic,
-            hasMask,
-          });
+          const { spec } = buildTimelineWarmupSpec(projectDoc, job.timelineId);
+          const warmRes = await compositor.warmup(spec);
           warmupStats = {
             compiledPrograms: warmRes.compiledPrograms,
             warnings: warmRes.warnings,

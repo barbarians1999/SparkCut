@@ -21,7 +21,7 @@ import {
 } from './ffprobe';
 import { decodeGifFrames, gifFrameIndexAtTimeMs, type GifTimingInfo } from './gifTiming';
 
-const DEFAULT_MAX_PREVIEW_PIPES = 6;
+const DEFAULT_MAX_PREVIEW_PIPES = 8;
 const DEFAULT_MAX_CACHE_BYTES = 384 * 1024 * 1024; // 384 MB (preview)
 const DEFAULT_MAX_EXPORT_CACHE_BYTES = 48 * 1024 * 1024; // 48 MB sliding window (export)
 const MAX_PROBE_CACHE_ENTRIES = 512;
@@ -77,6 +77,8 @@ class PipeFrameReader {
   private maxBufferedBytes = 0;
   private stdoutPaused = false;
   private ended = false;
+  private disposed = false;
+  private exitCode: number | null = null;
   private stderrText = '';
   private disposePromise: Promise<void> | null = null;
   private waiters: Array<{
@@ -122,14 +124,19 @@ class PipeFrameReader {
       this.rejectAll(err);
     });
 
-    proc.on('close', () => {
+    proc.on('close', (code) => {
       this.ended = true;
+      this.exitCode = code;
       this.flushWaiters();
     });
   }
 
   get isClosed(): boolean {
-    return this.ended;
+    return this.ended && this.totalBuffered < this.frameBytes;
+  }
+
+  get isCleanEof(): boolean {
+    return this.ended && !this.disposed && this.exitCode === 0 && this.totalBuffered < this.frameBytes;
   }
 
   get stderr(): string {
@@ -292,6 +299,7 @@ class PipeFrameReader {
 
   dispose(): Promise<void> {
     if (this.disposePromise) return this.disposePromise;
+    this.disposed = true;
     this.ended = true;
     while (this.waiters.length > 0) {
       const w = this.waiters.shift()!;
@@ -354,6 +362,7 @@ interface DecoderStreamPipe {
   nextFrameIndex: number;
   lastUsedAt: number;
   lastSurface: DecodedFrameSurface | null;
+  eofReached: boolean;
   reader: PipeFrameReader;
   hwMethod: HwDecodeMethod;
   inUse: number;
@@ -441,6 +450,11 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
   private readonly pendingUpgradeTasks = new Set<Promise<void>>();
   private readonly pipeQueues = new Map<string, Promise<void>>();
   private readonly lastRequestByPipe = new Map<string, { frame: number; step: number }>();
+  private readonly streamCursorSlots = new Map<
+    string,
+    Array<{ slotKey: string; lastFrame: number; lastSeq: number }>
+  >();
+  private cursorSeq = 0;
   private readonly pendingPipeDisposes = new Set<Promise<void>>();
   private readonly activeChildProcs = new Set<ChildProcess>();
   private readonly observedDecodeMethods = new Set<HwDecodeMethod>();
@@ -632,6 +646,127 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
       this.openPipes.delete(pipeKey);
       this.openPipes.set(pipeKey, pipe);
     }
+  }
+
+  private recordCacheHitOnCursorSlot(
+    basePipeKey: string,
+    safeFrame: number,
+    strideHint?: number,
+  ): void {
+    const slots = this.streamCursorSlots.get(basePipeKey);
+    if (!slots || slots.length === 0) return;
+    const explicitStride =
+      this.mode === 'preview' &&
+      typeof strideHint === 'number' &&
+      Number.isFinite(strideHint) &&
+      strideHint >= 2
+        ? Math.max(1, Math.min(16, Math.round(strideHint)))
+        : 1;
+    const slotWindow = Math.max(24, explicitStride * 4);
+    let best: { slotKey: string; lastFrame: number; lastSeq: number } | null = null;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const s of slots) {
+      const d = Math.abs(safeFrame - s.lastFrame);
+      if (d <= slotWindow && d < bestDist) {
+        best = s;
+        bestDist = d;
+      }
+    }
+    if (best) {
+      best.lastFrame = safeFrame;
+      best.lastSeq = ++this.cursorSeq;
+    }
+  }
+
+  private selectStreamPipeKey(
+    basePipeKey: string,
+    safeFrame: number,
+    explicitStride: number,
+  ): string {
+    const slotWindow = Math.max(24, explicitStride * 4);
+    const busyCloseWindow = Math.max(6, explicitStride * 2);
+    const forwardReuseWindow = Math.min(150, Math.max(90, explicitStride * 12));
+    const isSlotBusy = (slotKey: string) =>
+      this.pipeQueues.has(slotKey) || (this.openPipes.get(slotKey)?.inUse ?? 0) > 0;
+    const idleSlotDistance = (s: { slotKey: string; lastFrame: number }): number => {
+      let best = Math.abs(safeFrame - s.lastFrame);
+      const p = this.openPipes.get(s.slotKey);
+      if (p && (!p.reader.isClosed || p.eofReached || p.reader.isCleanEof)) {
+        if (safeFrame < p.batchStartFrame) {
+          best = Math.min(best, p.batchStartFrame - safeFrame);
+        }
+      }
+      return best;
+    };
+
+    let slots = this.streamCursorSlots.get(basePipeKey);
+    if (!slots || slots.length === 0) {
+      const slot = { slotKey: `${basePipeKey}#0`, lastFrame: safeFrame, lastSeq: ++this.cursorSeq };
+      this.streamCursorSlots.set(basePipeKey, [slot]);
+      return slot.slotKey;
+    }
+
+    if (slots.length === 1) {
+      const s0 = slots[0]!;
+      const delta = safeFrame - s0.lastFrame;
+      const busy0 = isSlotBusy(s0.slotKey);
+      const pipe0 = this.openPipes.get(s0.slotKey);
+      const stayOnZero =
+        delta === 0 ||
+        (busy0 && delta > 0 && delta <= busyCloseWindow) ||
+        (!busy0 && idleSlotDistance(s0) <= slotWindow) ||
+        (!busy0 &&
+          delta > 0 &&
+          delta <= forwardReuseWindow &&
+          Boolean(pipe0 && (!pipe0.reader.isClosed || pipe0.eofReached || pipe0.reader.isCleanEof)));
+      if (stayOnZero) {
+        s0.lastFrame = safeFrame;
+        s0.lastSeq = ++this.cursorSeq;
+        return s0.slotKey;
+      }
+      const s1 = { slotKey: `${basePipeKey}#1`, lastFrame: safeFrame, lastSeq: ++this.cursorSeq };
+      slots.push(s1);
+      return s1.slotKey;
+    }
+
+    let bestForward: { slot: { slotKey: string; lastFrame: number; lastSeq: number }; delta: number } | null = null;
+    for (const s of slots) {
+      const delta = safeFrame - s.lastFrame;
+      if (delta < 0) continue;
+      const maxD = isSlotBusy(s.slotKey) ? busyCloseWindow : slotWindow;
+      if (delta <= maxD && (!bestForward || delta < bestForward.delta)) {
+        bestForward = { slot: s, delta };
+      }
+    }
+    if (bestForward) {
+      bestForward.slot.lastFrame = safeFrame;
+      bestForward.slot.lastSeq = ++this.cursorSeq;
+      return bestForward.slot.slotKey;
+    }
+
+    let bestReverse: { slot: { slotKey: string; lastFrame: number; lastSeq: number }; absDelta: number } | null = null;
+    for (const s of slots) {
+      if (isSlotBusy(s.slotKey)) continue;
+      const absDelta = idleSlotDistance(s);
+      if (absDelta <= slotWindow && (!bestReverse || absDelta < bestReverse.absDelta)) {
+        bestReverse = { slot: s, absDelta };
+      }
+    }
+    if (bestReverse) {
+      bestReverse.slot.lastFrame = safeFrame;
+      bestReverse.slot.lastSeq = ++this.cursorSeq;
+      return bestReverse.slot.slotKey;
+    }
+
+    const idleSlots = slots.filter((s) => !isSlotBusy(s.slotKey));
+    const pool = idleSlots.length > 0 ? idleSlots : slots;
+    let victim = pool[0]!;
+    for (let i = 1; i < pool.length; i += 1) {
+      if (pool[i]!.lastSeq < victim.lastSeq) victim = pool[i]!;
+    }
+    victim.lastFrame = safeFrame;
+    victim.lastSeq = ++this.cursorSeq;
+    return victim.slotKey;
   }
 
   private enqueuePipeTask<T>(pipeKey: string, fn: () => Promise<T>): Promise<T> {
@@ -874,6 +1009,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
       nextFrameIndex: startFrame,
       lastUsedAt: Date.now(),
       lastSurface: null,
+      eofReached: false,
       reader,
       hwMethod,
       inUse: 0,
@@ -1044,7 +1180,16 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
       ? `${assetId}:${srcPath}:static:rgba`
       : `${assetId}:${srcPath}:${safeFrame}:${preferredFormat}`;
     const hit = this.touchCache(cacheKey);
-    if (hit) return hit;
+    if (hit) {
+      if (!isStaticImage) {
+        this.recordCacheHitOnCursorSlot(
+          `${assetId}::${srcPath}::${preferredFormat}`,
+          safeFrame,
+          opts?.strideHint,
+        );
+      }
+      return hit;
+    }
 
     const existingFlight = this.inFlight.get(cacheKey);
     if (existingFlight) {
@@ -1108,10 +1253,10 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
       const colorSpace = mapColorSpaceTag(meta.colorSpace);
       const colorRange = mapColorRangeTag(meta.colorRange);
 
-      const pipeKey = `${assetId}::${srcPath}::${actualFormat}`;
+      const basePipeKey = `${assetId}::${srcPath}::${actualFormat}`;
       const hwCandidates = await this.hwDecodePromise;
       if (isFlightAborted()) throw makeDecodeAbortError();
-      const preferredHw: HwDecodeMethod = this.swOnlyAssets.has(pipeKey)
+      const preferredHw: HwDecodeMethod = this.swOnlyAssets.has(basePipeKey)
         ? 'none'
         : (hwCandidates[0] ?? 'none');
 
@@ -1122,6 +1267,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
         opts.strideHint >= 2
           ? Math.max(1, Math.min(16, Math.round(opts.strideHint)))
           : 1;
+      const pipeKey = this.selectStreamPipeKey(basePipeKey, safeFrame, explicitStride);
 
       return this.enqueuePipeTask(pipeKey, () => {
         if (isFlightAborted()) {
@@ -1158,7 +1304,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
                 ? Math.min(150, Math.max(90, Math.round(safeFps * 4)))
                 : Math.min(64, Math.max(36, Math.round(safeFps * 1.5)));
 
-          const effectiveHw: HwDecodeMethod = this.swOnlyAssets.has(pipeKey) ? 'none' : preferredHw;
+          const effectiveHw: HwDecodeMethod = this.swOnlyAssets.has(basePipeKey) ? 'none' : preferredHw;
 
           const decodeViaPipe = async (hwMethod: HwDecodeMethod): Promise<DecodedFrameSurface> => {
             let pipe = this.openPipes.get(pipeKey);
@@ -1214,7 +1360,8 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
                   (safeFrame - pipe!.nextFrameIndex) % pipe!.frameStride === 0));
             const canReuse =
               pipe &&
-              !pipe.reader.isClosed &&
+              (!pipe.reader.isClosed ||
+                ((pipe.eofReached || pipe.reader.isCleanEof) && pipe.lastSurface !== null)) &&
               pipe.pixelFormat === actualFormat &&
               pipe.width === width &&
               pipe.height === height &&
@@ -1278,7 +1425,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
               const isNearReverseStep =
                 this.mode === 'preview' &&
                 Boolean(pipe) &&
-                !pipe!.reader.isClosed &&
+                (!pipe!.reader.isClosed || pipe!.eofReached || pipe!.reader.isCleanEof) &&
                 ((safeFrame < pipe!.batchStartFrame &&
                   pipe!.batchStartFrame - safeFrame <= maxReverseGap) ||
                   (safeFrame < pipe!.nextFrameIndex &&
@@ -1342,11 +1489,29 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
             const runStep = activePipe.tail.then(async () => {
               this.touchPipe(pipeKey, activePipe);
               while (activePipe.nextFrameIndex <= safeFrame) {
+                if (activePipe.eofReached && activePipe.lastSurface !== null) {
+                  if (!this.disposed && this.getAssetGen(assetId) === genAtStart) {
+                    this.putCache(
+                      `${assetId}:${srcPath}:${activePipe.nextFrameIndex}:${activePipe.pixelFormat}`,
+                      assetId,
+                      activePipe.lastSurface,
+                    );
+                  }
+                  if (activePipe.nextFrameIndex === safeFrame) {
+                    resultSurface = activePipe.lastSurface;
+                  }
+                  activePipe.nextFrameIndex += activePipe.frameStride;
+                  continue;
+                }
                 // Zero-copy discard skipped intermediate frames during fast forward stepping (2x/4x/8x)
-                // when we already have a lastSurface for EOF hold. In preview mode discard every
-                // skipped frame (including 2x stride=2 where gap===1) to avoid 3MB+ alloc/copy & LRU churn;
-                // in export mode keep safeFrame-1 buffered for exact EOF edge safety.
-                const skipGapThreshold = this.mode === 'preview' ? 0 : activePipe.frameStride;
+                // when we already have a lastSurface for EOF hold. In preview mode keep small 1x gaps
+                // (<=24 frames) cached in RAM so close same-asset overlaps/transitions hit cache.
+                const skipGapThreshold =
+                  this.mode === 'preview'
+                    ? effectiveStride <= 1 && activePipe.frameStride <= 1
+                      ? 24
+                      : 0
+                    : activePipe.frameStride;
                 if (
                   !isReverseBatchOpen &&
                   activePipe.lastSurface !== null &&
@@ -1354,7 +1519,16 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
                 ) {
                   const ok = await activePipe.reader.discardNextFrame();
                   if (!ok) {
+                    activePipe.eofReached = true;
+                    if (!this.disposed && this.getAssetGen(assetId) === genAtStart) {
+                      this.putCache(
+                        `${assetId}:${srcPath}:${safeFrame}:${activePipe.pixelFormat}`,
+                        assetId,
+                        activePipe.lastSurface,
+                      );
+                    }
                     resultSurface = activePipe.lastSurface;
+                    activePipe.nextFrameIndex = safeFrame + activePipe.frameStride;
                     return;
                   }
                   activePipe.nextFrameIndex += activePipe.frameStride;
@@ -1364,7 +1538,16 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
                 if (!buf) {
                   if (activePipe.lastSurface) {
                     // Past EOF: hold last valid decoded frame cleanly instead of failing.
+                    activePipe.eofReached = true;
+                    if (!this.disposed && this.getAssetGen(assetId) === genAtStart) {
+                      this.putCache(
+                        `${assetId}:${srcPath}:${safeFrame}:${activePipe.pixelFormat}`,
+                        assetId,
+                        activePipe.lastSurface,
+                      );
+                    }
                     resultSurface = activePipe.lastSurface;
+                    activePipe.nextFrameIndex = safeFrame + activePipe.frameStride;
                     return;
                   }
                   pipeFailure = new Error(
@@ -1444,7 +1627,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
             }
             if (effectiveHw !== 'none') {
               // Automatic per-stream HW -> SW fallback
-              this.swOnlyAssets.add(pipeKey);
+              this.swOnlyAssets.add(basePipeKey);
               const stalePipe = this.openPipes.get(pipeKey);
               if (stalePipe) {
                 this.openPipes.delete(pipeKey);
@@ -1512,6 +1695,11 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
     for (const key of this.lastRequestByPipe.keys()) {
       if (key.startsWith(prefix)) {
         this.lastRequestByPipe.delete(key);
+      }
+    }
+    for (const key of this.streamCursorSlots.keys()) {
+      if (key.startsWith(prefix)) {
+        this.streamCursorSlots.delete(key);
       }
     }
   }
@@ -1602,6 +1790,7 @@ export class DualModeVideoDecodePool implements IVideoDecodePool {
     this.keyframeWarmupStarted.clear();
     this.inFlight.clear();
     this.lastRequestByPipe.clear();
+    this.streamCursorSlots.clear();
     await Promise.all([...closing, ...this.pendingUpgradeTasks, ...this.pendingPipeDisposes]);
     if (this.pendingPipeDisposes.size > 0) {
       await Promise.all([...this.pendingPipeDisposes]);

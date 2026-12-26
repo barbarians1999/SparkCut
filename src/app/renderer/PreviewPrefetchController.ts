@@ -1,6 +1,5 @@
 import type { FramePlan, PlannedLayer } from '../../core/contracts';
 import type { ProjectDoc, TimelineDoc } from '../../core/types';
-import { planFrame } from '../../renderer/planFrame';
 import type { DecodeFrameRequestOptions } from './RendererVideoPool';
 
 export interface PrefetchVideoPool {
@@ -26,15 +25,22 @@ export interface PreviewPrefetchControllerOptions {
   pausedSettleDelayMs?: number;
   playbackLookaheadFrames?: number;
   cutBoundaryLookaheadSec?: number;
+  /** Optional zero-copy live video pre-warmer invoked for active, lookahead, and cut-boundary video targets. */
+  onPrewarmTarget?: (target: PrefetchTarget) => void;
+  /** Return false to skip FFmpeg decode-frame prefetch when zero-copy live video already serves this target. */
+  shouldPrefetchDecode?: (target: PrefetchTarget) => boolean;
 }
 
 export interface PrefetchTarget {
+  itemId?: string;
   assetId: string;
   srcPath: string;
   sourceFrame: number;
   fps: number;
   timelineFrame: number;
   strideHint?: number;
+  fromTransition?: boolean;
+  playbackRate?: number;
 }
 
 export interface PreviewPrefetchStats {
@@ -81,6 +87,7 @@ function collectLayerRecursive(
   timelineFrame: number,
   seen: Set<string>,
   out: PrefetchTarget[],
+  fromTransition = false,
 ): void {
   if ((layer.kind === 'video' || layer.kind === 'gif') && layer.src) {
     const assetId = layer.sourceAssetId ?? layer.itemId;
@@ -89,17 +96,19 @@ function collectLayerRecursive(
     if (!seen.has(key)) {
       seen.add(key);
       out.push({
+        itemId: layer.itemId,
         assetId,
         srcPath: layer.src,
         sourceFrame,
         fps,
         timelineFrame,
+        ...(fromTransition ? { fromTransition: true } : {}),
       });
     }
   }
   const childPlan = layer.props?.sequenceChildPlan as FramePlan | undefined;
   if (childPlan && Array.isArray(childPlan.layers)) {
-    collectTargetsFromPlan(childPlan, timelineFrame, seen, out);
+    collectTargetsFromPlan(childPlan, timelineFrame, seen, out, fromTransition);
   }
 }
 
@@ -108,36 +117,49 @@ function collectTargetsFromPlan(
   timelineFrame: number,
   seen: Set<string>,
   out: PrefetchTarget[],
+  fromTransition = false,
 ): void {
   const fps = Math.max(1, plan.fps || 30);
   for (const layer of plan.layers) {
-    collectLayerRecursive(layer, fps, timelineFrame, seen, out);
+    collectLayerRecursive(layer, fps, timelineFrame, seen, out, fromTransition);
   }
   for (const tr of plan.transitions) {
-    collectLayerRecursive(tr.outgoingLayer, fps, timelineFrame, seen, out);
-    collectLayerRecursive(tr.incomingLayer, fps, timelineFrame, seen, out);
+    collectLayerRecursive(tr.outgoingLayer, fps, timelineFrame, seen, out, true);
+    collectLayerRecursive(tr.incomingLayer, fps, timelineFrame, seen, out, true);
   }
 }
 
-interface CachedCutBoundaries {
+interface CachedVideoIndex {
   transitionsRef: TimelineDoc['transitions'];
   tracksRef: TimelineDoc['tracks'];
   sortedFrames: number[];
+  visualItems: Array<{
+    item: TimelineDoc['items'][string];
+    endFrame: number;
+  }>;
+  transitions: Array<{
+    outgoing: TimelineDoc['items'][string];
+    incoming: TimelineDoc['items'][string];
+    winStart: number;
+    winEnd: number;
+  }>;
 }
 
-const cutBoundaryCache = new WeakMap<TimelineDoc['items'], CachedCutBoundaries>();
+const videoIndexCache = new WeakMap<TimelineDoc['items'], CachedVideoIndex>();
 
-function getSortedCutBoundaryFrames(timeline: TimelineDoc): number[] {
-  const cached = cutBoundaryCache.get(timeline.items);
+function getVideoTimelineIndex(timeline: TimelineDoc): CachedVideoIndex {
+  const cached = videoIndexCache.get(timeline.items);
   if (
     cached &&
     cached.transitionsRef === timeline.transitions &&
     cached.tracksRef === timeline.tracks
   ) {
-    return cached.sortedFrames;
+    return cached;
   }
 
   const frames = new Set<number>();
+  const visualItems: CachedVideoIndex['visualItems'] = [];
+  const transitions: CachedVideoIndex['transitions'] = [];
 
   for (const item of Object.values(timeline.items)) {
     if (!item) continue;
@@ -146,7 +168,9 @@ function getSortedCutBoundaryFrames(timeline: TimelineDoc): number[] {
     const track = timeline.tracks[item.track];
     if (track?.hidden || track?.kind === 'audio' || track?.kind === 'caption') continue;
     frames.add(item.startFrame);
+    visualItems.push({ item, endFrame: item.startFrame + item.durationInFrames });
   }
+  visualItems.sort((a, b) => a.item.startFrame - b.item.startFrame);
 
   for (const tr of Object.values(timeline.transitions)) {
     if (!tr || tr.enabled === false || tr.type === 'audio-cross-fade') continue;
@@ -155,19 +179,140 @@ function getSortedCutBoundaryFrames(timeline: TimelineDoc): number[] {
     if (!outgoing || !incoming) continue;
     if (outgoing.disabled || incoming.disabled || outgoing.pictureDisabled || incoming.pictureDisabled) continue;
     if (timeline.tracks[outgoing.track]?.hidden || timeline.tracks[incoming.track]?.hidden) continue;
+    if (outgoing.track !== incoming.track) continue;
+    if (outgoing.kind === 'audio' || incoming.kind === 'audio') continue;
+    if (Math.abs(outgoing.startFrame + outgoing.durationInFrames - incoming.startFrame) > 2) continue;
     const L = Math.max(1, Math.floor(tr.durationInFrames));
     const half = Math.floor(L / 2);
     const winStart = incoming.startFrame - half;
+    const winEnd = winStart + L;
+    transitions.push({ outgoing, incoming, winStart, winEnd });
     frames.add(winStart);
+    frames.add(incoming.startFrame);
+    if (L > 2) {
+      frames.add(winStart + 1);
+    }
   }
 
-  const sortedFrames = Array.from(frames).sort((a, b) => a - b);
-  cutBoundaryCache.set(timeline.items, {
+  const index: CachedVideoIndex = {
     transitionsRef: timeline.transitions,
     tracksRef: timeline.tracks,
-    sortedFrames,
+    sortedFrames: Array.from(frames).sort((a, b) => a - b),
+    visualItems,
+    transitions,
+  };
+  videoIndexCache.set(timeline.items, index);
+  return index;
+}
+
+function getSortedCutBoundaryFrames(timeline: TimelineDoc): number[] {
+  return getVideoTimelineIndex(timeline).sortedFrames;
+}
+
+function pushFastVideoItemTarget(
+  doc: ProjectDoc,
+  timeline: TimelineDoc,
+  item: TimelineDoc['items'][string],
+  frame: number,
+  timelineFrame: number,
+  fromTransition: boolean,
+  visited: Set<string>,
+  seen: Set<string>,
+  out: PrefetchTarget[],
+  depth = 0,
+  parentRate = 1,
+): void {
+  if (depth > 16) return;
+  if (item.kind === 'sequence') {
+    if (!item.timelineId || visited.has(item.timelineId)) return;
+    const childTl = doc.timelines[item.timelineId];
+    if (!childTl) return;
+    const rawLocal = frame - item.startFrame + (item.frameOffset ?? 0);
+    const clampedLocal = Math.max(0, Math.min(Math.max(0, item.durationInFrames - 1), rawLocal));
+    const rate = Math.max(0.01, item.playbackRate ?? 1);
+    const ratio = childTl.fps / Math.max(1, timeline.fps);
+    const childFrame = Math.max(0, Math.floor(((item.srcInFrame ?? 0) + clampedLocal * rate) * ratio));
+    visited.add(item.timelineId);
+    try {
+      collectVideoTargetsFast(
+        doc,
+        childTl.id,
+        childFrame,
+        timelineFrame,
+        seen,
+        out,
+        fromTransition,
+        visited,
+        depth + 1,
+        Math.max(0.05, Math.min(16, parentRate * rate)),
+      );
+    } finally {
+      visited.delete(item.timelineId);
+    }
+    return;
+  }
+  if (item.kind !== 'video' && item.kind !== 'gif') return;
+  const asset =
+    item.sourceAssetId && doc.media[item.sourceAssetId]
+      ? doc.media[item.sourceAssetId]
+      : undefined;
+  const srcPath = item.src ?? asset?.src;
+  if (!srcPath) return;
+  const assetId = item.sourceAssetId ?? asset?.id ?? item.id;
+  const rawLocal = frame - item.startFrame + (item.frameOffset ?? 0);
+  const clampedLocal = Math.max(0, Math.min(Math.max(0, item.durationInFrames - 1), rawLocal));
+  const rate = Math.max(0.01, item.playbackRate ?? 1);
+  const rawSourceFrame = Math.floor((item.srcInFrame ?? 0) + Math.max(0, item.posterizeFps ? clampedLocal : rawLocal) * rate);
+  const maxSrcFrames = item.sourceDurationInFrames ?? asset?.durationInFrames;
+  const sourceFrame =
+    maxSrcFrames && maxSrcFrames > 0
+      ? Math.min(maxSrcFrames - 1, Math.max(0, rawSourceFrame))
+      : Math.max(0, rawSourceFrame);
+  const key = `${assetId}::${srcPath}::${sourceFrame}`;
+  if (seen.has(key)) return;
+  seen.add(key);
+  out.push({
+    itemId: item.id,
+    assetId,
+    srcPath,
+    sourceFrame,
+    fps: Math.max(1, timeline.fps || 30),
+    timelineFrame,
+    playbackRate: Math.max(0.05, Math.min(16, parentRate * rate)),
+    ...(fromTransition ? { fromTransition: true } : {}),
   });
-  return sortedFrames;
+}
+
+function collectVideoTargetsFast(
+  doc: ProjectDoc,
+  timelineId: string,
+  frame: number,
+  timelineFrame: number,
+  seen: Set<string>,
+  out: PrefetchTarget[],
+  fromTransition = false,
+  visited = new Set<string>(),
+  depth = 0,
+  parentRate = 1,
+): void {
+  const tl = doc.timelines[timelineId];
+  if (!tl) return;
+  const idx = getVideoTimelineIndex(tl);
+  const consumed = new Set<string>();
+  for (const tr of idx.transitions) {
+    if (frame >= tr.winStart && frame < tr.winEnd) {
+      consumed.add(tr.outgoing.id);
+      consumed.add(tr.incoming.id);
+      pushFastVideoItemTarget(doc, tl, tr.outgoing, frame, timelineFrame, true, visited, seen, out, depth, parentRate);
+      pushFastVideoItemTarget(doc, tl, tr.incoming, frame, timelineFrame, true, visited, seen, out, depth, parentRate);
+    }
+  }
+  for (const entry of idx.visualItems) {
+    const it = entry.item;
+    if (it.startFrame > frame) break;
+    if (frame >= entry.endFrame || consumed.has(it.id)) continue;
+    pushFastVideoItemTarget(doc, tl, it, frame, timelineFrame, fromTransition, visited, seen, out, depth, parentRate);
+  }
 }
 
 function collectUpcomingCutBoundaryFrames(
@@ -207,6 +352,8 @@ export class PreviewPrefetchController {
   private readonly pausedSettleDelayMs: number;
   private readonly playbackLookaheadFrames: number;
   private readonly cutBoundaryLookaheadSec: number;
+  private readonly onPrewarmTarget?: (target: PrefetchTarget) => void;
+  private readonly shouldPrefetchDecode?: (target: PrefetchTarget) => boolean;
 
   private generation = 0;
   private settleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -225,10 +372,12 @@ export class PreviewPrefetchController {
 
   constructor(options: PreviewPrefetchControllerOptions) {
     this.videoPool = options.videoPool;
-    this.maxConcurrent = Math.max(1, options.maxConcurrent ?? 2);
+    this.maxConcurrent = Math.max(1, options.maxConcurrent ?? 4);
     this.pausedSettleDelayMs = Math.max(0, options.pausedSettleDelayMs ?? 60);
-    this.playbackLookaheadFrames = Math.max(1, options.playbackLookaheadFrames ?? 3);
-    this.cutBoundaryLookaheadSec = Math.max(0, options.cutBoundaryLookaheadSec ?? 0.5);
+    this.playbackLookaheadFrames = Math.max(1, options.playbackLookaheadFrames ?? 4);
+    this.cutBoundaryLookaheadSec = Math.max(0, options.cutBoundaryLookaheadSec ?? 1.5);
+    this.onPrewarmTarget = options.onPrewarmTarget;
+    this.shouldPrefetchDecode = options.shouldPrefetchDecode;
   }
 
   private clearSettleTimer(): void {
@@ -302,10 +451,47 @@ export class PreviewPrefetchController {
       if (!tl) return;
       const targets: PrefetchTarget[] = [];
       const seen = new Set<string>();
+      const activeClipStreams = new Set<string>();
+      const activeRawStreams = new Set<string>();
       for (let offset = 0; offset <= 2; offset += 1) {
         const f = safeFrame + offset;
-        const plan = planFrame(doc, timelineId, f, { skipOverlays: true });
-        collectTargetsFromPlan(plan, f, seen, targets);
+        const stepTargets: PrefetchTarget[] = [];
+        collectVideoTargetsFast(doc, timelineId, f, f, new Set<string>(), stepTargets);
+        for (const st of stepTargets) {
+          activeClipStreams.add(this.clipStreamKey(st));
+          activeRawStreams.add(this.rawStreamKey(st));
+          if (offset === 0 && this.onPrewarmTarget) {
+            this.onPrewarmTarget(st);
+          }
+          const key = this.targetKey(st);
+          if (!seen.has(key)) {
+            seen.add(key);
+            targets.push(st);
+          }
+        }
+      }
+      const fps = Math.max(1, tl.fps || 30);
+      const boundaryFrames = collectUpcomingCutBoundaryFrames(
+        tl,
+        safeFrame,
+        fps,
+        this.cutBoundaryLookaheadSec,
+      );
+      for (const bf of boundaryFrames) {
+        const boundaryTargets: PrefetchTarget[] = [];
+        collectVideoTargetsFast(doc, timelineId, bf, bf, new Set<string>(), boundaryTargets);
+        for (const bt of boundaryTargets) {
+          if (activeClipStreams.has(this.clipStreamKey(bt))) continue;
+          if (activeRawStreams.has(this.rawStreamKey(bt)) && !bt.fromTransition) continue;
+          if (this.onPrewarmTarget) {
+            this.onPrewarmTarget(bt);
+          }
+          const key = this.targetKey(bt);
+          if (!seen.has(key)) {
+            seen.add(key);
+            targets.push(bt);
+          }
+        }
       }
       this.replaceQueueAndPump(targets);
     };
@@ -322,8 +508,9 @@ export class PreviewPrefetchController {
     timelineId: string,
     renderedFrame: number,
     playbackSpeed = 1,
+    currentPlan?: FramePlan,
   ): void {
-    this.schedulePlaybackLookahead(doc, timelineId, renderedFrame, playbackSpeed, false);
+    this.schedulePlaybackLookahead(doc, timelineId, renderedFrame, playbackSpeed, false, currentPlan);
   }
 
   /**
@@ -337,8 +524,9 @@ export class PreviewPrefetchController {
     timelineId: string,
     inFlightFrame: number,
     playbackSpeed = 1,
+    currentPlan?: FramePlan,
   ): void {
-    this.schedulePlaybackLookahead(doc, timelineId, inFlightFrame, playbackSpeed, true);
+    this.schedulePlaybackLookahead(doc, timelineId, inFlightFrame, playbackSpeed, true, currentPlan);
   }
 
   private schedulePlaybackLookahead(
@@ -347,6 +535,7 @@ export class PreviewPrefetchController {
     anchorFrame: number,
     playbackSpeed: number,
     includeAnchor: boolean,
+    currentPlan?: FramePlan,
   ): void {
     if (this.disposed) return;
     const safeFrame = Math.max(0, Math.floor(anchorFrame));
@@ -360,8 +549,9 @@ export class PreviewPrefetchController {
     const stride = computeShuttleFrameStride(fps, playbackSpeed);
     const signedDelta = (safeFrame - this.lastPlaybackFrame) * dir;
     const maxContinuousJump = Math.max(
+      Math.round(fps),
       this.playbackLookaheadFrames + 3,
-      stride * (this.playbackLookaheadFrames + 3),
+      stride * (this.playbackLookaheadFrames + 6),
     );
 
     const jumpedOrSwitched =
@@ -383,22 +573,26 @@ export class PreviewPrefetchController {
 
     const targets: PrefetchTarget[] = [];
     const seen = new Set<string>();
-    const activeStreams = new Set<string>();
+    const anchorClipStreams = new Set<string>();
+    const activeClipStreams = new Set<string>();
+    const activeRawStreams = new Set<string>();
     const prevSourceFrameByStream = new Map<string, number>();
 
     // Track streams active on the current anchor frame so cut-boundary lookahead
-    // never hijacks an in-use sequential FFmpeg decoder pipe on the same asset/file.
+    // never hijacks an in-use sequential FFmpeg decoder pipe on the same clip/file,
+    // and live video prewarm never seeks an actively playing <video> element forward.
     const currentTargets: PrefetchTarget[] = [];
-    collectTargetsFromPlan(
-      planFrame(doc, timelineId, safeFrame, { skipOverlays: true }),
-      safeFrame,
-      new Set<string>(),
-      currentTargets,
-    );
+    if (currentPlan) {
+      collectTargetsFromPlan(currentPlan, safeFrame, new Set<string>(), currentTargets);
+    } else {
+      collectVideoTargetsFast(doc, timelineId, safeFrame, safeFrame, new Set<string>(), currentTargets);
+    }
     for (const ct of currentTargets) {
-      const sKey = this.streamKey(ct);
-      activeStreams.add(sKey);
-      prevSourceFrameByStream.set(sKey, ct.sourceFrame);
+      const cKey = this.clipStreamKey(ct);
+      anchorClipStreams.add(cKey);
+      activeClipStreams.add(cKey);
+      activeRawStreams.add(this.rawStreamKey(ct));
+      prevSourceFrameByStream.set(cKey, ct.sourceFrame);
       if (includeAnchor) {
         const key = this.targetKey(ct);
         if (!seen.has(key)) {
@@ -409,10 +603,11 @@ export class PreviewPrefetchController {
     }
 
     // 1. Immediate playback lookahead aligned to the shuttle stride grid:
-    //    at 1x -> [f+1, f+2, f+3]; at 2x/4x/8x -> [grid+stride, grid+2*stride, ...].
+    //    at 1x -> [f+1, f+2, f+3, ...]; at 2x/4x/8x -> [grid+stride, grid+2*stride, ...].
     //    Reverse playback uses slightly deeper lookahead (>=5) so prefetch crosses reverse
     //    batch boundaries early while the current batch is still hitting RAM cache.
     const effectiveLookahead = dir < 0 ? Math.max(this.playbackLookaheadFrames, 5) : this.playbackLookaheadFrames;
+    const prewarmedClips = new Set<string>(anchorClipStreams);
     const baseGrid =
       stride <= 1
         ? safeFrame
@@ -422,16 +617,20 @@ export class PreviewPrefetchController {
     for (let offset = 1; offset <= effectiveLookahead; offset += 1) {
       const f = baseGrid + dir * offset * stride;
       if (f < 0) break;
-      const plan = planFrame(doc, timelineId, f);
       const stepTargets: PrefetchTarget[] = [];
-      collectTargetsFromPlan(plan, f, new Set<string>(), stepTargets);
+      collectVideoTargetsFast(doc, timelineId, f, f, new Set<string>(), stepTargets);
       for (const st of stepTargets) {
-        const sKey = this.streamKey(st);
-        const prevSrc = prevSourceFrameByStream.get(sKey);
+        const cKey = this.clipStreamKey(st);
+        const prevSrc = prevSourceFrameByStream.get(cKey);
         const inferredStep = prevSrc !== undefined ? Math.abs(st.sourceFrame - prevSrc) : stride;
         const targetStride = inferredStep >= 2 && inferredStep <= 16 ? inferredStep : stride;
-        prevSourceFrameByStream.set(sKey, st.sourceFrame);
-        activeStreams.add(sKey);
+        prevSourceFrameByStream.set(cKey, st.sourceFrame);
+        activeClipStreams.add(cKey);
+        activeRawStreams.add(this.rawStreamKey(st));
+        if (dir > 0 && this.onPrewarmTarget && !prewarmedClips.has(cKey)) {
+          prewarmedClips.add(cKey);
+          this.onPrewarmTarget(st);
+        }
         const key = this.targetKey(st);
         if (!seen.has(key)) {
           seen.add(key);
@@ -449,10 +648,10 @@ export class PreviewPrefetchController {
       }
     }
 
-    // 2. Upcoming clip entry frames within scaled cutBoundaryLookaheadSec (forward only).
-    //    Only prefetch cut-boundary entries for *different* video streams (which open on their
-    //    own parallel FFmpeg pipe). Same-stream cuts (e.g. blade-split clips of one file) are
-    //    reached naturally by step 1 in strict sequential order without killing the active pipe.
+    // 2. Upcoming clip/transition entry frames within scaled cutBoundaryLookaheadSec (forward only).
+    //    Non-transition hard cuts on the same source file are skipped so they don't hijack the active
+    //    sequential pipe during shuttle playback. Visual transitions are allowed because VideoDecodePool
+    //    maintains a second cursor slot for overlapping clips.
     if (dir > 0) {
       const boundaryFrames = collectUpcomingCutBoundaryFrames(
         tl,
@@ -462,11 +661,17 @@ export class PreviewPrefetchController {
       );
       for (const bf of boundaryFrames) {
         const alignedBf = stride > 1 ? Math.ceil(bf / stride) * stride : bf;
-        const plan = planFrame(doc, timelineId, alignedBf, { skipOverlays: true });
         const boundaryTargets: PrefetchTarget[] = [];
-        collectTargetsFromPlan(plan, alignedBf, new Set<string>(), boundaryTargets);
+        collectVideoTargetsFast(doc, timelineId, alignedBf, alignedBf, new Set<string>(), boundaryTargets);
         for (const bt of boundaryTargets) {
-          if (activeStreams.has(this.streamKey(bt))) continue;
+          const cKey = this.clipStreamKey(bt);
+          if (anchorClipStreams.has(cKey)) continue;
+          if (this.onPrewarmTarget && !prewarmedClips.has(cKey)) {
+            prewarmedClips.add(cKey);
+            this.onPrewarmTarget(bt);
+          }
+          if (activeClipStreams.has(cKey)) continue;
+          if (activeRawStreams.has(this.rawStreamKey(bt)) && !bt.fromTransition) continue;
           const key = this.targetKey(bt);
           if (!seen.has(key)) {
             seen.add(key);
@@ -483,8 +688,12 @@ export class PreviewPrefetchController {
     return `${t.assetId}::${t.srcPath}::${t.sourceFrame}`;
   }
 
-  private streamKey(t: PrefetchTarget): string {
+  private rawStreamKey(t: PrefetchTarget): string {
     return `${t.assetId}::${t.srcPath}`;
+  }
+
+  private clipStreamKey(t: PrefetchTarget): string {
+    return `${t.itemId ?? ''}::${t.assetId}::${t.srcPath}`;
   }
 
   private hasLiveStreamInFlight(sKey: string): boolean {
@@ -503,6 +712,7 @@ export class PreviewPrefetchController {
   private replaceQueueAndPump(targets: PrefetchTarget[]): void {
     if (this.disposed) return;
     this.queue = targets.filter((t) => {
+      if (this.shouldPrefetchDecode && !this.shouldPrefetchDecode(t)) return false;
       const key = this.targetKey(t);
       if (this.hasLiveInFlight(key)) return false;
       if (this.isAlreadyCached(t)) return false;
@@ -513,14 +723,14 @@ export class PreviewPrefetchController {
 
   private pumpQueue(): void {
     while (!this.disposed && this.activeCount < this.maxConcurrent && this.queue.length > 0) {
-      // At most 1 in-flight prefetch per video stream (assetId::srcPath) so two HTTP requests
-      // for the same sequential FFmpeg decoder pipe can never overtake each other and cause a
-      // backward-frame pipe respawn; different streams (e.g. PiP / upcoming cut) still run in parallel.
-      const nextIdx = this.queue.findIndex((t) => !this.hasLiveStreamInFlight(this.streamKey(t)));
+      // At most 1 in-flight prefetch per clip stream (itemId::assetId::srcPath) so two HTTP requests
+      // for the same clip's sequential FFmpeg decoder pipe never overtake each other, while distinct
+      // clips (including overlapping clips sharing a source file in a transition) run in parallel.
+      const nextIdx = this.queue.findIndex((t) => !this.hasLiveStreamInFlight(this.clipStreamKey(t)));
       if (nextIdx < 0) break;
       const task = this.queue.splice(nextIdx, 1)[0]!;
       const key = this.targetKey(task);
-      const sKey = this.streamKey(task);
+      const sKey = this.clipStreamKey(task);
       if (this.hasLiveInFlight(key) || this.isAlreadyCached(task)) {
         continue;
       }

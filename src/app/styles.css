@@ -1861,11 +1861,21 @@ input[type='range']::-moz-range-thumb {
   z-index: 3;
 }
 .zrjd-clip-handle {
-  width: 6px;
+  width: 8px;
   height: 100%;
   cursor: ew-resize;
   flex-shrink: 0;
   background: rgba(0, 0, 0, 0.22);
+  transition: background 0.1s ease, box-shadow 0.1s ease;
+}
+.zrjd-clip-handle:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+.zrjd-clip-handle.left:hover {
+  box-shadow: inset 2px 0 0 rgba(255, 255, 255, 0.92);
+}
+.zrjd-clip-handle.right:hover {
+  box-shadow: inset -2px 0 0 rgba(255, 255, 255, 0.92);
 }
 .zrjd-clip-body {
   flex: 1;
@@ -1897,7 +1907,7 @@ input[type='range']::-moz-range-thumb {
 .zrjd-transition-pill {
   position: absolute;
   top: 12px;
-  z-index: 4;
+  z-index: 5;
   padding: 2px 6px;
   border-radius: 4px;
   background: #fef08a;

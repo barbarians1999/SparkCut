@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type {
   DecodedFrameSurface,
+  FramePlan,
   LayerTextureProvider,
   PlannedCaptionOverlay,
   PlannedLayer,
@@ -38,7 +39,11 @@ import type {
 import { SourcePreviewOverlay } from './preview/SourcePreviewOverlay';
 import { planFrame } from '../../renderer/planFrame';
 import { computeFitRect } from '../../renderer/transform25d';
-import { createUnifiedCompositor, type UnifiedCompositor } from '../../renderer/UnifiedCompositor';
+import {
+  buildTimelineWarmupSpec,
+  createUnifiedCompositor,
+  type UnifiedCompositor,
+} from '../../renderer/UnifiedCompositor';
 import { PillSelect } from './ui/PillSelect';
 import { AudioPlaybackEngine } from '../audio/AudioPlaybackEngine';
 import { useT } from '../i18n/locale';
@@ -57,6 +62,7 @@ import {
   computeShuttleFrameStride,
   PreviewPrefetchController,
 } from '../renderer/PreviewPrefetchController';
+import { RendererLiveVideoPool } from '../renderer/RendererLiveVideoPool';
 import { RendererVideoPool, type PreviewQualityTier } from '../renderer/RendererVideoPool';
 import { isEditableTarget, isMacPlatform } from '../shortcuts';
 import type { ActiveSubSelection, RuntimeConfig } from '../types';
@@ -139,9 +145,77 @@ function sampleSurfaceMaxAlpha(
 
 export const STARTUP_VIDEO_WARMUP_TIMEOUT_MS = 250;
 
+export function makeLiveVideoSlotKey(itemId: string | undefined, assetId: string, srcPath: string): string {
+  return `${itemId ?? ''}::${assetId}::${srcPath}`;
+}
+
+interface LiveClipLookupEntry {
+  slotKey: string;
+  playbackRate: number;
+}
+
+function collectLiveClipsFromPlan(
+  plan: FramePlan,
+  tlItems: Record<string, TimelineItem> | undefined,
+  doc: ProjectDoc,
+  activeSlots: Set<string>,
+  byReqKey: Map<string, LiveClipLookupEntry[]>,
+  parentRate = 1,
+): void {
+  const visitLayer = (layer: PlannedLayer) => {
+    const item =
+      tlItems?.[layer.itemId] ??
+      doc.timelines[plan.timelineId]?.items[layer.itemId];
+    const itemRate =
+      item && typeof item.playbackRate === 'number' && Number.isFinite(item.playbackRate)
+        ? Math.max(0.05, Math.min(16, item.playbackRate))
+        : 1;
+    const effectiveRate = Math.max(0.05, Math.min(16, parentRate * itemRate));
+    if ((layer.kind === 'video' || layer.kind === 'gif') && layer.src) {
+      const assetId = layer.sourceAssetId ?? layer.itemId;
+      const slotKey = makeLiveVideoSlotKey(layer.itemId, assetId, layer.src);
+      activeSlots.add(slotKey);
+      const reqKey = `${assetId}::${layer.src}::${layer.sourceFrame ?? 0}`;
+      let list = byReqKey.get(reqKey);
+      if (!list) {
+        list = [];
+        byReqKey.set(reqKey, list);
+      }
+      list.push({ slotKey, playbackRate: effectiveRate });
+    }
+    const childPlan = layer.props?.sequenceChildPlan as FramePlan | undefined;
+    if (childPlan && Array.isArray(childPlan.layers)) {
+      collectLiveClipsFromPlan(
+        childPlan,
+        doc.timelines[childPlan.timelineId]?.items,
+        doc,
+        activeSlots,
+        byReqKey,
+        effectiveRate,
+      );
+    }
+  };
+  for (const l of plan.layers) visitLayer(l);
+  for (const tr of plan.transitions) {
+    visitLayer(tr.outgoingLayer);
+    visitLayer(tr.incomingLayer);
+  }
+}
+
+export interface LivePreviewVideoContext {
+  livePool: RendererLiveVideoPool;
+  byReqKey: Map<string, LiveClipLookupEntry[]>;
+  signal?: AbortSignal;
+}
+
+function isAbortErr(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
+}
+
 export function wrapHitVideoPool(
   videoPool: VideoDecodePool,
   assetSurfaceMap: Map<string, DecodedFrameSurface>,
+  liveCtx?: LivePreviewVideoContext,
 ): VideoDecodePool {
   const recordSurface = (assetId: string, srcPath: string, surf: DecodedFrameSurface) => {
     if (assetSurfaceMap.size > 24) {
@@ -151,10 +225,101 @@ export function wrapHitVideoPool(
     if (assetId) assetSurfaceMap.set(assetId, surf);
     if (srcPath) assetSurfaceMap.set(srcPath, surf);
   };
+  const usedCount = liveCtx ? new Map<string, number>() : null;
+  const resolveSlot = (assetId: string, srcPath: string, frameIndex: number) => {
+    if (!liveCtx || !usedCount) return null;
+    const reqKey = `${assetId}::${srcPath}::${frameIndex}`;
+    const list = liveCtx.byReqKey.get(reqKey);
+    const idx = usedCount.get(reqKey) ?? 0;
+    const entry = list?.[idx] ?? list?.[0];
+    if (list && idx < list.length) {
+      usedCount.set(reqKey, idx + 1);
+    }
+    return {
+      slotKey: entry?.slotKey ?? makeLiveVideoSlotKey(undefined, assetId, srcPath),
+      clipRate: entry?.playbackRate ?? 1,
+    };
+  };
+  const tryLiveOrWait = async (
+    assetId: string,
+    srcPath: string,
+    frameIndex: number,
+    fps: number,
+    preferredFormat?: 'rgba' | 'nv12',
+  ): Promise<RgbaSurface | null> => {
+    if (!liveCtx) return null;
+    const slot = resolveSlot(assetId, srcPath, frameIndex);
+    if (!slot) return null;
+    const immediate = liveCtx.livePool.tryAcquireLiveSurface(
+      slot.slotKey,
+      assetId,
+      srcPath,
+      frameIndex,
+      fps,
+      slot.clipRate,
+    );
+    if (immediate) return immediate;
+
+    // If a RAM-cached frame is already ready, serve it instantly without waiting.
+    const cacheCheck = (videoPool as Partial<RendererVideoPool>).hasCachedFrame;
+    if (
+      typeof cacheCheck === 'function' &&
+      cacheCheck.call(videoPool, assetId, srcPath, frameIndex, preferredFormat ?? 'nv12')
+    ) {
+      return null;
+    }
+
+    // Wait briefly for Chromium's native GPU <video> decoder instead of spawning a competing
+    // 800-2500ms FFmpeg d3d11va child process during forward live playback.
+    if (liveCtx.livePool.isManagedByLivePool(slot.slotKey, srcPath)) {
+      return liveCtx.livePool.waitForReady(
+        slot.slotKey,
+        assetId,
+        srcPath,
+        frameIndex,
+        fps,
+        slot.clipRate,
+        600,
+        liveCtx.signal,
+      );
+    }
+    return null;
+  };
+  const callPoolGetFrameSurface = (
+    assetId: string,
+    srcPath: string,
+    frameIndex: number,
+    fps: number,
+    preferredFormat?: 'rgba' | 'nv12',
+  ): Promise<DecodedFrameSurface> => {
+    const fn = videoPool.getFrameSurface! as (
+      assetId: string,
+      srcPath: string,
+      frameIndex: number,
+      fps: number,
+      preferredFormat?: 'rgba' | 'nv12',
+      opts?: { signal?: AbortSignal },
+    ) => Promise<DecodedFrameSurface>;
+    return liveCtx?.signal
+      ? fn.call(videoPool, assetId, srcPath, frameIndex, fps, preferredFormat, {
+          signal: liveCtx.signal,
+        })
+      : fn.call(videoPool, assetId, srcPath, frameIndex, fps, preferredFormat);
+  };
 
   return {
     mode: videoPool.mode,
     getFrame: async (assetId: string, srcPath: string, frameIndex: number, fps: number) => {
+      const liveSurf = await tryLiveOrWait(assetId, srcPath, frameIndex, fps, 'rgba');
+      if (liveSurf) {
+        recordSurface(assetId, srcPath, liveSurf);
+        return liveSurf;
+      }
+      if (liveCtx?.signal?.aborted) {
+        const err = new Error('render aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
       const surf = await videoPool.getFrame(assetId, srcPath, frameIndex, fps);
       recordSurface(assetId, srcPath, surf);
       return surf;
@@ -168,7 +333,23 @@ export function wrapHitVideoPool(
             fps: number,
             preferredFormat?: 'rgba' | 'nv12',
           ) => {
-            const surf = await videoPool.getFrameSurface!(
+            const liveSurf = await tryLiveOrWait(
+              assetId,
+              srcPath,
+              frameIndex,
+              fps,
+              preferredFormat,
+            );
+            if (liveSurf) {
+              recordSurface(assetId, srcPath, liveSurf);
+              return liveSurf;
+            }
+            if (liveCtx?.signal?.aborted) {
+              const err = new Error('render aborted');
+              err.name = 'AbortError';
+              throw err;
+            }
+            const surf = await callPoolGetFrameSurface(
               assetId,
               srcPath,
               frameIndex,
@@ -197,7 +378,7 @@ export function isSurfaceOpaqueAtLocalPoint(
   const u = (localX - fitRect.x) / Math.max(1, fitRect.width);
   const v = (localY - fitRect.y) / Math.max(1, fitRect.height);
   if (u < 0 || u > 1 || v < 0 || v > 1) return false;
-  if (isNv12Surface(surf)) return true;
+  if (isNv12Surface(surf) || surf.gpuSource !== undefined) return true;
   return sampleSurfaceMaxAlpha(surf, u * surf.width, v * surf.height, 2) >= 8;
 }
 
@@ -517,6 +698,7 @@ export function PreviewCanvas({
   const compositorRef = useRef<UnifiedCompositor | null>(null);
   const texturesRef = useRef<BrowserLayerTextureProvider | null>(null);
   const videoPoolRef = useRef<RendererVideoPool | null>(null);
+  const liveVideoPoolRef = useRef<RendererLiveVideoPool | null>(null);
   const prefetchControllerRef = useRef<PreviewPrefetchController | null>(null);
   const audioRef = useRef<AudioPlaybackEngine | null>(null);
   const [audioEngine, setAudioEngine] = useState<AudioPlaybackEngine | null>(null);
@@ -594,6 +776,7 @@ export function PreviewCanvas({
   const [liveCaptionLayouts, setLiveCaptionLayouts] = useState<LiveCaptionLayoutsMap>(() => new Map());
 
   const renderInFlightRef = useRef(false);
+  const activeRenderAbortRef = useRef<AbortController | null>(null);
   const pendingRenderRef = useRef<{ project: ProjectDoc; timelineId: string; frame: number } | null>(null);
   const activeRenderTargetRef = useRef<{ project: ProjectDoc; timelineId: string; frame: number } | null>(null);
   const lastRenderedRef = useRef<{ project: ProjectDoc; timelineId: string; frame: number } | null>(null);
@@ -799,8 +982,34 @@ export function PreviewCanvas({
       fallbackCanvas: fallbackCanvasRef.current ?? undefined,
     });
     const textures = new BrowserLayerTextureProvider(timeline.fps, baseUrl, token);
-    const videoPool = new RendererVideoPool('preview', baseUrl, token, effectiveQualityMode);
-    const prefetchController = new PreviewPrefetchController({ videoPool });
+    const videoPool = new RendererVideoPool(
+      'preview',
+      baseUrl,
+      token,
+      effectiveQualityMode,
+      128 * 1024 * 1024,
+    );
+    const liveVideoPool = new RendererLiveVideoPool(baseUrl, token, effectiveQualityMode);
+    const prefetchController = new PreviewPrefetchController({
+      videoPool,
+      onPrewarmTarget: (target) => {
+        const slotKey = makeLiveVideoSlotKey(target.itemId, target.assetId, target.srcPath);
+        liveVideoPool.prewarm(
+          slotKey,
+          target.assetId,
+          target.srcPath,
+          target.sourceFrame,
+          target.fps,
+          target.playbackRate ?? 1,
+        );
+      },
+      shouldPrefetchDecode: (target) => {
+        if (!isPlayingRef.current && shuttleSpeedRef.current === 0) return true;
+        if (shuttleSpeedRef.current < 0) return true;
+        const slotKey = makeLiveVideoSlotKey(target.itemId, target.assetId, target.srcPath);
+        return !liveVideoPool.isManagedByLivePool(slotKey, target.srcPath);
+      },
+    });
     const audio = new AudioPlaybackEngine();
     if (baseUrl) {
       audio.updateEndpoint(baseUrl, token);
@@ -809,6 +1018,7 @@ export function PreviewCanvas({
     compositorRef.current = compositor;
     texturesRef.current = textures;
     videoPoolRef.current = videoPool;
+    liveVideoPoolRef.current = liveVideoPool;
     prefetchControllerRef.current = prefetchController;
     audioRef.current = audio;
     setAudioEngine(audio);
@@ -824,18 +1034,27 @@ export function PreviewCanvas({
       setCompositorReady(true);
     });
 
+    const warmAudioTimer = setTimeout(() => {
+      if (!disposed) audio.warmContext();
+    }, 600);
+
     return () => {
       disposed = true;
+      clearTimeout(warmAudioTimer);
+      activeRenderAbortRef.current?.abort();
+      activeRenderAbortRef.current = null;
       setCompositorReady(false);
       setAudioEngine(null);
       onAudioEngineChangeRef.current?.(null);
       prefetchController.dispose();
       audio.dispose();
       compositor.dispose();
+      liveVideoPool.dispose();
       void videoPool.dispose();
       compositorRef.current = null;
       texturesRef.current = null;
       videoPoolRef.current = null;
+      liveVideoPoolRef.current = null;
       prefetchControllerRef.current = null;
       audioRef.current = null;
     };
@@ -845,6 +1064,7 @@ export function PreviewCanvas({
   useEffect(() => {
     if (runtimeConfig) {
       videoPoolRef.current?.updateEndpoint(runtimeConfig.decodeBaseUrl, runtimeConfig.decodeToken);
+      liveVideoPoolRef.current?.updateEndpoint(runtimeConfig.decodeBaseUrl, runtimeConfig.decodeToken);
       texturesRef.current?.updateEndpoint(runtimeConfig.decodeBaseUrl, runtimeConfig.decodeToken);
       audioRef.current?.updateEndpoint(runtimeConfig.decodeBaseUrl, runtimeConfig.decodeToken);
     }
@@ -856,6 +1076,18 @@ export function PreviewCanvas({
     audioRef.current?.setProjectContext(liveProject, liveTimeline.id, durSec);
   }, [liveProject, liveTimeline.id, liveTimeline.fps, totalFrames]);
 
+  const warmupPlan = useMemo(
+    () => buildTimelineWarmupSpec(liveProject, liveTimeline.id),
+    [liveProject, liveTimeline.id],
+  );
+  const lastWarmupSigRef = useRef<string>('');
+  useEffect(() => {
+    if (!compositorReady || smokeMode || !compositorRef.current) return;
+    if (warmupPlan.signature === lastWarmupSigRef.current) return;
+    lastWarmupSigRef.current = warmupPlan.signature;
+    void compositorRef.current.warmup(warmupPlan.spec);
+  }, [compositorReady, smokeMode, warmupPlan]);
+
   useEffect(() => {
     audioRef.current?.setMuted(effectiveMuted);
   }, [effectiveMuted]);
@@ -866,6 +1098,26 @@ export function PreviewCanvas({
     const frame = playheadFramePropRef.current ?? getStorePlayheadFrame();
     audioRef.current?.seek(frame / Math.max(1, liveTimeline.fps));
   }, [isPlaying, shuttleSpeed, smokeMode, playheadFrame, liveTimeline.fps]);
+
+  const syncLiveVideoPlaybackState = () => {
+    const pool = liveVideoPoolRef.current;
+    if (!pool) return;
+    const curSpeed = shuttleSpeedRef.current;
+    const curPlaying = isPlayingRef.current;
+    const isActive = curPlaying || curSpeed !== 0;
+    const speed = curSpeed !== 0 ? curSpeed : curPlaying ? 1 : 0;
+    const audio = audioRef.current;
+    const clockRunning = isActive && speed > 0 && Boolean(audio && audio.isClockAnchored());
+    pool.setPlaybackState(isActive, speed, clockRunning);
+  };
+
+  const abortActiveRender = () => {
+    pendingRenderRef.current = null;
+    const ctrl = activeRenderAbortRef.current;
+    if (ctrl && !ctrl.signal.aborted) {
+      ctrl.abort();
+    }
+  };
 
   const resolveRenderWaiters = () => {
     const waiters = renderDoneWaitersRef.current;
@@ -907,6 +1159,8 @@ export function PreviewCanvas({
 
     renderInFlightRef.current = true;
     activeRenderTargetRef.current = { project: doc, timelineId: tlId, frame };
+    const renderAbort = new AbortController();
+    activeRenderAbortRef.current = renderAbort;
     const run = async () => {
       try {
         const plan = planFrame(doc, tlId, frame);
@@ -929,8 +1183,18 @@ export function PreviewCanvas({
             return surf;
           },
         };
-        const hitVideoPool = wrapHitVideoPool(videoPool, assetSurfaceMapRef.current);
+        let liveCtx: LivePreviewVideoContext | undefined;
+        const livePool = liveVideoPoolRef.current;
+        if (livePool && !smokeMode) {
+          const activeSlots = new Set<string>();
+          const byReqKey = new Map<string, LiveClipLookupEntry[]>();
+          collectLiveClipsFromPlan(plan, tl.items, doc, activeSlots, byReqKey);
+          livePool.beginFrame(activeSlots);
+          liveCtx = { livePool, byReqKey, signal: renderAbort.signal };
+        }
+        const hitVideoPool = wrapHitVideoPool(videoPool, assetSurfaceMapRef.current, liveCtx);
         const tel = await compositor.renderFrame(plan, hitTextures, hitVideoPool);
+        if (renderAbort.signal.aborted) return;
         lastRenderedRef.current = { project: doc, timelineId: tlId, frame };
         const sig = `${tel.backend}|${tel.fallbackReason ?? ''}|${tel.cpuAssistedFrame ? 1 : 0}|${(tel.cpuAssistReasons ?? []).join(',')}|${tl.width}x${tl.height}`;
         const nowMs = performance.now();
@@ -950,9 +1214,14 @@ export function PreviewCanvas({
             prefetchControllerRef.current?.onPausedFrame(doc, tlId, frame);
           }
         }
-      } catch {
-        // UnifiedCompositor handles internal fallback cleanly
+      } catch (err) {
+        if (!isAbortErr(err)) {
+          // UnifiedCompositor handles internal fallback cleanly
+        }
       } finally {
+        if (activeRenderAbortRef.current === renderAbort) {
+          activeRenderAbortRef.current = null;
+        }
         renderInFlightRef.current = false;
         activeRenderTargetRef.current = null;
         const next = pendingRenderRef.current;
@@ -1014,6 +1283,7 @@ export function PreviewCanvas({
   };
 
   useEffect(() => {
+    abortActiveRender();
     prefetchControllerRef.current?.onTimelineChanged();
   }, [liveTimeline.id]);
 
@@ -1025,6 +1295,7 @@ export function PreviewCanvas({
     const curShuttleSpeed = shuttleSpeedRef.current;
     const curIsPlaying = isPlayingRef.current;
     const curTimeline = liveTimelineRef.current;
+    abortActiveRender();
     prefetchControllerRef.current?.onSeek();
     if (curIsPlaying || curShuttleSpeed !== 0 || audioRef.current?.isShuttlePlaying()) {
       if (!seekEvent.audioSynced) {
@@ -1103,6 +1374,8 @@ export function PreviewCanvas({
         audioRef.current?.seek(
           getStorePlayheadFrame() / Math.max(1, liveTimelineRef.current.fps),
         );
+      } else {
+        syncLiveVideoPlaybackState();
       }
 
       if (!compositorReadyRef.current || smokeModeRef.current) return;
@@ -1139,6 +1412,7 @@ export function PreviewCanvas({
     const pool = videoPoolRef.current;
     if (!pool) return;
     pool.setQualityMode(effectiveQualityMode);
+    liveVideoPoolRef.current?.setQualityMode(effectiveQualityMode);
     if (compositorReady && !smokeMode) {
       pumpRender(liveProjectRef.current, liveTimelineIdRef.current, getLatestPlayheadFrame());
     }
@@ -1149,6 +1423,7 @@ export function PreviewCanvas({
     const unsub = window.zrjdApi?.onProxyUpdated?.((ev) => {
       if (!ev?.assetId) return;
       videoPoolRef.current?.evictAsset(ev.assetId);
+      liveVideoPoolRef.current?.evictAsset(ev.assetId);
       if (ev.status === 'ready' && compositorReady && !smokeMode) {
         pumpRender(liveProjectRef.current, liveTimelineIdRef.current, getLatestPlayheadFrame());
       }
@@ -1162,11 +1437,13 @@ export function PreviewCanvas({
   const activePlaying = isPlaying || shuttleSpeed !== 0;
   useEffect(() => {
     setPlaybackActivity({ playing: activePlaying });
+    syncLiveVideoPlaybackState();
     void window.zrjdApi?.setPlaybackBusy?.(activePlaying || isPlaybackBusy()).catch(() => {});
     return () => {
       setPlaybackActivity({ playing: false });
+      liveVideoPoolRef.current?.setPlaybackState(false, 0, false);
     };
-  }, [activePlaying]);
+  }, [activePlaying, shuttleSpeed]);
 
   // Prime stride-aligned prefetch & GPU decode stride hint immediately on shuttle start/speed-change
   // (parallel with audio WSOLA) and settle paused prefetch cleanly when exiting shuttle playback.
@@ -1179,6 +1456,7 @@ export function PreviewCanvas({
         ? computeShuttleFrameStride(liveTimelineRef.current.fps, shuttleSpeed)
         : 1;
     videoPoolRef.current?.setPlaybackStrideHint(activeStride);
+    syncLiveVideoPlaybackState();
     if (shuttleSpeed !== 0 && shuttleSpeed !== 1 && compositorReadyRef.current && !smokeMode) {
       prefetchControllerRef.current?.onPlaybackFrameRendered(
         liveProjectRef.current,
@@ -1189,6 +1467,7 @@ export function PreviewCanvas({
       return;
     }
     if (prev !== 0 && shuttleSpeed === 0 && !isPlaying) {
+      abortActiveRender();
       prefetchControllerRef.current?.onPause();
       if (compositorReadyRef.current && !smokeMode) {
         prefetchControllerRef.current?.onPausedFrame(
@@ -1206,6 +1485,8 @@ export function PreviewCanvas({
     if (!audio) return;
     if (!isPlaying) {
       if (shuttleSpeedRef.current === 0) {
+        abortActiveRender();
+        liveVideoPoolRef.current?.setPlaybackState(false, 0, false);
         prefetchControllerRef.current?.onPause();
         audio.pause();
         if (compositorReadyRef.current && !smokeMode) {
@@ -1220,6 +1501,8 @@ export function PreviewCanvas({
       }
       return;
     }
+
+    syncLiveVideoPlaybackState();
 
     const fps = Math.max(1, timeline.fps);
     const initMaxFrame = Math.max(0, totalFramesRef.current - 1);
@@ -1258,6 +1541,7 @@ export function PreviewCanvas({
         }
         const curMaxFrame = Math.max(0, totalFramesRef.current - 1);
         if (!audio.isClockAnchored()) {
+          liveVideoPoolRef.current?.setClockRunning(false);
           const sec = audio.getCurrentTimeSec();
           const heldFrame = Math.min(curMaxFrame, Math.round(sec * fps));
           if (heldFrame !== lastTickFrame) {
@@ -1267,6 +1551,7 @@ export function PreviewCanvas({
           rafId = requestAnimationFrame(tick);
           return;
         }
+        liveVideoPoolRef.current?.setClockRunning(true);
         const sec = audio.getCurrentTimeSec();
         const nextFrame = Math.min(curMaxFrame, Math.round(sec * fps));
         if (nextFrame !== lastTickFrame) {
@@ -1630,6 +1915,8 @@ export function PreviewCanvas({
   const handlePauseForScrub = useCallback(() => {
     isPlayingRef.current = false;
     shuttleSpeedRef.current = 0;
+    abortActiveRender();
+    liveVideoPoolRef.current?.setPlaybackState(false, 0, false);
     audioRef.current?.pause();
     onPlayingChange(false);
   }, [onPlayingChange]);

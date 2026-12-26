@@ -7,8 +7,10 @@ import type {
   FramePlan,
   LayerTextureProvider,
   Nv12Surface,
+  PlannedCaptionOverlay,
   PlannedLayer,
   PlannedTransition,
+  PlannedWatermark,
   ReadbackPixelFormat,
   ReadbackTicket,
   RenderTelemetry,
@@ -19,6 +21,7 @@ import type {
 import type {
   AspectFit,
   ClipEffect,
+  ProjectDoc,
   SerializableFxDef,
   TransitionDirection,
   TransitionType,
@@ -166,7 +169,7 @@ interface PboSlotState {
 const PBO_RING_SIZE = 3;
 const MAX_POOLED_NV12_TEXTURES = 16;
 const ASYNC_READBACK_TIMEOUT_MS = 10_000;
-const MAX_UPLOADED_SURFACE_CACHE = 24;
+const MAX_UPLOADED_SURFACE_CACHE = 96;
 export interface CompositorWarmupSpec {
   fxItems?: readonly ClipEffect[];
   transitions?: readonly {
@@ -178,6 +181,92 @@ export interface CompositorWarmupSpec {
   customShaders?: Record<string, SerializableFxDef>;
   hasMosaic?: boolean;
   hasMask?: boolean;
+}
+
+export function buildTimelineWarmupSpec(
+  projectDoc: ProjectDoc,
+  rootTimelineId: string,
+): { spec: CompositorWarmupSpec; signature: string } {
+  const visited = new Set<string>();
+  const fxItems: ClipEffect[] = [];
+  const fxKeys = new Set<string>();
+  const transitions: NonNullable<CompositorWarmupSpec['transitions']> extends readonly (infer T)[]
+    ? T[]
+    : never = [];
+  const trKeys = new Set<string>();
+  let hasMosaic = false;
+  let hasMask = false;
+
+  const walk = (tlId: string) => {
+    if (!tlId || visited.has(tlId)) return;
+    const tl = projectDoc.timelines[tlId];
+    if (!tl) return;
+    visited.add(tlId);
+
+    for (const item of Object.values(tl.items)) {
+      if (!item || item.disabled) continue;
+      if (Array.isArray(item.effects)) {
+        for (const fx of item.effects) {
+          const fk = `${fx.assetId}|${JSON.stringify(fx.overrides ?? null)}`;
+          if (!fxKeys.has(fk)) {
+            fxKeys.add(fk);
+            fxItems.push(fx);
+          }
+        }
+      }
+      if (item.kind === 'mosaic' || item.mosaic) hasMosaic = true;
+      if (item.mask) hasMask = true;
+      if (item.kind === 'sequence' && item.timelineId) {
+        walk(item.timelineId);
+      }
+    }
+
+    for (const tr of Object.values(tl.transitions)) {
+      if (!tr || tr.enabled === false || tr.type === 'audio-cross-fade') continue;
+      const tk = `${tr.type}|${tr.direction ?? ''}|${tr.customFrag ?? ''}`;
+      if (!trKeys.has(tk)) {
+        trKeys.add(tk);
+        transitions.push({
+          type: tr.type,
+          direction: tr.direction,
+          customFrag: tr.customFrag,
+          customUniforms: tr.customUniforms,
+        });
+      }
+    }
+  };
+
+  walk(rootTimelineId);
+
+  const customKeys = Object.keys(projectDoc.customShaders ?? {}).sort();
+  const signature = [
+    rootTimelineId,
+    hasMask ? 'm1' : 'm0',
+    hasMosaic ? 'z1' : 'z0',
+    [...trKeys].sort().join(','),
+    [...fxKeys].sort().join(','),
+    customKeys.join(','),
+  ].join('||');
+
+  return {
+    spec: {
+      fxItems,
+      transitions,
+      customShaders: projectDoc.customShaders,
+      hasMosaic,
+      hasMask,
+    },
+    signature,
+  };
+}
+
+interface PlanPrefetchBundle {
+  surfaces: Map<PlannedLayer, ResolvedLayerSurface>;
+  masks: Map<PlannedLayer, RgbaSurface | null>;
+  layerErrors: Map<PlannedLayer, unknown>;
+  captions: Map<PlannedCaptionOverlay, RgbaSurface | null>;
+  watermarks: Map<PlannedWatermark, RgbaSurface | null>;
+  overlayErrors: Map<FramePlan, unknown>;
 }
 
 export interface CompositorWarmupResult {
@@ -213,6 +302,10 @@ const EMPTY_MASK_SURFACE: RgbaSurface = {
   premultiplied: false,
 };
 
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
+}
+
 export class WebGL2Compositor implements UnifiedCompositor {
   private gl: WebGL2RenderingContext | null = null;
   private canvas: HTMLCanvasElement | OffscreenCanvas | null = null;
@@ -222,6 +315,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
   private projBufW = 0;
   private projBufH = 0;
   private programs = new Map<string, WebGLProgram>();
+  private uniformLocCache = new WeakMap<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
   private failedPrograms = new Map<string, Error>();
   private lutTextures = new Map<Float32Array, WebGLTexture>();
   private uploadedSurfaceCache = new Map<object, UploadedSurfaceEntry>();
@@ -438,9 +532,23 @@ export class WebGL2Compositor implements UnifiedCompositor {
     }
   }
 
+  private getUniformLoc(prog: WebGLProgram, name: string): WebGLUniformLocation | null {
+    let map = this.uniformLocCache.get(prog);
+    if (!map) {
+      map = new Map<string, WebGLUniformLocation | null>();
+      this.uniformLocCache.set(prog, map);
+    }
+    if (map.has(name)) {
+      return map.get(name)!;
+    }
+    const loc = this.gl!.getUniformLocation(prog, name);
+    map.set(name, loc);
+    return loc;
+  }
+
   private setUniform(prog: WebGLProgram, name: string, val: UniformValue): void {
     const gl = this.gl!;
-    const loc = gl.getUniformLocation(prog, name);
+    const loc = this.getUniformLoc(prog, name);
     if (!loc) return;
     if (typeof val === 'number') {
       gl.uniform1f(loc, val);
@@ -455,7 +563,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
 
   private setIntUniform(prog: WebGLProgram, name: string, val: number): void {
     const gl = this.gl!;
-    const loc = gl.getUniformLocation(prog, name);
+    const loc = this.getUniformLoc(prog, name);
     if (loc) gl.uniform1i(loc, val);
   }
 
@@ -524,8 +632,26 @@ export class WebGL2Compositor implements UnifiedCompositor {
       return { tex, release: () => {} };
     }
 
-    const srcW = gpuSrc && 'width' in gpuSrc && typeof gpuSrc.width === 'number' && gpuSrc.width > 0 ? Math.round(gpuSrc.width) : w;
-    const srcH = gpuSrc && 'height' in gpuSrc && typeof gpuSrc.height === 'number' && gpuSrc.height > 0 ? Math.round(gpuSrc.height) : h;
+    const srcVideoW =
+      gpuSrc && 'videoWidth' in gpuSrc && typeof gpuSrc.videoWidth === 'number' && gpuSrc.videoWidth > 0
+        ? Math.round(gpuSrc.videoWidth)
+        : 0;
+    const srcVideoH =
+      gpuSrc && 'videoHeight' in gpuSrc && typeof gpuSrc.videoHeight === 'number' && gpuSrc.videoHeight > 0
+        ? Math.round(gpuSrc.videoHeight)
+        : 0;
+    const srcW =
+      srcVideoW > 0
+        ? srcVideoW
+        : gpuSrc && 'width' in gpuSrc && typeof gpuSrc.width === 'number' && gpuSrc.width > 0
+          ? Math.round(gpuSrc.width)
+          : w;
+    const srcH =
+      srcVideoH > 0
+        ? srcVideoH
+        : gpuSrc && 'height' in gpuSrc && typeof gpuSrc.height === 'number' && gpuSrc.height > 0
+          ? Math.round(gpuSrc.height)
+          : h;
     const entry = pool.acquireTexture(srcW, srcH);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, entry.tex);
@@ -709,7 +835,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
 
   private bindLutIfUsed(prog: WebGLProgram, unit: number, lut?: CubeLut): number {
     const gl = this.gl!;
-    const loc = gl.getUniformLocation(prog, 'u_lut');
+    const loc = this.getUniformLoc(prog, 'u_lut');
     if (!loc) return unit;
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_3D, this.getLutTexture(lut));
@@ -748,25 +874,39 @@ export class WebGL2Compositor implements UnifiedCompositor {
   ): PooledTarget {
     const { pool } = this.assertReady();
     const gl = this.gl!;
-    const passH = pool.acquireTarget(width, height);
-    this.drawFullscreenPass(passH, SEPARABLE_BLUR_FRAG, width, height, (prog) => {
+    const scale = radius >= 16 ? 0.25 : radius >= 8 ? 0.5 : 1;
+    const bw = scale < 1 ? Math.max(1, Math.round(width * scale)) : width;
+    const bh = scale < 1 ? Math.max(1, Math.round(height * scale)) : height;
+    const scaledRadius = radius * scale;
+    const passH = pool.acquireTarget(bw, bh);
+    this.drawFullscreenPass(passH, SEPARABLE_BLUR_FRAG, bw, bh, (prog) => {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, inputTex);
       this.setIntUniform(prog, 'u_input', 0);
       this.setUniform(prog, 'u_direction', [1, 0]);
-      this.setUniform(prog, 'u_resolution', [width, height]);
-      this.setUniform(prog, 'u_radius', radius);
+      this.setUniform(prog, 'u_resolution', [bw, bh]);
+      this.setUniform(prog, 'u_radius', scaledRadius);
     });
-    const passV = pool.acquireTarget(width, height);
-    this.drawFullscreenPass(passV, SEPARABLE_BLUR_FRAG, width, height, (prog) => {
+    const passV = pool.acquireTarget(bw, bh);
+    this.drawFullscreenPass(passV, SEPARABLE_BLUR_FRAG, bw, bh, (prog) => {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, passH.tex);
       this.setIntUniform(prog, 'u_input', 0);
       this.setUniform(prog, 'u_direction', [0, 1]);
-      this.setUniform(prog, 'u_resolution', [width, height]);
-      this.setUniform(prog, 'u_radius', radius);
+      this.setUniform(prog, 'u_resolution', [bw, bh]);
+      this.setUniform(prog, 'u_radius', scaledRadius);
     });
     pool.releaseTarget(passH);
+    if (scale < 1) {
+      const upsampled = pool.acquireTarget(width, height);
+      this.drawFullscreenPass(upsampled, PASSTHROUGH_FRAG, width, height, (prog) => {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, passV.tex);
+        this.setIntUniform(prog, 'u_input', 0);
+      });
+      pool.releaseTarget(passV);
+      return upsampled;
+    }
     return passV;
   }
 
@@ -829,14 +969,17 @@ export class WebGL2Compositor implements UnifiedCompositor {
     try {
       for (let i = 0; i < passes.length; i += 1) {
         const pass = passes[i]!;
-        const outTarget = pool.acquireTarget(width, height);
+        const scale = pass.scale && pass.scale > 0 && pass.scale < 1 ? pass.scale : 1;
+        const passW = scale < 1 ? Math.max(1, Math.round(width * scale)) : width;
+        const passH = scale < 1 ? Math.max(1, Math.round(height * scale)) : height;
+        const outTarget = pool.acquireTarget(passW, passH);
         intermediates.push(outTarget);
 
         const inputFrom = pass.inputFrom ?? i - 1;
         const inputTex = i === 0 ? initialTarget.tex : intermediates[inputFrom]?.tex;
         if (!inputTex) throw new Error(`Invalid FX inputFrom=${inputFrom} at pass ${i}`);
 
-        this.drawFullscreenPass(outTarget, pass.frag, width, height, (prog) => {
+        this.drawFullscreenPass(outTarget, pass.frag, passW, passH, (prog) => {
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, inputTex);
           this.setIntUniform(prog, 'u_input', 0);
@@ -853,12 +996,12 @@ export class WebGL2Compositor implements UnifiedCompositor {
             unit += 1;
           }
           this.bindLutIfUsed(prog, unit, pass.lut3d);
-          this.setUniform(prog, 'u_width', width);
-          this.setUniform(prog, 'u_height', height);
+          this.setUniform(prog, 'u_width', passW);
+          this.setUniform(prog, 'u_height', passH);
           this.setUniform(prog, 'u_canvas_width', width);
           this.setUniform(prog, 'u_canvas_height', height);
-          this.setUniform(prog, 'u_resolution', [width, height]);
-          this.setUniform(prog, 'u_aspect', width / Math.max(1, height));
+          this.setUniform(prog, 'u_resolution', [passW, passH]);
+          this.setUniform(prog, 'u_aspect', passW / Math.max(1, passH));
           for (const [k, v] of Object.entries(pass.uniforms ?? {})) {
             this.setUniform(prog, k, v);
           }
@@ -965,8 +1108,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
     fps: number,
     textures: LayerTextureProvider,
     videoPool: VideoDecodePool,
-    prefetchedSurfaces?: ReadonlyMap<PlannedLayer, ResolvedLayerSurface>,
-    prefetchedMasks?: ReadonlyMap<PlannedLayer, RgbaSurface | null>,
+    sharedPrefetch?: PlanPrefetchBundle,
   ): Promise<PooledTarget> {
     if (this.simulatedLayerFailureKinds.has(layer.kind)) {
       throw new Error(`simulated GPU layer failure (${layer.kind})`);
@@ -988,10 +1130,11 @@ export class WebGL2Compositor implements UnifiedCompositor {
         textures,
         videoPool,
         0,
+        sharedPrefetch,
       );
     } else {
       const resolved =
-        prefetchedSurfaces?.get(layer) ??
+        sharedPrefetch?.surfaces.get(layer) ??
         (await this.resolveLayerSurface(layer, width, height, fps, textures, videoPool));
       const surface = resolved.surface;
       const fit: AspectFit =
@@ -1179,8 +1322,8 @@ export class WebGL2Compositor implements UnifiedCompositor {
       const mask = layer.mask;
       let maskTexEntry: AcquiredSurfaceTexture | null = null;
       if (mask.type === 'image') {
-        const maskSurf = prefetchedMasks?.has(layer)
-          ? (prefetchedMasks.get(layer) ?? null)
+        const maskSurf = sharedPrefetch?.masks.has(layer)
+          ? (sharedPrefetch.masks.get(layer) ?? null)
           : await resolveImageMaskSurface(mask, layer, width, height, textures, videoPool);
         maskTexEntry = this.uploadSurface(maskSurf ?? EMPTY_MASK_SURFACE, true);
       }
@@ -1283,7 +1426,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
       } else {
         this.bindProjectiveQuad(prog, width, height);
         const mvp = pixelMatrixToClipMvp(pixelMat, width, height);
-        const locMvp = gl.getUniformLocation(prog, 'u_mvp');
+        const locMvp = this.getUniformLoc(prog, 'u_mvp');
         if (locMvp) gl.uniformMatrix4fv(locMvp, false, mvp);
       }
       gl.activeTexture(gl.TEXTURE0);
@@ -1313,7 +1456,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
       } else {
         this.bindProjectiveQuad(prog, width, height);
         const mvp = pixelMatrixToClipMvp(pixelMat, width, height);
-        const locMvp = gl.getUniformLocation(prog, 'u_mvp');
+        const locMvp = this.getUniformLoc(prog, 'u_mvp');
         if (locMvp) gl.uniformMatrix4fv(locMvp, false, mvp);
       }
       gl.activeTexture(gl.TEXTURE0);
@@ -1347,8 +1490,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
     frame: number,
     textures: LayerTextureProvider,
     videoPool: VideoDecodePool,
-    prefetchedSurfaces?: ReadonlyMap<PlannedLayer, ResolvedLayerSurface>,
-    prefetchedMasks?: ReadonlyMap<PlannedLayer, RgbaSurface | null>,
+    sharedPrefetch?: PlanPrefetchBundle,
   ): Promise<PooledTarget> {
     const { gl, pool } = this.assertReady();
     const outRaw = await this.renderLayerToTarget(
@@ -1358,8 +1500,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
       fps,
       textures,
       videoPool,
-      prefetchedSurfaces,
-      prefetchedMasks,
+      sharedPrefetch,
     );
     const inRaw = await this.renderLayerToTarget(
       tr.incomingLayer,
@@ -1368,27 +1509,36 @@ export class WebGL2Compositor implements UnifiedCompositor {
       fps,
       textures,
       videoPool,
-      prefetchedSurfaces,
-      prefetchedMasks,
+      sharedPrefetch,
     );
 
-    const outOp = pool.acquireTarget(width, height);
-    this.drawFullscreenPass(outOp, SOURCE_OPACITY_FRAG, width, height, (prog) => {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, outRaw.tex);
-      this.setIntUniform(prog, 'u_input', 0);
-      this.setUniform(prog, 'u_opacity', tr.outgoingLayer.transform.opacity);
-    });
-    pool.releaseTarget(outRaw);
+    const outOpacity = Math.max(0, Math.min(1, tr.outgoingLayer.transform.opacity));
+    let outReady = outRaw;
+    if (outOpacity < 0.9999) {
+      const outOp = pool.acquireTarget(width, height);
+      this.drawFullscreenPass(outOp, SOURCE_OPACITY_FRAG, width, height, (prog) => {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, outRaw.tex);
+        this.setIntUniform(prog, 'u_input', 0);
+        this.setUniform(prog, 'u_opacity', outOpacity);
+      });
+      pool.releaseTarget(outRaw);
+      outReady = outOp;
+    }
 
-    const inOp = pool.acquireTarget(width, height);
-    this.drawFullscreenPass(inOp, SOURCE_OPACITY_FRAG, width, height, (prog) => {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, inRaw.tex);
-      this.setIntUniform(prog, 'u_input', 0);
-      this.setUniform(prog, 'u_opacity', tr.incomingLayer.transform.opacity);
-    });
-    pool.releaseTarget(inRaw);
+    const inOpacity = Math.max(0, Math.min(1, tr.incomingLayer.transform.opacity));
+    let inReady = inRaw;
+    if (inOpacity < 0.9999) {
+      const inOp = pool.acquireTarget(width, height);
+      this.drawFullscreenPass(inOp, SOURCE_OPACITY_FRAG, width, height, (prog) => {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, inRaw.tex);
+        this.setIntUniform(prog, 'u_input', 0);
+        this.setUniform(prog, 'u_opacity', inOpacity);
+      });
+      pool.releaseTarget(inRaw);
+      inReady = inOp;
+    }
 
     const trShader = resolveTransitionShader(tr, {
       time: frame / Math.max(1, fps),
@@ -1405,10 +1555,10 @@ export class WebGL2Compositor implements UnifiedCompositor {
     const trOut = pool.acquireTarget(width, height);
     this.drawFullscreenPass(trOut, trShader.frag, width, height, (prog) => {
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, outOp.tex);
+      gl.bindTexture(gl.TEXTURE_2D, outReady.tex);
       this.setIntUniform(prog, 'u_outgoing', 0);
       gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, inOp.tex);
+      gl.bindTexture(gl.TEXTURE_2D, inReady.tex);
       this.setIntUniform(prog, 'u_incoming', 1);
       this.setUniform(prog, 'u_progress', Math.max(0, Math.min(1, tr.progress)));
       this.setUniform(prog, 'u_resolution', [width, height]);
@@ -1418,8 +1568,8 @@ export class WebGL2Compositor implements UnifiedCompositor {
       }
     });
 
-    pool.releaseTarget(outOp);
-    pool.releaseTarget(inOp);
+    pool.releaseTarget(outReady);
+    pool.releaseTarget(inReady);
     return trOut;
   }
 
@@ -1457,56 +1607,120 @@ export class WebGL2Compositor implements UnifiedCompositor {
     textures: LayerTextureProvider,
     videoPool: VideoDecodePool,
     clearAlpha: number,
+    sharedPrefetch?: PlanPrefetchBundle,
   ): Promise<PooledTarget> {
     const { gl, pool } = this.assertReady();
     const prevMaster = this.masterTarget;
     this.masterTarget = target;
 
     try {
-      // Prefetch all active layer decodes, image masks, captions, and watermark concurrently
-      // before touching WebGL2 draw state so multi-track video decodes run in parallel.
-      const allLayers: PlannedLayer[] = [
-        ...plan.layers,
-        ...plan.transitions.flatMap((tr) => [tr.outgoingLayer, tr.incomingLayer]),
-      ];
-      const prefetchedSurfaces = new Map<PlannedLayer, ResolvedLayerSurface>();
-      const prefetchedMasks = new Map<PlannedLayer, RgbaSurface | null>();
-      const prefetchErrors = new Map<PlannedLayer, unknown>();
-      const prefetchTasks: Array<Promise<void>> = [];
+      let bundle = sharedPrefetch;
+      if (!bundle) {
+        // Recursively prefetch all active leaf layers, nested sequence child plans, transitions,
+        // image masks, captions, and watermarks in a single concurrent batch before WebGL2 draws.
+        bundle = {
+          surfaces: new Map(),
+          masks: new Map(),
+          layerErrors: new Map(),
+          captions: new Map(),
+          watermarks: new Map(),
+          overlayErrors: new Map(),
+        };
+        const prefetchTasks: Array<Promise<void>> = [];
+        const collectRecursive = (p: FramePlan) => {
+          const allLayers: PlannedLayer[] = [
+            ...p.layers,
+            ...p.transitions.flatMap((tr) => [tr.outgoingLayer, tr.incomingLayer]),
+          ];
+          for (const layer of allLayers) {
+            const seqChildPlan =
+              layer.kind === 'sequence'
+                ? (layer.props?.sequenceChildPlan as FramePlan | undefined)
+                : undefined;
+            if (seqChildPlan) {
+              collectRecursive(seqChildPlan);
+            } else {
+              prefetchTasks.push(
+                this.resolveLayerSurface(layer, width, height, p.fps, textures, videoPool).then(
+                  (resolved) => {
+                    bundle!.surfaces.set(layer, resolved);
+                  },
+                  (err) => {
+                    if (!bundle!.layerErrors.has(layer)) bundle!.layerErrors.set(layer, err);
+                  },
+                ),
+              );
+            }
+            if (layer.mask?.type === 'image') {
+              prefetchTasks.push(
+                resolveImageMaskSurface(
+                  layer.mask,
+                  layer,
+                  width,
+                  height,
+                  textures,
+                  videoPool,
+                ).then(
+                  (maskSurf) => {
+                    bundle!.masks.set(layer, maskSurf);
+                  },
+                  (err) => {
+                    if (!bundle!.layerErrors.has(layer)) bundle!.layerErrors.set(layer, err);
+                  },
+                ),
+              );
+            }
+          }
 
-      for (const layer of allLayers) {
-        const isSeqPlan =
-          layer.kind === 'sequence' && Boolean(layer.props?.sequenceChildPlan);
-        if (!isSeqPlan) {
-          prefetchTasks.push(
-            this.resolveLayerSurface(layer, width, height, plan.fps, textures, videoPool).then(
-              (resolved) => {
-                prefetchedSurfaces.set(layer, resolved);
-              },
-              (err) => {
-                if (!prefetchErrors.has(layer)) prefetchErrors.set(layer, err);
-              },
-            ),
-          );
+          const capEntries =
+            p.captionOverlays && p.captionOverlays.length > 0
+              ? p.captionOverlays
+              : p.captions
+                ? [p.captions]
+                : [];
+          for (const capOverlay of capEntries) {
+            if (capOverlay.enabled && capOverlay.activePages.length > 0) {
+              prefetchTasks.push(
+                Promise.resolve(textures.getLayerSurface(capOverlay, width, height)).then(
+                  (surf) => {
+                    bundle!.captions.set(capOverlay, surf);
+                  },
+                  (err) => {
+                    if (!bundle!.overlayErrors.has(p)) bundle!.overlayErrors.set(p, err);
+                  },
+                ),
+              );
+            }
+          }
+
+          if (p.watermark?.enabled && p.watermark.text) {
+            const wmOverlay = p.watermark;
+            prefetchTasks.push(
+              Promise.resolve(textures.getLayerSurface(wmOverlay, width, height)).then(
+                (surf) => {
+                  bundle!.watermarks.set(wmOverlay, surf);
+                },
+                (err) => {
+                  if (!bundle!.overlayErrors.has(p)) bundle!.overlayErrors.set(p, err);
+                },
+              ),
+            );
+          }
+        };
+
+        collectRecursive(plan);
+        if (prefetchTasks.length > 0) {
+          await Promise.all(prefetchTasks);
         }
-        if (layer.mask?.type === 'image') {
-          prefetchTasks.push(
-            resolveImageMaskSurface(
-              layer.mask,
-              layer,
-              width,
-              height,
-              textures,
-              videoPool,
-            ).then(
-              (maskSurf) => {
-                prefetchedMasks.set(layer, maskSurf);
-              },
-              (err) => {
-                if (!prefetchErrors.has(layer)) prefetchErrors.set(layer, err);
-              },
-            ),
-          );
+      }
+
+      const overlayPrefetchError = bundle.overlayErrors.get(plan);
+      if (overlayPrefetchError !== undefined) {
+        throw overlayPrefetchError;
+      }
+      for (const layerErr of bundle.layerErrors.values()) {
+        if (isAbortError(layerErr)) {
+          throw layerErr;
         }
       }
 
@@ -1516,45 +1730,13 @@ export class WebGL2Compositor implements UnifiedCompositor {
           : plan.captions
             ? [plan.captions]
             : [];
-      const prefetchedCapSurfs: Array<RgbaSurface | null> = new Array(captionEntries.length).fill(null);
-      let overlayPrefetchError: unknown = null;
-      for (let i = 0; i < captionEntries.length; i += 1) {
-        const capOverlay = captionEntries[i]!;
-        if (capOverlay.enabled && capOverlay.activePages.length > 0) {
-          prefetchTasks.push(
-            Promise.resolve(textures.getLayerSurface(capOverlay, width, height)).then(
-              (surf) => {
-                prefetchedCapSurfs[i] = surf;
-              },
-              (err) => {
-                if (overlayPrefetchError === null) overlayPrefetchError = err;
-              },
-            ),
-          );
-        }
-      }
-
-      let prefetchedWmSurf: RgbaSurface | null = null;
-      if (plan.watermark?.enabled && plan.watermark.text) {
-        const wmOverlay = plan.watermark;
-        prefetchTasks.push(
-          Promise.resolve(textures.getLayerSurface(wmOverlay, width, height)).then(
-            (surf) => {
-              prefetchedWmSurf = surf;
-            },
-            (err) => {
-              if (overlayPrefetchError === null) overlayPrefetchError = err;
-            },
-          ),
-        );
-      }
-
-      if (prefetchTasks.length > 0) {
-        await Promise.all(prefetchTasks);
-      }
-      if (overlayPrefetchError !== null) {
-        throw overlayPrefetchError;
-      }
+      const prefetchedCapSurfs: Array<RgbaSurface | null> = captionEntries.map(
+        (capOverlay) => bundle!.captions.get(capOverlay) ?? null,
+      );
+      const prefetchedWmSurf: RgbaSurface | null = plan.watermark
+        ? (bundle.watermarks.get(plan.watermark) ?? null)
+        : null;
+      const prefetchErrors = bundle.layerErrors;
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.masterTarget.fb);
       gl.viewport(0, 0, width, height);
@@ -1582,6 +1764,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
           const prefetchErr = prefetchErrors.get(op.layer);
           let layerTarget: PooledTarget;
           if (prefetchErr !== undefined || (sticky && this.frameSeq < sticky.stickyUntil)) {
+            if (isAbortError(prefetchErr)) throw prefetchErr;
             if (this.isContextLost || !this.cpuAssist) {
               throw prefetchErr ?? new Error(sticky?.reason ?? 'GPU layer assist unavailable');
             }
@@ -1611,15 +1794,14 @@ export class WebGL2Compositor implements UnifiedCompositor {
                 plan.fps,
                 textures,
                 videoPool,
-                prefetchedSurfaces,
-                prefetchedMasks,
+                bundle,
               );
             } catch (gpuErr) {
               pool.releaseAcquiredSince(snap);
               for (const nv of [...this.inUseNv12Textures]) {
                 if (!nv12Snap.has(nv)) this.releaseNv12Textures(nv);
               }
-              if (this.isContextLost || !this.cpuAssist) throw gpuErr;
+              if (isAbortError(gpuErr) || this.isContextLost || !this.cpuAssist) throw gpuErr;
               try {
                 const surf = await this.cpuAssist.renderLayerContent(
                   op.layer,
@@ -1649,6 +1831,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
             prefetchErrors.get(op.transition.incomingLayer);
           let trTarget: PooledTarget;
           if (prefetchErr !== undefined || (sticky && this.frameSeq < sticky.stickyUntil)) {
+            if (isAbortError(prefetchErr)) throw prefetchErr;
             if (this.isContextLost || !this.cpuAssist) {
               throw prefetchErr ?? new Error(sticky?.reason ?? 'GPU transition assist unavailable');
             }
@@ -1680,15 +1863,14 @@ export class WebGL2Compositor implements UnifiedCompositor {
                 plan.frame,
                 textures,
                 videoPool,
-                prefetchedSurfaces,
-                prefetchedMasks,
+                bundle,
               );
             } catch (gpuErr) {
               pool.releaseAcquiredSince(snap);
               for (const nv of [...this.inUseNv12Textures]) {
                 if (!nv12Snap.has(nv)) this.releaseNv12Textures(nv);
               }
-              if (this.isContextLost || !this.cpuAssist) throw gpuErr;
+              if (isAbortError(gpuErr) || this.isContextLost || !this.cpuAssist) throw gpuErr;
               try {
                 const surf = await this.cpuAssist.renderTransitionContent(
                   op.transition,
@@ -1802,8 +1984,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
       transparent ? [0, 0, 0, 0] : [0, 0, 0, 1],
     );
 
-    const err = gl.getError();
-    if (err === gl.CONTEXT_LOST_WEBGL) {
+    if (gl.isContextLost()) {
       this.contextLost = true;
       throw new Error('WebGL2 context lost during presentExternalFrame');
     }
@@ -1870,8 +2051,7 @@ export class WebGL2Compositor implements UnifiedCompositor {
       transparent ? [0, 0, 0, 0] : [0, 0, 0, 1],
     );
 
-    const err = gl.getError();
-    if (err === gl.CONTEXT_LOST_WEBGL) {
+    if (gl.isContextLost()) {
       this.contextLost = true;
       throw new Error('WebGL2 context lost during renderFrame');
     }

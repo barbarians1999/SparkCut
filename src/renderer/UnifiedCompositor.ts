@@ -15,11 +15,14 @@ import type {
 } from '../core/contracts';
 import { CpuFallbackCompositor } from './CpuFallbackCompositor';
 import {
+  buildTimelineWarmupSpec,
   WebGL2Compositor,
   type CompositorWarmupResult,
   type CompositorWarmupSpec,
   type CpuLayerAssist,
 } from './WebGL2Compositor';
+
+export { buildTimelineWarmupSpec };
 
 export interface UnifiedCompositorOptions {
   forceCpu?: boolean;
@@ -34,6 +37,10 @@ function envFlagEnabled(name: string): boolean {
   if (typeof process === 'undefined' || !process.env) return false;
   const val = process.env[name];
   return val === '1' || val === 'true';
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
 }
 
 export class UnifiedCompositor implements IUnifiedCompositor {
@@ -319,6 +326,9 @@ export class UnifiedCompositor implements IUnifiedCompositor {
         this.lastTelemetry = telemetry;
         return telemetry;
       } catch (err) {
+        if (isAbortError(err)) {
+          throw err;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         if (!this.gpu.isContextLost) {
           this.consecutiveFrameFailures += 1;
@@ -355,6 +365,9 @@ export class UnifiedCompositor implements IUnifiedCompositor {
       try {
         return this.gpu.readPixelsTopDown(outBuffer);
       } catch (err) {
+        if (isAbortError(err)) {
+          throw err;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         this.fallbackReason = `webgl2-readback-failed: ${msg}`;
       }

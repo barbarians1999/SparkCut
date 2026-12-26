@@ -88,9 +88,26 @@ export function AudioLevelMeter({
     let pollId = 0;
     let disposed = false;
     let lastObservedMuted = Boolean(mutedProp ?? audioEngine?.getStereoLevels().muted);
+    let lastPaintMs = 0;
+    let prevLeftClip = '';
+    let prevRightClip = '';
+    let prevLeftPeakPos = '';
+    let prevRightPeakPos = '';
+    let prevLeftPeakOp = '';
+    let prevRightPeakOp = '';
+    let prevClipLBg = '';
+    let prevClipRBg = '';
+    let prevReadout = '';
+    let prevReadoutColor = '';
+    const METER_MIN_INTERVAL_MS = 32;
 
     const paint = (now: number) => {
       if (disposed) return;
+      if (lastPaintMs > 0 && now - lastPaintMs < METER_MIN_INTERVAL_MS) {
+        rafId = requestAnimationFrame(paint);
+        return;
+      }
+      lastPaintMs = now;
       const st = stateRef.current;
       const dtSec = st.lastTs > 0 ? Math.min(0.1, Math.max(0, (now - st.lastTs) / 1000)) : 0;
       st.lastTs = now;
@@ -128,50 +145,75 @@ export function AudioLevelMeter({
       const peakLPct = dbToMeterPercent(st.peakL);
       const peakRPct = dbToMeterPercent(st.peakR);
 
-      if (leftBarRef.current) {
-        leftBarRef.current.style.clipPath = isVertical
-          ? `inset(${(100 - leftPct).toFixed(1)}% 0 0 0)`
-          : `inset(0 ${(100 - leftPct).toFixed(1)}% 0 0)`;
+      const nextLeftClip = isVertical
+        ? `inset(${(100 - leftPct).toFixed(1)}% 0 0 0)`
+        : `inset(0 ${(100 - leftPct).toFixed(1)}% 0 0)`;
+      if (leftBarRef.current && nextLeftClip !== prevLeftClip) {
+        prevLeftClip = nextLeftClip;
+        leftBarRef.current.style.clipPath = nextLeftClip;
       }
-      if (rightBarRef.current) {
-        rightBarRef.current.style.clipPath = isVertical
-          ? `inset(${(100 - rightPct).toFixed(1)}% 0 0 0)`
-          : `inset(0 ${(100 - rightPct).toFixed(1)}% 0 0)`;
+      const nextRightClip = isVertical
+        ? `inset(${(100 - rightPct).toFixed(1)}% 0 0 0)`
+        : `inset(0 ${(100 - rightPct).toFixed(1)}% 0 0)`;
+      if (rightBarRef.current && nextRightClip !== prevRightClip) {
+        prevRightClip = nextRightClip;
+        rightBarRef.current.style.clipPath = nextRightClip;
       }
       if (leftPeakRef.current) {
-        leftPeakRef.current.style.opacity = peakLPct > 0.5 ? '1' : '0';
-        if (isVertical) {
-          leftPeakRef.current.style.bottom = `calc(${peakLPct.toFixed(1)}% - 1px)`;
-        } else {
-          leftPeakRef.current.style.left = `calc(${peakLPct.toFixed(1)}% - 1px)`;
+        const nextOp = peakLPct > 0.5 ? '1' : '0';
+        if (nextOp !== prevLeftPeakOp) {
+          prevLeftPeakOp = nextOp;
+          leftPeakRef.current.style.opacity = nextOp;
+        }
+        const nextPos = `calc(${peakLPct.toFixed(1)}% - 1px)`;
+        if (nextPos !== prevLeftPeakPos) {
+          prevLeftPeakPos = nextPos;
+          if (isVertical) leftPeakRef.current.style.bottom = nextPos;
+          else leftPeakRef.current.style.left = nextPos;
         }
       }
       if (rightPeakRef.current) {
-        rightPeakRef.current.style.opacity = peakRPct > 0.5 ? '1' : '0';
-        if (isVertical) {
-          rightPeakRef.current.style.bottom = `calc(${peakRPct.toFixed(1)}% - 1px)`;
-        } else {
-          rightPeakRef.current.style.left = `calc(${peakRPct.toFixed(1)}% - 1px)`;
+        const nextOp = peakRPct > 0.5 ? '1' : '0';
+        if (nextOp !== prevRightPeakOp) {
+          prevRightPeakOp = nextOp;
+          rightPeakRef.current.style.opacity = nextOp;
+        }
+        const nextPos = `calc(${peakRPct.toFixed(1)}% - 1px)`;
+        if (nextPos !== prevRightPeakPos) {
+          prevRightPeakPos = nextPos;
+          if (isVertical) rightPeakRef.current.style.bottom = nextPos;
+          else rightPeakRef.current.style.left = nextPos;
         }
       }
 
       const clipL = now < st.clipUntilL;
       const clipR = now < st.clipUntilR;
-      if (leftClipRef.current) {
-        leftClipRef.current.style.background = clipL
-          ? 'var(--cc-danger, #ff453a)'
-          : 'var(--zrjd-meter-clip-idle, var(--cc-border, #2c2e36))';
+      const nextClipLBg = clipL
+        ? 'var(--cc-danger, #ff453a)'
+        : 'var(--zrjd-meter-clip-idle, var(--cc-border, #2c2e36))';
+      if (leftClipRef.current && nextClipLBg !== prevClipLBg) {
+        prevClipLBg = nextClipLBg;
+        leftClipRef.current.style.background = nextClipLBg;
       }
-      if (rightClipRef.current) {
-        rightClipRef.current.style.background = clipR
-          ? 'var(--cc-danger, #ff453a)'
-          : 'var(--zrjd-meter-clip-idle, var(--cc-border, #2c2e36))';
+      const nextClipRBg = clipR
+        ? 'var(--cc-danger, #ff453a)'
+        : 'var(--zrjd-meter-clip-idle, var(--cc-border, #2c2e36))';
+      if (rightClipRef.current && nextClipRBg !== prevClipRBg) {
+        prevClipRBg = nextClipRBg;
+        rightClipRef.current.style.background = nextClipRBg;
       }
       if (readoutRef.current) {
         const maxDb = Math.max(leftDb, rightDb);
-        readoutRef.current.textContent = effectiveMuted ? tt('静音', 'MUTE') : formatMeterDb(maxDb);
-        readoutRef.current.style.color =
-          clipL || clipR ? 'var(--cc-danger, #ff453a)' : 'var(--text-muted)';
+        const nextReadout = effectiveMuted ? tt('静音', 'MUTE') : formatMeterDb(maxDb);
+        if (nextReadout !== prevReadout) {
+          prevReadout = nextReadout;
+          readoutRef.current.textContent = nextReadout;
+        }
+        const nextColor = clipL || clipR ? 'var(--cc-danger, #ff453a)' : 'var(--text-muted)';
+        if (nextColor !== prevReadoutColor) {
+          prevReadoutColor = nextColor;
+          readoutRef.current.style.color = nextColor;
+        }
       }
 
       const stillAnimating =

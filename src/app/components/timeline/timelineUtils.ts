@@ -735,3 +735,138 @@ export function insertFrameIntoSortedTargets(
   copy.splice(lo, 0, safeFrame);
   return copy;
 }
+
+export interface AdjacentSeamPair<T extends { id: string; start: number; end: number; dur: number }> {
+  key: string;
+  left: T;
+  right: T;
+  cutFrame: number;
+}
+
+export function findAdjacentSeamPairs<T extends { id: string; start: number; end: number; dur: number }>(
+  entries: readonly T[],
+  maxGapFrames = 1,
+): AdjacentSeamPair<T>[] {
+  if (entries.length < 2) return [];
+  const sorted = [...entries].sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
+  const pairs: AdjacentSeamPair<T>[] = [];
+  for (let i = 0; i + 1 < sorted.length; i += 1) {
+    const left = sorted[i]!;
+    const right = sorted[i + 1]!;
+    if (left.id === right.id) continue;
+    if (Math.abs(right.start - left.end) <= maxGapFrames) {
+      pairs.push({
+        key: `${left.id}:${right.id}`,
+        left,
+        right,
+        cutFrame: left.end,
+      });
+    }
+  }
+  return pairs;
+}
+
+export interface SeamRollResult {
+  delta: number;
+  minDelta: number;
+  maxDelta: number;
+  clamped: boolean;
+  cutFrame: number;
+  leftStartFrame: number;
+  leftDurationInFrames: number;
+  rightStartFrame: number;
+  rightDurationInFrames: number;
+  rightSrcInFrame?: number;
+}
+
+const FINITE_MEDIA_KINDS = new Set<string>(['video', 'audio', 'gif', 'sequence']);
+
+export function computeSeamRollResult(
+  leftItem: TimelineItem,
+  rightItem: TimelineItem,
+  rawDeltaFrames: number,
+  opts?: { leftSourceDurationInFrames?: number },
+): SeamRollResult {
+  const origCutFrame = leftItem.startFrame + leftItem.durationInFrames;
+  const origRightEnd = rightItem.startFrame + rightItem.durationInFrames;
+  const roundedRaw = Math.round(rawDeltaFrames);
+
+  let minDelta = Math.max(-(leftItem.durationInFrames - 1), -origCutFrame);
+  let maxDelta = origRightEnd - origCutFrame - 1;
+
+  const isLeftFinite = FINITE_MEDIA_KINDS.has(leftItem.kind);
+  const leftRate = Math.max(0.01, leftItem.playbackRate ?? 1);
+  const leftSrcIn = Math.max(0, leftItem.srcInFrame ?? 0);
+  const leftRawSrcDur = leftItem.sourceDurationInFrames ?? opts?.leftSourceDurationInFrames;
+  if (
+    isLeftFinite &&
+    typeof leftRawSrcDur === 'number' &&
+    Number.isFinite(leftRawSrcDur) &&
+    leftRawSrcDur > 0
+  ) {
+    const maxLeftDur = Math.max(
+      leftItem.durationInFrames,
+      Math.max(1, Math.floor(Math.max(1, leftRawSrcDur - leftSrcIn) / leftRate)),
+    );
+    maxDelta = Math.min(maxDelta, maxLeftDur - leftItem.durationInFrames);
+  }
+
+  const isRightFinite = FINITE_MEDIA_KINDS.has(rightItem.kind);
+  const rightRate = Math.max(0.01, rightItem.playbackRate ?? 1);
+  const rightSrcIn = Math.max(0, rightItem.srcInFrame ?? 0);
+  if (isRightFinite) {
+    const minRightShift = -Math.floor(rightSrcIn / rightRate);
+    const minDeltaByRight = rightItem.startFrame + minRightShift - origCutFrame;
+    minDelta = Math.max(minDelta, minDeltaByRight);
+  }
+
+  const appliedDelta =
+    minDelta > maxDelta ? 0 : Math.max(minDelta, Math.min(maxDelta, roundedRaw));
+  const cutFrame = origCutFrame + appliedDelta;
+  const leftDurationInFrames = Math.max(1, cutFrame - leftItem.startFrame);
+  const rightStartFrame = cutFrame;
+  const rightDurationInFrames = Math.max(1, origRightEnd - cutFrame);
+  const rightLeftDelta = rightStartFrame - rightItem.startFrame;
+  const rightSrcInFrame = isRightFinite
+    ? Math.max(0, Math.round((rightItem.srcInFrame ?? 0) + rightLeftDelta * rightRate))
+    : undefined;
+
+  return {
+    delta: appliedDelta,
+    minDelta,
+    maxDelta,
+    clamped: appliedDelta !== roundedRaw,
+    cutFrame,
+    leftStartFrame: leftItem.startFrame,
+    leftDurationInFrames,
+    rightStartFrame,
+    rightDurationInFrames,
+    ...(typeof rightSrcInFrame === 'number' ? { rightSrcInFrame } : {}),
+  };
+}
+
+export interface CaptionSeamRollResult {
+  cutMs: number;
+  leftEndMs: number;
+  rightStartMs: number;
+  clamped: boolean;
+}
+
+export function computeCaptionSeamRollResult(
+  leftCue: Pick<EditableCaptionCue, 'startMs' | 'endMs'>,
+  rightCue: Pick<EditableCaptionCue, 'startMs' | 'endMs'>,
+  rawDeltaMs: number,
+  minCueMs: number,
+): CaptionSeamRollResult {
+  const origCutMs = leftCue.endMs;
+  const minCut = leftCue.startMs + minCueMs;
+  const maxCut = rightCue.endMs - minCueMs;
+  const desired = Math.round(origCutMs + rawDeltaMs);
+  const cutMs = minCut <= maxCut ? Math.max(minCut, Math.min(maxCut, desired)) : origCutMs;
+  return {
+    cutMs,
+    leftEndMs: cutMs,
+    rightStartMs: cutMs,
+    clamped: cutMs !== desired,
+  };
+}

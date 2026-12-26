@@ -10,6 +10,7 @@ import {
 } from '../../core/audioMixRules';
 import type { ProjectDoc } from '../../core/types';
 import { AUDIO_BUFFER_BLOCK_SEC, AudioAssetBufferPool } from './AudioAssetBufferPool';
+import { renderWsolaOffMainThread, runWsolaSync } from './wsolaWorkerClient';
 
 const CHUNK_DURATION_SEC = 8;
 const PREFETCH_LEAD_SEC = 4;
@@ -20,23 +21,6 @@ const GAIN_CURVE_CONTROL_HZ = 180;
 const METER_FLOOR_DB = -60;
 const METER_CLIP_DB = -0.2;
 const METER_FFT_SIZE = 1024;
-const WSOLA_HANN_CACHE = new Map<number, Float32Array>();
-
-function getWsolaHannWindow(winSize: number): Float32Array {
-  let cached = WSOLA_HANN_CACHE.get(winSize);
-  if (!cached) {
-    cached = new Float32Array(winSize);
-    for (let i = 0; i < winSize; i += 1) {
-      // Half-sample shifted Hann preserves exact 50% COLA (=1.0) while avoiding hann[0] === 0
-      cached[i] = 0.5 * (1 - Math.cos((2 * Math.PI * (i + 0.5)) / winSize));
-    }
-    if (WSOLA_HANN_CACHE.size >= 16) {
-      WSOLA_HANN_CACHE.clear();
-    }
-    WSOLA_HANN_CACHE.set(winSize, cached);
-  }
-  return cached;
-}
 
 function clampScalar(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
@@ -71,229 +55,7 @@ export function renderPitchPreservedShuttlePcm(
   speed: number,
   channels = 1,
 ): Float32Array {
-  const ch = Math.max(1, Math.floor(channels));
-  const totalFrames = Math.floor(inputPcm.length / ch);
-  if (totalFrames <= 0 || !Number.isFinite(speed) || speed === 0) {
-    return new Float32Array(0);
-  }
-  const absSpeed = Math.abs(speed);
-  const reverse = speed < 0;
-
-  let src: Float32Array;
-  if (reverse) {
-    src = new Float32Array(totalFrames * ch);
-    for (let f = 0; f < totalFrames; f += 1) {
-      const srcIdx = (totalFrames - 1 - f) * ch;
-      const dstIdx = f * ch;
-      for (let c = 0; c < ch; c += 1) {
-        src[dstIdx + c] = inputPcm[srcIdx + c]!;
-      }
-    }
-  } else {
-    src = inputPcm;
-  }
-
-  if (Math.abs(absSpeed - 1) < 1e-4) {
-    return reverse ? src : src.slice(0, totalFrames * ch);
-  }
-
-  const outFrames = Math.max(1, Math.round(totalFrames / absSpeed));
-  const sr = Math.max(8000, sampleRate);
-  let winSize = Math.round((0.04 * sr) / 2) * 2;
-  winSize = Math.min(
-    winSize,
-    Math.floor(totalFrames / 2) * 2,
-    Math.max(32, Math.floor(outFrames / 2) * 2),
-  );
-
-  if (winSize < 16 || totalFrames < 32 || outFrames < 16) {
-    const out = new Float32Array(outFrames * ch);
-    for (let f = 0; f < outFrames; f += 1) {
-      const s = Math.min(totalFrames - 1, Math.floor(f * absSpeed));
-      for (let c = 0; c < ch; c += 1) {
-        out[f * ch + c] = src[s * ch + c]!;
-      }
-    }
-    return out;
-  }
-
-  const hs = winSize >> 1;
-  const ha = hs * absSpeed;
-  const tolerance = Math.min(hs, Math.max(16, Math.round(0.015 * sr)));
-
-  const hann = getWsolaHannWindow(winSize);
-
-  const out = new Float32Array(outFrames * ch);
-  const winSum = new Float32Array(outFrames);
-
-  let mono: Float32Array;
-  if (ch === 1) {
-    mono = src;
-  } else if (ch === 2) {
-    mono = new Float32Array(totalFrames);
-    for (let f = 0; f < totalFrames; f += 1) {
-      const base = f << 1;
-      mono[f] = (src[base]! + src[base + 1]!) * 0.5;
-    }
-  } else {
-    mono = new Float32Array(totalFrames);
-    const invCh = 1 / ch;
-    for (let f = 0; f < totalFrames; f += 1) {
-      let s = 0;
-      const base = f * ch;
-      for (let c = 0; c < ch; c += 1) s += src[base + c]!;
-      mono[f] = s * invCh;
-    }
-  }
-
-  const overlapAdd = (srcStart: number, dstStart: number) => {
-    const count = Math.min(winSize, totalFrames - srcStart, outFrames - dstStart);
-    if (count <= 0) return;
-    if (ch === 2) {
-      for (let i = 0; i < count; i += 1) {
-        const w = hann[i]!;
-        winSum[dstStart + i] = winSum[dstStart + i]! + w;
-        const sBase = (srcStart + i) << 1;
-        const dBase = (dstStart + i) << 1;
-        out[dBase] = out[dBase]! + src[sBase]! * w;
-        out[dBase + 1] = out[dBase + 1]! + src[sBase + 1]! * w;
-      }
-      return;
-    }
-    if (ch === 1) {
-      for (let i = 0; i < count; i += 1) {
-        const w = hann[i]!;
-        winSum[dstStart + i] = winSum[dstStart + i]! + w;
-        out[dstStart + i] = out[dstStart + i]! + src[srcStart + i]! * w;
-      }
-      return;
-    }
-    for (let i = 0; i < count; i += 1) {
-      const w = hann[i]!;
-      winSum[dstStart + i] = winSum[dstStart + i]! + w;
-      const sBase = (srcStart + i) * ch;
-      const dBase = (dstStart + i) * ch;
-      for (let c = 0; c < ch; c += 1) {
-        out[dBase + c] = out[dBase + c]! + src[sBase + c]! * w;
-      }
-    }
-  };
-
-  let prevSrcPos = 0;
-  overlapAdd(0, 0);
-
-  let m = 1;
-  for (let outPos = hs; outPos < outFrames; outPos += hs, m += 1) {
-    const naturalPos = Math.min(Math.max(0, totalFrames - winSize), prevSrcPos + hs);
-    const nominalTarget = Math.min(Math.max(0, totalFrames - winSize), Math.round(m * ha));
-    const searchLo = Math.max(0, nominalTarget - tolerance);
-    const searchHi = Math.min(totalFrames - winSize, nominalTarget + tolerance);
-
-    let bestPos = nominalTarget;
-    let bestScore = -Infinity;
-    const cmpLen = Math.min(hs, totalFrames - naturalPos, totalFrames - searchHi);
-
-    if (cmpLen >= 16 && searchHi > searchLo) {
-      const coarseStep = sr >= 24_000 && cmpLen >= 256 ? 8 : sr >= 24_000 ? 4 : 2;
-      let refEnergy = 0;
-      for (let i = 0; i < cmpLen; i += coarseStep) {
-        const r = mono[naturalPos + i]!;
-        refEnergy += r * r;
-      }
-      if (refEnergy > 1e-10) {
-        let coarseBest = nominalTarget;
-        for (let pos = searchLo; pos <= searchHi; pos += coarseStep) {
-          let dot = 0;
-          let candEnergy = 0;
-          for (let i = 0; i < cmpLen; i += coarseStep) {
-            const r = mono[naturalPos + i]!;
-            const s = mono[pos + i]!;
-            dot += r * s;
-            candEnergy += s * s;
-          }
-          // Monotonic with dot / sqrt(refEnergy * candEnergy), avoiding Math.sqrt in hot loop
-          const score =
-            candEnergy > 1e-10
-              ? dot >= 0
-                ? (dot * dot) / candEnergy
-                : -((dot * dot) / candEnergy)
-              : -1e30;
-          if (score > bestScore) {
-            bestScore = score;
-            coarseBest = pos;
-          }
-        }
-        let medBest = coarseBest;
-        if (coarseStep > 2) {
-          bestScore = -Infinity;
-          const medLo = Math.max(searchLo, coarseBest - coarseStep);
-          const medHi = Math.min(searchHi, coarseBest + coarseStep);
-          const medInnerStep = cmpLen >= 256 ? 4 : 2;
-          for (let pos = medLo; pos <= medHi; pos += 2) {
-            let dot = 0;
-            let candEnergy = 0;
-            for (let i = 0; i < cmpLen; i += medInnerStep) {
-              const r = mono[naturalPos + i]!;
-              const s = mono[pos + i]!;
-              dot += r * s;
-              candEnergy += s * s;
-            }
-            const score =
-              candEnergy > 1e-10
-                ? dot >= 0
-                  ? (dot * dot) / candEnergy
-                  : -((dot * dot) / candEnergy)
-                : -1e30;
-            if (score > bestScore) {
-              bestScore = score;
-              medBest = pos;
-            }
-          }
-        }
-        bestPos = medBest;
-        bestScore = -Infinity;
-        const fineRadius = coarseStep > 2 ? 2 : coarseStep;
-        const fineLo = Math.max(searchLo, medBest - fineRadius);
-        const fineHi = Math.min(searchHi, medBest + fineRadius);
-        const fineInnerStep = cmpLen >= 256 ? 2 : 1;
-        for (let pos = fineLo; pos <= fineHi; pos += 1) {
-          let dot = 0;
-          let candEnergy = 0;
-          for (let i = 0; i < cmpLen; i += fineInnerStep) {
-            const r = mono[naturalPos + i]!;
-            const s = mono[pos + i]!;
-            dot += r * s;
-            candEnergy += s * s;
-          }
-          const score =
-            candEnergy > 1e-10
-              ? dot >= 0
-                ? (dot * dot) / candEnergy
-                : -((dot * dot) / candEnergy)
-              : -1e30;
-          if (score > bestScore) {
-            bestScore = score;
-            bestPos = pos;
-          }
-        }
-      }
-    }
-
-    overlapAdd(bestPos, outPos);
-    prevSrcPos = bestPos;
-  }
-
-  for (let f = 0; f < outFrames; f += 1) {
-    const ws = winSum[f]!;
-    if (ws > 1e-12 && Math.abs(ws - 1) > 1e-5) {
-      const inv = 1 / ws;
-      const base = f * ch;
-      for (let c = 0; c < ch; c += 1) {
-        out[base + c] = out[base + c]! * inv;
-      }
-    }
-  }
-  return out;
+  return runWsolaSync(inputPcm, sampleRate, speed, channels);
 }
 
 function clampDb(db: number): number {
@@ -496,31 +258,50 @@ export class AudioPlaybackEngine {
     this.prebufferedWindow = null;
   }
 
+  private createAudioGraph(): AudioContext {
+    const ctx = new AudioContext();
+    this.ctx = ctx;
+    this.gainNode = ctx.createGain();
+    this.gainNode.gain.value = this.muted ? 0 : 1;
+    this.gainNode.connect(ctx.destination);
+
+    this.splitterNode = ctx.createChannelSplitter(2);
+    this.leftAnalyser = ctx.createAnalyser();
+    this.rightAnalyser = ctx.createAnalyser();
+    this.leftAnalyser.fftSize = METER_FFT_SIZE;
+    this.rightAnalyser.fftSize = METER_FFT_SIZE;
+    this.leftAnalyser.smoothingTimeConstant = 0.2;
+    this.rightAnalyser.smoothingTimeConstant = 0.2;
+    this.leftSampleBuf = new Float32Array(new ArrayBuffer(METER_FFT_SIZE * 4));
+    this.rightSampleBuf = new Float32Array(new ArrayBuffer(METER_FFT_SIZE * 4));
+
+    this.gainNode.connect(this.splitterNode);
+    this.splitterNode.connect(this.leftAnalyser, 0);
+    this.splitterNode.connect(this.rightAnalyser, 1);
+    return ctx;
+  }
+
+  /**
+   * Pre-create the Web Audio graph once when idle so the user's first Play press
+   * avoids the ~140-180ms synchronous AudioContext construction stall.
+   */
+  warmContext(): void {
+    if (this.disposed || this.ctx || typeof AudioContext === 'undefined') return;
+    try {
+      this.createAudioGraph();
+    } catch {
+      // Non-fatal: play() will retry via ensureContext()
+    }
+  }
+
   private ensureContext(): AudioContext {
     if (!this.ctx) {
-      this.ctx = new AudioContext();
-      this.gainNode = this.ctx.createGain();
-      this.gainNode.gain.value = this.muted ? 0 : 1;
-      this.gainNode.connect(this.ctx.destination);
-
-      this.splitterNode = this.ctx.createChannelSplitter(2);
-      this.leftAnalyser = this.ctx.createAnalyser();
-      this.rightAnalyser = this.ctx.createAnalyser();
-      this.leftAnalyser.fftSize = METER_FFT_SIZE;
-      this.rightAnalyser.fftSize = METER_FFT_SIZE;
-      this.leftAnalyser.smoothingTimeConstant = 0.2;
-      this.rightAnalyser.smoothingTimeConstant = 0.2;
-      this.leftSampleBuf = new Float32Array(new ArrayBuffer(METER_FFT_SIZE * 4));
-      this.rightSampleBuf = new Float32Array(new ArrayBuffer(METER_FFT_SIZE * 4));
-
-      this.gainNode.connect(this.splitterNode);
-      this.splitterNode.connect(this.leftAnalyser, 0);
-      this.splitterNode.connect(this.rightAnalyser, 1);
+      this.createAudioGraph();
     }
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
+    if (this.ctx!.state === 'suspended') {
+      void this.ctx!.resume().catch(() => {});
     }
-    return this.ctx;
+    return this.ctx!;
   }
 
   private collectZeroVolumeItemIds(doc: ProjectDoc, timelineId: string): Set<string> {
@@ -1442,12 +1223,15 @@ export class AudioPlaybackEngine {
           signal,
         );
         const interleaved = interleaveStereo(padded.left, padded.right, padded.frameCount);
-        const stretched = renderPitchPreservedShuttlePcm(
+        const stretched = await renderWsolaOffMainThread(
           interleaved,
           sampleRate,
           seg.playbackRate,
           2,
         );
+        if (signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
         const padOutFrames = Math.round(padded.actualPadBeforeFrames / seg.playbackRate);
         const targetFrames = Math.max(1, Math.round(segDurSec * sampleRate));
         const { left, right } = sliceDeinterleaveStereo(stretched, padOutFrames, targetFrames);
@@ -1855,7 +1639,10 @@ export class AudioPlaybackEngine {
       }
 
       const channels = Math.max(1, pcm.channels || 2);
-      const stretched = renderPitchPreservedShuttlePcm(pcm.data, pcm.sampleRate, speed, channels);
+      const stretched = await renderWsolaOffMainThread(pcm.data, pcm.sampleRate, speed, channels);
+      if (!this.playing || gen !== this.playGeneration || !this.ctx || !this.gainNode) {
+        return;
+      }
       const stretchedFrames = Math.floor(stretched.length / channels);
       const coreStartSec = pcm.coreStartSec ?? windowStartSec;
       const coreEndSec = pcm.coreEndSec ?? windowStartSec + windowDurationSec;

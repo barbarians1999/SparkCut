@@ -112,6 +112,7 @@ import {
   collectSnapTargets,
   computeAnchoredScrollLeft,
   computePlayheadZoomAnchor,
+  computeSeamRollResult,
   computeTrackDeletePlan,
   findOverlappingMainClip,
   formatFramesTimecode,
@@ -674,7 +675,7 @@ export function TimelinePanel({
   const [mainTrackMagnet, setMainTrackMagnet] = useState<boolean>(
     timeline.interaction?.mainTrackMagnet ??
       timeline.interaction?.magnet ??
-      readLocalInteractionBool(timeline.id, 'mainTrackMagnet', true),
+      readLocalInteractionBool(timeline.id, 'mainTrackMagnet', false),
   );
   const [linkage, setLinkage] = useState<boolean>(timeline.interaction?.linkage ?? true);
   const [previewAxis, setPreviewAxis] = useState<boolean>(
@@ -789,10 +790,12 @@ export function TimelinePanel({
   const [altDropClipId, setAltDropClipId] = useState<string | null>(null);
   const [previewAxisHoverFrame, setPreviewAxisHoverFrame] = useState<number | null>(null);
   const [trimTooltip, setTrimTooltip] = useState<{
-    side: 'left' | 'right';
+    side: 'left' | 'right' | 'seam';
     startFrame: number;
     durationInFrames: number;
+    rightDurationInFrames?: number;
     deltaFrames: number;
+    atLimit?: boolean;
     clientX: number;
     clientY: number;
   } | null>(null);
@@ -895,7 +898,7 @@ export function TimelinePanel({
     () => (playheadFrame !== undefined ? playheadFrame : getStorePlayheadFrame()),
     [playheadFrame],
   );
-  const playheadScrollSyncRef = useRef<(() => void) | null>(null);
+  const playheadScrollSyncRef = useRef<((scrollLeft?: number) => void) | null>(null);
   const pxPerFrameRef = useRef(pxPerFrame);
   pxPerFrameRef.current = pxPerFrame;
   const zoomPxPerSecRef = useRef(zoomPxPerSec);
@@ -944,7 +947,7 @@ export function TimelinePanel({
       prevPlayheadForScrollRef.current = frame;
       playheadAnchorSessionRef.current = null;
       userScrolledDuringPlayRef.current = false;
-      playheadScrollSyncRef.current?.();
+      playheadScrollSyncRef.current?.(lastKnownScrollLeftRef.current);
       return true;
     };
 
@@ -1004,7 +1007,7 @@ export function TimelinePanel({
       lastProgramScrollAtRef.current = performance.now();
       el.scrollLeft = 0;
       lastKnownScrollLeftRef.current = 0;
-      playheadScrollSyncRef.current?.();
+      playheadScrollSyncRef.current?.(0);
       return;
     }
 
@@ -1024,7 +1027,7 @@ export function TimelinePanel({
     lastProgramScrollAtRef.current = performance.now();
     el.scrollLeft = nextScrollLeft;
     lastKnownScrollLeftRef.current = el.scrollLeft;
-    playheadScrollSyncRef.current?.();
+    playheadScrollSyncRef.current?.(lastKnownScrollLeftRef.current);
 
     if (isPlayingRef.current && anchor.source === 'cursor') {
       const playheadPx = playheadFrameRef.current * nextPxPerFrame;
@@ -1042,7 +1045,7 @@ export function TimelinePanel({
 
       const el = lanesRef.current;
       const viewW = el ? lanesClientWidthRef.current || el.clientWidth || 1000 : 1000;
-      const scrollLeft = el ? el.scrollLeft : lastKnownScrollLeftRef.current;
+      const scrollLeft = lastKnownScrollLeftRef.current;
       const now = performance.now();
       const session = playheadAnchorSessionRef.current;
       let anchor: TimelineZoomAnchor;
@@ -1085,7 +1088,8 @@ export function TimelinePanel({
     const viewW = lanesClientWidthRef.current || el.clientWidth;
     if (viewW <= 0) return;
     const playheadPx = nextFrame * pxPerFrameRef.current;
-    const leftEdge = el.scrollLeft;
+    // Read cached scrollLeft to avoid forcing a synchronous DOM layout reflow on every playback frame.
+    const leftEdge = lastKnownScrollLeftRef.current;
     const rightEdge = leftEdge + Math.max(40, viewW - 24);
 
     if (curIsPlaying) {
@@ -1097,7 +1101,7 @@ export function TimelinePanel({
           el.scrollLeft = Math.max(0, playheadPx - 24);
           lastKnownScrollLeftRef.current = el.scrollLeft;
           playheadAnchorSessionRef.current = null;
-          playheadScrollSyncRef.current?.();
+          playheadScrollSyncRef.current?.(lastKnownScrollLeftRef.current);
         }
         return;
       }
@@ -1116,7 +1120,7 @@ export function TimelinePanel({
           : Math.max(0, playheadPx - 24);
         lastKnownScrollLeftRef.current = el.scrollLeft;
         playheadAnchorSessionRef.current = null;
-        playheadScrollSyncRef.current?.();
+        playheadScrollSyncRef.current?.(lastKnownScrollLeftRef.current);
       }
       return;
     }
@@ -1128,7 +1132,7 @@ export function TimelinePanel({
         el.scrollLeft = Math.max(0, playheadPx - Math.min(80, viewW * 0.25));
         lastKnownScrollLeftRef.current = el.scrollLeft;
         playheadAnchorSessionRef.current = null;
-        playheadScrollSyncRef.current?.();
+        playheadScrollSyncRef.current?.(lastKnownScrollLeftRef.current);
       }
     }
   }, []);
@@ -1960,6 +1964,25 @@ export function TimelinePanel({
     const snapFrameCounts = timelineIndices.snapFrameCounts;
     const safePlayheadSnap = Math.max(0, Math.round(getPlayheadFrameLive()));
 
+    // Compute neighbor edge bounds for smooth clamping during single-clip edge trim in 'forbid' mode
+    let prevNeighborEndFrame: number | null = null;
+    let nextNeighborStartFrame: number | null = null;
+    if ((mode === 'trim-left' || mode === 'trim-right') && dragCollisionMode === 'forbid') {
+      const trackEntries = timelineIndices.tracks.get(item.track)?.sortedEntries ?? [];
+      for (const entry of trackEntries) {
+        if (excludeSet.has(entry.id)) continue;
+        if (mode === 'trim-left' && entry.end <= origStart) {
+          if (prevNeighborEndFrame === null || entry.end > prevNeighborEndFrame) {
+            prevNeighborEndFrame = entry.end;
+          }
+        } else if (mode === 'trim-right' && entry.start >= origStart + origDur) {
+          if (nextNeighborStartFrame === null || entry.start < nextNeighborStartFrame) {
+            nextNeighborStartFrame = entry.start;
+          }
+        }
+      }
+    }
+
     let latestOverrides: Record<string, { track?: TrackId; startFrame: number; durationInFrames: number }> = {
       [item.id]: { track: item.track, startFrame: origStart, durationInFrames: origDur },
     };
@@ -2077,9 +2100,12 @@ export function TimelinePanel({
           item.kind === 'sequence';
         const trimRate = Math.max(0.01, item.playbackRate ?? 1);
         const origSrcIn = Math.max(0, item.srcInFrame ?? 0);
-        const minDelta = isFiniteMedia
-          ? Math.max(-origStart, -Math.floor(origSrcIn / trimRate))
-          : -origStart;
+        const minDelta = Math.max(
+          isFiniteMedia
+            ? Math.max(-origStart, -Math.floor(origSrcIn / trimRate))
+            : -origStart,
+          prevNeighborEndFrame !== null ? prevNeighborEndFrame - origStart : Number.NEGATIVE_INFINITY,
+        );
         const clampLeftDelta = (d: number) => Math.min(origDur - 1, Math.max(minDelta, d));
         let clampedDelta = clampLeftDelta(rawDeltaFrames);
         if (snapping) {
@@ -2131,10 +2157,14 @@ export function TimelinePanel({
         const rawSrcDur =
           item.sourceDurationInFrames ??
           (item.sourceAssetId ? project?.media[item.sourceAssetId]?.durationInFrames : undefined);
-        const maxDur =
+        const baseMaxDur =
           isFiniteMedia && typeof rawSrcDur === 'number' && Number.isFinite(rawSrcDur) && rawSrcDur > 0
             ? Math.max(origDur, Math.max(1, Math.floor(Math.max(1, rawSrcDur - origSrcIn) / trimRate)))
             : Number.POSITIVE_INFINITY;
+        const maxDur =
+          nextNeighborStartFrame !== null
+            ? Math.min(baseMaxDur, Math.max(origDur, nextNeighborStartFrame - origStart))
+            : baseMaxDur;
         const clampRightDur = (d: number) => Math.min(maxDur, Math.max(1, d));
         let nextDur = clampRightDur(origDur + rawDeltaFrames);
         if (snapping) {
@@ -2342,9 +2372,7 @@ export function TimelinePanel({
         }
       }
 
-      const shouldRippleTrim =
-        mode !== 'move' &&
-        (activeTool === 'ripple' || (mainTrackMagnet && item.track === mainTrackIdForCommit));
+      const shouldRippleTrim = mode !== 'move' && activeTool === 'ripple';
 
       if (onRunTool && (colUpdates.length > 0 || colAdds.length > 0 || colDeletes.length > 0)) {
         const mergedUpdates = new Map<string, Record<string, unknown>>();
@@ -2387,6 +2415,187 @@ export function TimelinePanel({
           durationInFrames: first.durationInFrames,
           ...(first.trimEdge ? { trimEdge: first.trimEdge } : {}),
           ...(typeof first.srcInFrame === 'number' ? { srcInFrame: first.srcInFrame } : {}),
+        });
+      }
+    };
+
+    attachWindowDragListeners(onMove, onUp, () => {
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      if (dragScrubActive) {
+        dragScrubActive = false;
+        setPlaybackActivity({ scrubbing: false });
+      }
+    });
+  };
+
+  // ── Seam Rolling Edit (simultaneously edits two adjacent clips) ──
+  const handleSeamRollMouseDownImpl = (
+    e: ReactMouseEvent<HTMLDivElement>,
+    leftItem: TimelineItem,
+    rightItem: TimelineItem,
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+
+    const trackLocked = timeline.tracks[leftItem.track]?.locked === true;
+    if (disabled || trackLocked) {
+      if (trackLocked) notify(tt('该轨道已锁定，无法修改', 'Track is locked'));
+      return;
+    }
+
+    commitSelection([leftItem.id, rightItem.id]);
+    selectionAnchorRef.current = leftItem.id;
+
+    const seamKey = `${leftItem.id}:${rightItem.id}`;
+    const originX = e.clientX;
+    const leftAssetSrcDur = leftItem.sourceAssetId
+      ? project?.media[leftItem.sourceAssetId]?.durationInFrames
+      : undefined;
+    const thresholdFrames = Math.max(2, Math.round(8 / Math.max(1e-4, pxPerFrame)));
+    const excludedFrameCounts = new Map<number, number>();
+    for (const it of [leftItem, rightItem]) {
+      const sf = Math.max(0, Math.round(it.startFrame));
+      const ef = Math.max(0, Math.round(it.startFrame + it.durationInFrames));
+      excludedFrameCounts.set(sf, (excludedFrameCounts.get(sf) ?? 0) + 1);
+      excludedFrameCounts.set(ef, (excludedFrameCounts.get(ef) ?? 0) + 1);
+    }
+    const sortedSnapFrames = timelineIndices.sortedSnapFrames;
+    const snapFrameCounts = timelineIndices.snapFrameCounts;
+    const safePlayheadSnap = Math.max(0, Math.round(getPlayheadFrameLive()));
+
+    let latestRoll = computeSeamRollResult(leftItem, rightItem, 0, {
+      leftSourceDurationInFrames: leftAssetSrcDur,
+    });
+    let dragScrubActive = false;
+    let pointerMoved = false;
+    emitPreviewAxisFrame(null);
+
+    const onMove = (ev: MouseEvent) => {
+      if (!pointerMoved) {
+        if (Math.abs(ev.clientX - originX) < 3) return;
+        pointerMoved = true;
+      }
+      const rawDeltaFrames = Math.round((ev.clientX - originX) / pxPerFrame);
+      let res = computeSeamRollResult(leftItem, rightItem, rawDeltaFrames, {
+        leftSourceDurationInFrames: leftAssetSrcDur,
+      });
+      let guide: number | null = null;
+      if (snapping) {
+        const snap = findNearestSnapFast(
+          sortedSnapFrames,
+          [res.cutFrame],
+          thresholdFrames,
+          snapFrameCounts,
+          excludedFrameCounts,
+          safePlayheadSnap,
+        );
+        if (snap.guideFrame !== null) {
+          const snappedRes = computeSeamRollResult(leftItem, rightItem, res.delta + snap.delta, {
+            leftSourceDurationInFrames: leftAssetSrcDur,
+          });
+          if (snappedRes.cutFrame === snap.guideFrame) {
+            res = snappedRes;
+            guide = snap.guideFrame;
+          }
+        }
+      }
+      latestRoll = res;
+
+      const nextOverrides: Record<
+        string,
+        { track?: TrackId; startFrame: number; durationInFrames: number }
+      > = {
+        [leftItem.id]: {
+          track: leftItem.track,
+          startFrame: res.leftStartFrame,
+          durationInFrames: res.leftDurationInFrames,
+        },
+        [rightItem.id]: {
+          track: rightItem.track,
+          startFrame: res.rightStartFrame,
+          durationInFrames: res.rightDurationInFrames,
+        },
+      };
+      const capturedTip = {
+        side: 'seam' as const,
+        startFrame: res.cutFrame,
+        durationInFrames: res.leftDurationInFrames,
+        rightDurationInFrames: res.rightDurationInFrames,
+        deltaFrames: res.delta,
+        atLimit: res.clamped,
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+      };
+      if (dragRafRef.current !== null) cancelAnimationFrame(dragRafRef.current);
+      const capturedGuide = guide;
+      dragRafRef.current = requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        if (!dragScrubActive) {
+          dragScrubActive = true;
+          setPlaybackActivity({ scrubbing: true });
+        }
+        setSnapGuideFrame(capturedGuide);
+        setTrimTooltip(capturedTip);
+        setDragPreview({
+          overrides: nextOverrides,
+          primaryId: leftItem.id,
+          rollingSeamKey: seamKey,
+        });
+      });
+    };
+
+    const onUp = async () => {
+      if (dragRafRef.current !== null) {
+        cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+      setDragPreview(null);
+      setSnapGuideFrame(null);
+      setTrimTooltip(null);
+      if (dragScrubActive) {
+        dragScrubActive = false;
+        setPlaybackActivity({ scrubbing: false });
+      }
+      if (!pointerMoved) return;
+
+      const changed =
+        latestRoll.leftDurationInFrames !== leftItem.durationInFrames ||
+        latestRoll.rightStartFrame !== rightItem.startFrame ||
+        latestRoll.rightDurationInFrames !== rightItem.durationInFrames;
+      if (!changed) return;
+
+      const leftUpdate = {
+        itemId: leftItem.id,
+        startFrame: latestRoll.leftStartFrame,
+        durationInFrames: latestRoll.leftDurationInFrames,
+      };
+      const rightUpdate = {
+        itemId: rightItem.id,
+        startFrame: latestRoll.rightStartFrame,
+        durationInFrames: latestRoll.rightDurationInFrames,
+        trimEdge: 'left' as const,
+        ...(typeof latestRoll.rightSrcInFrame === 'number'
+          ? { srcInFrame: latestRoll.rightSrcInFrame }
+          : {}),
+      };
+
+      if (onRunTool) {
+        await runTool('edit_item', { updates: [leftUpdate, rightUpdate] });
+      } else {
+        await onUpdateItemTiming(leftUpdate.itemId, {
+          startFrame: leftUpdate.startFrame,
+          durationInFrames: leftUpdate.durationInFrames,
+        });
+        await onUpdateItemTiming(rightUpdate.itemId, {
+          startFrame: rightUpdate.startFrame,
+          durationInFrames: rightUpdate.durationInFrames,
+          trimEdge: rightUpdate.trimEdge,
+          ...(typeof rightUpdate.srcInFrame === 'number'
+            ? { srcInFrame: rightUpdate.srcInFrame }
+            : {}),
         });
       }
     };
@@ -2721,6 +2930,7 @@ export function TimelinePanel({
     handleCreateTrackImpl,
     handleLanesCanvasMouseDownImpl,
     handleClipMouseDownImpl,
+    handleSeamRollMouseDownImpl,
     handleFadeDotMouseDownImpl,
     handleVolumeLineMouseDownImpl,
     handleDropAssetOnTrackImpl,
@@ -2731,6 +2941,7 @@ export function TimelinePanel({
     handleCreateTrackImpl,
     handleLanesCanvasMouseDownImpl,
     handleClipMouseDownImpl,
+    handleSeamRollMouseDownImpl,
     handleFadeDotMouseDownImpl,
     handleVolumeLineMouseDownImpl,
     handleDropAssetOnTrackImpl,
@@ -2764,6 +2975,11 @@ export function TimelinePanel({
   const handleClipMouseDown = useCallback(
     (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem, mode: 'move' | 'trim-left' | 'trim-right') =>
       latestHandlersRef.current.handleClipMouseDownImpl(e, item, mode),
+    [],
+  );
+  const handleSeamRollMouseDown = useCallback(
+    (e: ReactMouseEvent<HTMLDivElement>, leftItem: TimelineItem, rightItem: TimelineItem) =>
+      latestHandlersRef.current.handleSeamRollMouseDownImpl(e, leftItem, rightItem),
     [],
   );
   const handleFadeDotMouseDown = useCallback(
@@ -3229,7 +3445,7 @@ export function TimelinePanel({
               }}
               title={
                 mainTrackMagnet
-                  ? tt('当前：主轨磁吸（删除/裁剪主轨片段自动闭合空隙 · 快捷键 P）', 'Main track magnet ON (P)')
+                  ? tt('当前：主轨磁吸（删除主轨片段或 Q/W 裁剪时自动闭合空隙 · 快捷键 P）', 'Main track magnet ON (auto-close gaps on Delete / Q·W · P)')
                   : tt('当前：自由模式（保留主轨空隙 · 快捷键 P）', 'Free placement mode (P)')
               }
               aria-pressed={mainTrackMagnet}
@@ -3946,6 +4162,7 @@ export function TimelinePanel({
             onSetAltDropClipId={setAltDropClipId}
             onDropAssetOnTrack={handleDropAssetOnTrack}
             onClipMouseDown={handleClipMouseDown}
+            onSeamRollMouseDown={handleSeamRollMouseDown}
             onFadeDotMouseDown={handleFadeDotMouseDown}
             onVolumeLineMouseDown={handleVolumeLineMouseDown}
             onClipContextMenu={handleClipContextMenu}
@@ -4001,15 +4218,32 @@ export function TimelinePanel({
             top: `${Math.max(12, trimTooltip.clientY - 36)}px`,
           }}
         >
-          {trimTooltip.side === 'left' ? tt('左裁', 'In') : tt('右裁', 'Out')} ·{' '}
-          {formatFramesTimecode(
-            trimTooltip.side === 'left'
-              ? trimTooltip.startFrame
-              : trimTooltip.startFrame + trimTooltip.durationInFrames,
-            fps,
-          )}{' '}
-          · {tt('时长', 'Dur')} {(trimTooltip.durationInFrames / fps).toFixed(2)}s (
-          {trimTooltip.deltaFrames >= 0 ? `+${trimTooltip.deltaFrames}f` : `${trimTooltip.deltaFrames}f`})
+          {trimTooltip.side === 'seam' ? (
+            <>
+              {tt('联调接缝', 'Roll Seam')} · {formatFramesTimecode(trimTooltip.startFrame, fps)} ·{' '}
+              {tt('左', 'L')} {(trimTooltip.durationInFrames / fps).toFixed(2)}s / {tt('右', 'R')}{' '}
+              {((trimTooltip.rightDurationInFrames ?? 0) / fps).toFixed(2)}s (
+              {trimTooltip.deltaFrames >= 0
+                ? `+${trimTooltip.deltaFrames}f`
+                : `${trimTooltip.deltaFrames}f`}
+              ){trimTooltip.atLimit ? ` · ${tt('已达边界', 'Limit')}` : ''}
+            </>
+          ) : (
+            <>
+              {trimTooltip.side === 'left' ? tt('左裁', 'In') : tt('右裁', 'Out')} ·{' '}
+              {formatFramesTimecode(
+                trimTooltip.side === 'left'
+                  ? trimTooltip.startFrame
+                  : trimTooltip.startFrame + trimTooltip.durationInFrames,
+                fps,
+              )}{' '}
+              · {tt('时长', 'Dur')} {(trimTooltip.durationInFrames / fps).toFixed(2)}s (
+              {trimTooltip.deltaFrames >= 0
+                ? `+${trimTooltip.deltaFrames}f`
+                : `${trimTooltip.deltaFrames}f`}
+              )
+            </>
+          )}
         </div>
       )}
       {fadeDragPreview && (

@@ -12,6 +12,7 @@ import type { TimelineDoc, TrackId } from '../../../core/types';
 import { useT } from '../../i18n/locale';
 import { frameToCueStartMs } from '../../utils/subtitleListUtils';
 import {
+  computeCaptionSeamRollResult,
   computeTimelineBlockWidthPx,
   extractEditableCuesForTrack,
   findNearestSnap,
@@ -41,6 +42,7 @@ export interface CaptionTrackLaneProps {
 
 interface CuePreviewState {
   overrides: Record<string, { startMs: number; endMs: number }>;
+  activeSeamKey?: string;
 }
 
 export const CaptionTrackLane = memo(function CaptionTrackLane({
@@ -151,9 +153,6 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
       ? insertFrameIntoSortedTargets(snapTargets, getPlayheadFrame ? getPlayheadFrame() : playheadFrame)
       : snapTargets;
 
-    const prevWasSeamAdjacent = Boolean(prevCue && Math.abs(origStart - prevCue.endMs) <= frameMs * 1.5);
-    const nextWasSeamAdjacent = Boolean(nextCue && Math.abs(nextCue.startMs - origEnd) <= frameMs * 1.5);
-
     let latestOverrides: Record<string, { startMs: number; endMs: number }> = {
       [cue.id]: { startMs: origStart, endMs: origEnd },
     };
@@ -197,46 +196,34 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
         }
         nextOv[cue.id] = { startMs: candStart, endMs: candStart + origDur };
       } else if (mode === 'trim-left') {
-        let candStart = Math.max(0, Math.min(origEnd - minCueMs, origStart + rawDeltaMs));
+        const minAllowedStart = prevCue ? prevCue.endMs : 0;
+        const maxAllowedStart = origEnd - minCueMs;
+        let candStart = Math.max(minAllowedStart, Math.min(maxAllowedStart, origStart + rawDeltaMs));
         if (snapping) {
           const candFrame = Math.round(candStart / frameMs);
           const snap = findNearestSnap(dragSnapTargets, [candFrame], thresholdFrames);
           if (snap.guideFrame !== null) {
-            candStart = Math.max(0, Math.min(origEnd - minCueMs, Math.round((candFrame + snap.delta) * frameMs)));
+            candStart = Math.max(
+              minAllowedStart,
+              Math.min(maxAllowedStart, Math.round((candFrame + snap.delta) * frameMs)),
+            );
             guide = snap.guideFrame;
-          }
-        }
-        if (prevCue) {
-          const pushingPrev = candStart < prevCue.endMs || prevWasSeamAdjacent;
-          if (pushingPrev) {
-            const minAllowed = Math.min(origEnd - minCueMs, prevCue.startMs + minCueMs);
-            candStart = Math.max(minAllowed, Math.min(origEnd - minCueMs, candStart));
-            const minPrevEnd = Math.min(prevCue.endMs, prevCue.startMs + minCueMs);
-            if (candStart >= minPrevEnd && (prevWasSeamAdjacent || candStart < prevCue.endMs)) {
-              nextOv[prevCue.id] = { startMs: prevCue.startMs, endMs: candStart };
-            }
           }
         }
         nextOv[cue.id] = { startMs: candStart, endMs: origEnd };
       } else {
-        let candEnd = Math.max(origStart + minCueMs, origEnd + rawDeltaMs);
+        const minAllowedEnd = origStart + minCueMs;
+        const maxAllowedEnd = nextCue ? nextCue.startMs : Number.POSITIVE_INFINITY;
+        let candEnd = Math.max(minAllowedEnd, Math.min(maxAllowedEnd, origEnd + rawDeltaMs));
         if (snapping) {
           const candFrame = Math.round(candEnd / frameMs);
           const snap = findNearestSnap(dragSnapTargets, [candFrame], thresholdFrames);
           if (snap.guideFrame !== null) {
-            candEnd = Math.max(origStart + minCueMs, Math.round((candFrame + snap.delta) * frameMs));
+            candEnd = Math.max(
+              minAllowedEnd,
+              Math.min(maxAllowedEnd, Math.round((candFrame + snap.delta) * frameMs)),
+            );
             guide = snap.guideFrame;
-          }
-        }
-        if (nextCue) {
-          const pushingNext = candEnd > nextCue.startMs || nextWasSeamAdjacent;
-          if (pushingNext) {
-            const maxAllowed = Math.max(origStart + minCueMs, nextCue.endMs - minCueMs);
-            candEnd = Math.min(maxAllowed, Math.max(origStart + minCueMs, candEnd));
-            const maxNextStart = Math.max(nextCue.startMs, nextCue.endMs - minCueMs);
-            if (candEnd <= maxNextStart && (nextWasSeamAdjacent || candEnd > nextCue.startMs)) {
-              nextOv[nextCue.id] = { startMs: candEnd, endMs: nextCue.endMs };
-            }
           }
         }
         nextOv[cue.id] = { startMs: origStart, endMs: candEnd };
@@ -260,6 +247,107 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
       for (const [cid, range] of Object.entries(latestOverrides)) {
         const target = cues.find((c) => c.id === cid);
         if (!target) continue;
+        if (
+          Math.round(range.startMs) !== Math.round(target.startMs) ||
+          Math.round(range.endMs) !== Math.round(target.endMs)
+        ) {
+          const rid = realCueId(target.id);
+          const safeStartMs = Math.max(0, Math.round(range.startMs));
+          updates.push({
+            ...(rid ? { cueId: rid } : {}),
+            index: target.index,
+            startMs: safeStartMs,
+            endMs: Math.max(safeStartMs + 1, Math.round(range.endMs)),
+          });
+        }
+      }
+      if (updates.length > 0) {
+        void commitCueUpdates(updates);
+      }
+    };
+
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const handleCueSeamDrag = (
+    e: ReactMouseEvent<HTMLDivElement>,
+    leftIdx: number,
+    rightIdx: number,
+  ) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const leftCue = cues[leftIdx];
+    const rightCue = cues[rightIdx];
+    if (!leftCue || !rightCue) return;
+    onSelectCue(leftCue.id);
+    if (disabled || locked) {
+      if (locked) onToast?.(tt('字幕轨已锁定，无法修改', 'Caption track is locked'));
+      return;
+    }
+
+    const seamKey = `${leftCue.id}:${rightCue.id}`;
+    const originX = e.clientX;
+    const thresholdFrames = Math.max(2, Math.round(8 / Math.max(1e-4, pxPerFrame)));
+    const dragSnapTargets = snapping
+      ? insertFrameIntoSortedTargets(snapTargets, getPlayheadFrame ? getPlayheadFrame() : playheadFrame)
+      : snapTargets;
+
+    let latestOverrides: Record<string, { startMs: number; endMs: number }> = {
+      [leftCue.id]: { startMs: leftCue.startMs, endMs: leftCue.endMs },
+      [rightCue.id]: { startMs: rightCue.startMs, endMs: rightCue.endMs },
+    };
+    let dragStarted = false;
+
+    const onMove = (ev: MouseEvent) => {
+      if (!dragStarted) {
+        if (Math.abs(ev.clientX - originX) < 3) return;
+        dragStarted = true;
+      }
+      const rawDeltaFrames = (ev.clientX - originX) / Math.max(1e-4, pxPerFrame);
+      const rawDeltaMs = Math.round(rawDeltaFrames * frameMs);
+      let res = computeCaptionSeamRollResult(leftCue, rightCue, rawDeltaMs, minCueMs);
+      let guide: number | null = null;
+      if (snapping) {
+        const candFrame = Math.round(res.cutMs / frameMs);
+        const snap = findNearestSnap(dragSnapTargets, [candFrame], thresholdFrames);
+        if (snap.guideFrame !== null) {
+          const snappedDeltaMs = Math.round((candFrame + snap.delta) * frameMs) - leftCue.endMs;
+          const snappedRes = computeCaptionSeamRollResult(leftCue, rightCue, snappedDeltaMs, minCueMs);
+          if (!snappedRes.clamped) {
+            res = snappedRes;
+            guide = snap.guideFrame;
+          }
+        }
+      }
+      const nextOv: Record<string, { startMs: number; endMs: number }> = {
+        [leftCue.id]: { startMs: leftCue.startMs, endMs: res.leftEndMs },
+        [rightCue.id]: { startMs: res.rightStartMs, endMs: rightCue.endMs },
+      };
+      latestOverrides = nextOv;
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      rafRef.current = requestAnimationFrame(() => {
+        rafRef.current = null;
+        setPreview({ overrides: nextOv, activeSeamKey: seamKey });
+        onSnapGuideChange?.(guide);
+      });
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      setPreview(null);
+      onSnapGuideChange?.(null);
+
+      if (!dragStarted) return;
+      const updates: Array<{ cueId?: string; index: number; startMs: number; endMs: number }> = [];
+      for (const target of [leftCue, rightCue]) {
+        const range = latestOverrides[target.id];
+        if (!range) continue;
         if (
           Math.round(range.startMs) !== Math.round(target.startMs) ||
           Math.round(range.endMs) !== Math.round(target.endMs)
@@ -485,6 +573,47 @@ export const CaptionTrackLane = memo(function CaptionTrackLane({
           </div>
         );
       })}
+
+      {!disabled &&
+        !locked &&
+        cues.map((cue, idx) => {
+          const nextCue = idx + 1 < cues.length ? cues[idx + 1] : undefined;
+          if (!nextCue) return null;
+          const leftOv = preview?.overrides[cue.id];
+          const rightOv = preview?.overrides[nextCue.id];
+          const leftStartMs = leftOv?.startMs ?? cue.startMs;
+          const leftEndMs = leftOv?.endMs ?? cue.endMs;
+          const rightStartMs = rightOv?.startMs ?? nextCue.startMs;
+          const rightEndMs = rightOv?.endMs ?? nextCue.endMs;
+          if (Math.abs(rightStartMs - leftEndMs) > frameMs * 1.5) return null;
+          const cutFrame = leftEndMs / frameMs;
+          if (!rangeIntersectsWindow(cutFrame, 1, visibleWindow)) return null;
+          const seamKey = `${cue.id}:${nextCue.id}`;
+          const isRollingThisSeam = preview?.activeSeamKey === seamKey;
+          const leftWidthPx = Math.max(0, (leftEndMs - leftStartMs) / frameMs) * pxPerFrame;
+          const rightWidthPx = Math.max(0, (rightEndMs - rightStartMs) / frameMs) * pxPerFrame;
+          if (!isRollingThisSeam && (leftWidthPx < 12 || rightWidthPx < 12)) return null;
+          return (
+            <div
+              key={seamKey}
+              className={`zrjd-clip-seam-handle is-caption-seam${isRollingThisSeam ? ' is-active' : ''}`}
+              data-seam-handle="true"
+              data-caption-seam="true"
+              style={{ left: `${cutFrame * pxPerFrame}px` }}
+              title={tt('拖动同时调整相邻两条字幕接缝', 'Drag to roll edit seam between adjacent captions')}
+              onMouseDown={(e) => handleCueSeamDrag(e, idx, idx + 1)}
+            >
+              <span className="zrjd-clip-seam-bar" aria-hidden="true" />
+              <span className="zrjd-clip-seam-pill" aria-hidden="true">
+                <svg width="10" height="10" viewBox="0 0 12 12" fill="none">
+                  <path d="M4.2 3L1.5 6L4.2 9V3Z" fill="currentColor" />
+                  <rect x="5.4" y="2.2" width="1.2" height="7.6" rx="0.6" fill="currentColor" />
+                  <path d="M7.8 3L10.5 6L7.8 9V3Z" fill="currentColor" />
+                </svg>
+              </span>
+            </div>
+          );
+        })}
 
       {cueMenu && (
         <div

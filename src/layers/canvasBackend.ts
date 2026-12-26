@@ -1145,22 +1145,52 @@ export function setCanvasFont(
   }
 }
 
+const MAX_MEASURE_TEXT_CACHE = 4096;
+const measureTextWidthCache = new Map<string, number>();
+
+export function clearMeasureTextWidthCache(): void {
+  measureTextWidthCache.clear();
+}
+
 export function measureTextWithSpacing(
   ctx: Canvas2DContextLike,
   text: string,
   letterSpacing = 0,
 ): number {
   if (!text) return 0;
-  if (!letterSpacing || Math.abs(letterSpacing) < 1e-3 || typeof ctx.letterSpacing === 'string') {
-    return ctx.measureText(text).width;
+  const fontKey = typeof ctx.font === 'string' ? ctx.font : '';
+  const hasNativeLs = typeof ctx.letterSpacing === 'string';
+  const cacheable = Boolean(fontKey) && text.length <= 256;
+  const cacheKey = cacheable ? `${fontKey}|${hasNativeLs ? 1 : 0}|${letterSpacing}|${text}` : '';
+  if (cacheable) {
+    const hit = measureTextWidthCache.get(cacheKey);
+    if (hit !== undefined) {
+      // Promote to MRU slot for true LRU eviction.
+      measureTextWidthCache.delete(cacheKey);
+      measureTextWidthCache.set(cacheKey, hit);
+      return hit;
+    }
   }
-  const chars = Array.from(text);
-  let total = 0;
-  for (let i = 0; i < chars.length; i += 1) {
-    total += ctx.measureText(chars[i]!).width;
-    if (i < chars.length - 1) total += letterSpacing;
+  let width: number;
+  if (!letterSpacing || Math.abs(letterSpacing) < 1e-3 || hasNativeLs) {
+    width = ctx.measureText(text).width;
+  } else {
+    const chars = Array.from(text);
+    let total = 0;
+    for (let i = 0; i < chars.length; i += 1) {
+      total += ctx.measureText(chars[i]!).width;
+      if (i < chars.length - 1) total += letterSpacing;
+    }
+    width = Math.max(0, total);
   }
-  return Math.max(0, total);
+  if (cacheable) {
+    if (measureTextWidthCache.size >= MAX_MEASURE_TEXT_CACHE) {
+      const oldest = measureTextWidthCache.keys().next().value;
+      if (oldest !== undefined) measureTextWidthCache.delete(oldest);
+    }
+    measureTextWidthCache.set(cacheKey, width);
+  }
+  return width;
 }
 
 /**
@@ -1208,7 +1238,7 @@ export function drawStyledText(
       const ch = chars[i]!;
       if (mode === 'stroke') ctx.strokeText(ch, cursorX, y);
       else ctx.fillText(ch, cursorX, y);
-      cursorX += ctx.measureText(ch).width + ls;
+      cursorX += measureTextWithSpacing(ctx, ch, 0) + ls;
     }
     ctx.restore();
   };

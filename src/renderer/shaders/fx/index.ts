@@ -24,6 +24,8 @@ export interface FxPass {
   inputFrom?: number;
   samplers?: Record<string, number>;
   lut3d?: CubeLut;
+  /** Optional resolution multiplier (0 < scale <= 1) for pyramid-downsampled blur passes. */
+  scale?: number;
 }
 
 export interface FxDef {
@@ -72,11 +74,26 @@ function buildBuiltinFxRegistry(): Record<string, FxDef> {
         frag: GAUSSIAN_COPY_FRAG,
         pipeline: (uniforms) => {
           const strength = typeof uniforms.u_strength === 'number' ? uniforms.u_strength : 70;
-          const blur = gaussianFragment(strength);
+          const safe = Number.isFinite(strength) ? Math.max(1, Math.min(100, strength)) : 70;
+          const rawSigma = Math.max(1, Math.round(safe * 0.24));
+          // Pyramid downsampling cuts 1080p local Gaussian blur taps by 16x-60x.
+          // Use a 2-step 1.0 -> 0.5 -> 0.25 downsample when scale=0.25 so every output
+          // texel cleanly box-averages the full 4x4 patch (no fine-line/text aliasing).
+          const scale = rawSigma >= 10 ? 0.25 : rawSigma >= 4 ? 0.5 : 1;
+          const blur = gaussianFragment(strength, scale);
+          if (scale === 0.25) {
+            return [
+              { frag: GAUSSIAN_COPY_FRAG },
+              { frag: GAUSSIAN_COPY_FRAG, scale: 0.5 },
+              { frag: blur, scale, uniforms: { u_direction: [1, 0] } },
+              { frag: blur, scale, uniforms: { u_direction: [0, 1] } },
+              { frag: GAUSSIAN_REGION_FRAG, inputFrom: 0, samplers: { u_blurred: 3 }, uniforms },
+            ];
+          }
           return [
             { frag: GAUSSIAN_COPY_FRAG },
-            { frag: blur, uniforms: { u_direction: [1, 0] } },
-            { frag: blur, uniforms: { u_direction: [0, 1] } },
+            { frag: blur, scale, uniforms: { u_direction: [1, 0] } },
+            { frag: blur, scale, uniforms: { u_direction: [0, 1] } },
             { frag: GAUSSIAN_REGION_FRAG, inputFrom: 0, samplers: { u_blurred: 2 }, uniforms },
           ];
         },
@@ -177,19 +194,26 @@ export function buildFxPasses(
       def.passes?.map((frag) => ({ frag, uniforms })) ??
       [{ frag: def.frag, uniforms, lut3d }];
 
-    if (def.id === 'builtin:fx-local-gaussian-blur' && local.length === 4 && local[1] && local[3]) {
-      const blurFrag = local[1].frag;
-      if (sharedLocalGaussianBlur && sharedLocalGaussianBlur.blurFrag === blurFrag) {
-        out.push({
-          ...local[3],
-          inputFrom: undefined,
-          samplers: { u_blurred: sharedLocalGaussianBlur.blurredPassIndex },
-        });
+    if (def.id === 'builtin:fx-local-gaussian-blur' && (local.length === 4 || local.length === 5)) {
+      const blurIdx = local.length === 5 ? 2 : 1;
+      const blurredIdx = local.length === 5 ? 3 : 2;
+      const regionIdx = local.length === 5 ? 4 : 3;
+      const blurPass = local[blurIdx];
+      const regionPass = local[regionIdx];
+      if (blurPass && regionPass) {
+        const blurFrag = blurPass.frag;
+        if (sharedLocalGaussianBlur && sharedLocalGaussianBlur.blurFrag === blurFrag) {
+          out.push({
+            ...regionPass,
+            inputFrom: undefined,
+            samplers: { u_blurred: sharedLocalGaussianBlur.blurredPassIndex },
+          });
+          continue;
+        }
+        const offset = appendRebasedPasses(out, local);
+        sharedLocalGaussianBlur = { blurFrag, blurredPassIndex: offset + blurredIdx };
         continue;
       }
-      const offset = appendRebasedPasses(out, local);
-      sharedLocalGaussianBlur = { blurFrag, blurredPassIndex: offset + 2 };
-      continue;
     }
     sharedLocalGaussianBlur = null;
     appendRebasedPasses(out, local);

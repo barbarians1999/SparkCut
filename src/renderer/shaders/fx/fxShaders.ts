@@ -30,10 +30,12 @@ void main() {
   fragColor = mix(texture(u_input, v_texCoord), texture(u_blurred, v_texCoord), mask);
 }`;
 
-export function gaussianKernel(strength: number) {
+export function gaussianKernel(strength: number, scale = 1) {
   const safe = Number.isFinite(strength) ? Math.max(1, Math.min(100, strength)) : 70;
-  const sigma = Math.max(1, Math.round(safe * 0.24));
-  const radius = sigma * 3;
+  const safeScale = Number.isFinite(scale) && scale > 0 && scale < 1 ? scale : 1;
+  const rawSigma = Math.max(1, Math.round(safe * 0.24));
+  const sigma = safeScale < 1 ? Math.max(1, rawSigma * safeScale) : rawSigma;
+  const radius = Math.max(1, Math.ceil(sigma * 3));
   const weights = Array.from({ length: radius + 1 }, (_, index) =>
     Math.exp(-(index ** 2) / (2 * sigma ** 2)),
   );
@@ -49,8 +51,8 @@ export function gaussianKernel(strength: number) {
   return { sigma, radius, weights: normalized, center: normalized[0]!, pairs };
 }
 
-export function gaussianFragment(strength: number): string {
-  const kernel = gaussianKernel(strength);
+export function gaussianFragment(strength: number, scale = 1): string {
+  const kernel = gaussianKernel(strength, scale);
   const num = (value: number) => value.toFixed(10);
   return `#version 300 es
 precision highp float;

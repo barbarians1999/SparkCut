@@ -31,6 +31,7 @@ import {
   MARKER_HEX,
   computeTimelineBlockWidthPx,
   computeTimelineRulerStepSec,
+  findAdjacentSeamPairs,
   formatFramesTimecode,
   formatTimelineRulerTime,
   formatVolumeDbText,
@@ -85,6 +86,7 @@ export interface DragPreviewState {
   primaryId: string;
   linkedMainId?: string;
   linkedFollowerIds?: string[];
+  rollingSeamKey?: string;
 }
 
 export interface ForbiddenDropState {
@@ -151,6 +153,11 @@ interface VirtualizedTrackLaneProps {
     e: ReactMouseEvent<HTMLDivElement>,
     item: TimelineItem,
     mode: 'move' | 'trim-left' | 'trim-right',
+  ) => void;
+  onSeamRollMouseDown: (
+    e: ReactMouseEvent<HTMLDivElement>,
+    leftItem: TimelineItem,
+    rightItem: TimelineItem,
   ) => void;
   onFadeDotMouseDown: (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem, side: 'in' | 'out') => void;
   onVolumeLineMouseDown: (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem, rowHeight: number) => void;
@@ -224,6 +231,7 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
   onSetAltDropClipId,
   onDropAssetOnTrack,
   onClipMouseDown,
+  onSeamRollMouseDown,
   onFadeDotMouseDown,
   onVolumeLineMouseDown,
   onClipContextMenu,
@@ -294,6 +302,15 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
     }
     return { starts, ends };
   }, [dragPreview, visibleEntries]);
+
+  const adjacentSeams = useMemo(() => {
+    if (isCaptionTrack || disabled || isLocked || activeTool !== 'select') return [];
+    const activeSeamKey = dragPreview?.rollingSeamKey;
+    return findAdjacentSeamPairs(visibleEntries, 1).filter((seam) => {
+      if (activeSeamKey && seam.key === activeSeamKey) return true;
+      return seam.left.dur * pxPerFrame >= 12 && seam.right.dur * pxPerFrame >= 12;
+    });
+  }, [activeTool, disabled, dragPreview?.rollingSeamKey, isCaptionTrack, isLocked, pxPerFrame, visibleEntries]);
 
   const hasNeighborAt = (
     map: Map<number, EndpointMarker> | undefined,
@@ -553,6 +570,33 @@ const VirtualizedTrackLane = memo(function VirtualizedTrackLane({
         );
       })}
 
+      {/* Hover-Activated Seam Rolling-Edit Handles */}
+      {adjacentSeams.map((seam) => {
+        const cutPx = seam.cutFrame * pxPerFrame;
+        const isRollingThisSeam = dragPreview?.rollingSeamKey === seam.key;
+        return (
+          <div
+            key={seam.key}
+            className={`zrjd-clip-seam-handle${isRollingThisSeam ? ' is-active' : ''}`}
+            data-seam-handle="true"
+            data-seam-left-id={seam.left.id}
+            data-seam-right-id={seam.right.id}
+            style={{ left: `${cutPx}px` }}
+            title={tt('拖动同时调整相邻两条片段接缝', 'Drag to roll edit seam between adjacent clips')}
+            onMouseDown={(e) => onSeamRollMouseDown(e, seam.left.item, seam.right.item)}
+          >
+            <span className="zrjd-clip-seam-bar" aria-hidden="true" />
+            <span className="zrjd-clip-seam-pill" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                <path d="M4.2 3L1.5 6L4.2 9V3Z" fill="currentColor" />
+                <rect x="5.4" y="2.2" width="1.2" height="7.6" rx="0.6" fill="currentColor" />
+                <path d="M7.8 3L10.5 6L7.8 9V3Z" fill="currentColor" />
+              </svg>
+            </span>
+          </div>
+        );
+      })}
+
       {/* Virtualized Transition Pills */}
       {trackTransitions.map((tr) => {
         const incoming = timeline.items[tr.incomingItemId];
@@ -636,6 +680,11 @@ export interface ViewportTrackCanvasProps {
     e: ReactMouseEvent<HTMLDivElement>,
     item: TimelineItem,
     mode: 'move' | 'trim-left' | 'trim-right',
+  ) => void;
+  onSeamRollMouseDown: (
+    e: ReactMouseEvent<HTMLDivElement>,
+    leftItem: TimelineItem,
+    rightItem: TimelineItem,
   ) => void;
   onFadeDotMouseDown: (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem, side: 'in' | 'out') => void;
   onVolumeLineMouseDown: (e: ReactMouseEvent<HTMLDivElement>, item: TimelineItem, rowHeight: number) => void;
@@ -909,7 +958,7 @@ const ClipNode = memo(function ClipNode({
             style={{
               position: 'relative',
               zIndex: 1,
-              ...(isNarrowClip ? { width: 2 } : {}),
+              ...(isNarrowClip ? { width: 2 } : isCompactClip ? { width: 4 } : {}),
             }}
             onMouseDown={(e) => onClipMouseDown(e, item, 'trim-left')}
           />
@@ -1001,7 +1050,7 @@ const ClipNode = memo(function ClipNode({
             style={{
               position: 'relative',
               zIndex: 1,
-              ...(isNarrowClip ? { width: 2 } : {}),
+              ...(isNarrowClip ? { width: 2 } : isCompactClip ? { width: 4 } : {}),
             }}
             onMouseDown={(e) => onClipMouseDown(e, item, 'trim-right')}
           />
@@ -1061,6 +1110,7 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
   onSetAltDropClipId,
   onDropAssetOnTrack,
   onClipMouseDown,
+  onSeamRollMouseDown,
   onFadeDotMouseDown,
   onVolumeLineMouseDown,
   onClipContextMenu,
@@ -1276,6 +1326,7 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
               onSetAltDropClipId={onSetAltDropClipId}
               onDropAssetOnTrack={onDropAssetOnTrack}
               onClipMouseDown={onClipMouseDown}
+              onSeamRollMouseDown={onSeamRollMouseDown}
               onFadeDotMouseDown={onFadeDotMouseDown}
               onVolumeLineMouseDown={onVolumeLineMouseDown}
               onClipContextMenu={onClipContextMenu}

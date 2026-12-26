@@ -503,6 +503,30 @@ uniform float u_chromaticAberration;
 uniform float u_contrastLoss;
 in vec2 v_texCoord;
 out vec4 fragColor;
+vec3 sampleRackBokeh(
+  sampler2D tex,
+  vec2 baseUv,
+  float radius,
+  float aspect,
+  vec2 caR,
+  vec2 caB
+) {
+  vec3 col = vec3(0.0);
+  float tot = 0.0;
+  for (int i = 0; i < 24; i++) {
+    float r = sqrt((float(i) + 0.5) / 24.0);
+    float theta = float(i) * 2.39996323;
+    vec2 offset = vec2(cos(theta), sin(theta)) * r * radius;
+    offset.y *= aspect;
+    vec2 uvR = clamp(baseUv + offset + caR, 0.0, 1.0);
+    vec2 uvG = clamp(baseUv + offset, 0.0, 1.0);
+    vec2 uvB = clamp(baseUv + offset + caB, 0.0, 1.0);
+    float weight = 1.0 + r * r * 0.5;
+    col += vec3(texture(tex, uvR).r, texture(tex, uvG).g, texture(tex, uvB).b) * weight;
+    tot += weight;
+  }
+  return col / tot;
+}
 void main() {
   float p = u_progress;
   float peak = 0.45;
@@ -512,26 +536,28 @@ void main() {
   float maxRadius = u_blurStrength * 0.08;
   float radius = blurAmt * maxRadius;
   vec2 dir = v_texCoord - 0.5;
-  vec2 caR = dir * u_chromaticAberration * 0.05 * blurAmt;
-  vec2 caB = -dir * u_chromaticAberration * 0.05 * blurAmt;
-  vec3 col = vec3(0.0);
-  float tot = 0.0;
-  for (int i = 0; i < 48; i++) {
-    float r = sqrt(float(i) + 0.5) / 6.928203;
-    float theta = float(i) * 2.39996323;
-    vec2 offset = vec2(cos(theta), sin(theta)) * r * radius;
-    offset.y *= u_aspect;
-    vec2 uvR = clamp(v_texCoord + offset + caR, 0.0, 1.0);
-    vec2 uvG = clamp(v_texCoord + offset, 0.0, 1.0);
-    vec2 uvB = clamp(v_texCoord + offset + caB, 0.0, 1.0);
-    float valR = mixV <= 0.0 ? texture(u_outgoing, uvR).r : mixV >= 1.0 ? texture(u_incoming, uvR).r : mix(texture(u_outgoing, uvR).r, texture(u_incoming, uvR).r, mixV);
-    float valG = mixV <= 0.0 ? texture(u_outgoing, uvG).g : mixV >= 1.0 ? texture(u_incoming, uvG).g : mix(texture(u_outgoing, uvG).g, texture(u_incoming, uvG).g, mixV);
-    float valB = mixV <= 0.0 ? texture(u_outgoing, uvB).b : mixV >= 1.0 ? texture(u_incoming, uvB).b : mix(texture(u_outgoing, uvB).b, texture(u_incoming, uvB).b, mixV);
-    float weight = 1.0 + r * r * 0.5;
-    col += vec3(valR, valG, valB) * weight;
-    tot += weight;
+  vec3 col;
+  if (radius <= 0.0005) {
+    col = mixV <= 0.0001
+      ? texture(u_outgoing, v_texCoord).rgb
+      : mixV >= 0.9999
+        ? texture(u_incoming, v_texCoord).rgb
+        : mix(texture(u_outgoing, v_texCoord).rgb, texture(u_incoming, v_texCoord).rgb, mixV);
+  } else {
+    vec2 caR = dir * u_chromaticAberration * 0.05 * blurAmt;
+    vec2 caB = -dir * u_chromaticAberration * 0.05 * blurAmt;
+    if (mixV <= 0.0001) {
+      col = sampleRackBokeh(u_outgoing, v_texCoord, radius, u_aspect, caR, caB);
+    } else if (mixV >= 0.9999) {
+      col = sampleRackBokeh(u_incoming, v_texCoord, radius, u_aspect, caR, caB);
+    } else {
+      col = mix(
+        sampleRackBokeh(u_outgoing, v_texCoord, radius, u_aspect, caR, caB),
+        sampleRackBokeh(u_incoming, v_texCoord, radius, u_aspect, caR, caB),
+        mixV
+      );
+    }
   }
-  col /= tot;
   vec3 veilingColor = vec3(0.5, 0.48, 0.45);
   col = mix(col, veilingColor, u_contrastLoss * blurAmt * 0.6);
   vec2 physDir = vec2(dir.x, dir.y * u_aspect);
@@ -539,7 +565,11 @@ void main() {
   float vignette = 1.0 - (dist * dist) * 1.5 * blurAmt;
   col *= clamp(vignette, 0.0, 1.0);
   col *= 1.0 + blurAmt * 0.2;
-  float sourceAlpha = mix(texture(u_outgoing, v_texCoord).a, texture(u_incoming, v_texCoord).a, mixV);
+  float sourceAlpha = mixV <= 0.0001
+    ? texture(u_outgoing, v_texCoord).a
+    : mixV >= 0.9999
+      ? texture(u_incoming, v_texCoord).a
+      : mix(texture(u_outgoing, v_texCoord).a, texture(u_incoming, v_texCoord).a, mixV);
   fragColor = vec4(clamp(col, 0.0, 1.0), sourceAlpha);
 }`;
 

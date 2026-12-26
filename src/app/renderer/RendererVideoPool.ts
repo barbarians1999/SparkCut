@@ -49,6 +49,7 @@ export class RendererVideoPool implements VideoDecodePool {
   private baseUrl: string;
   private token: string;
   private qualityMode: PreviewQualityTier;
+  private readonly maxVideoCacheBytes: number;
   private readonly staticCache = new Map<string, CacheEntry>();
   private staticCacheBytes = 0;
   private readonly videoCache = new Map<string, CacheEntry>();
@@ -64,11 +65,13 @@ export class RendererVideoPool implements VideoDecodePool {
     baseUrl: string,
     token: string,
     qualityMode: PreviewQualityTier = 'smooth',
+    maxVideoCacheBytes: number = MAX_VIDEO_CACHE_BYTES,
   ) {
     this.mode = mode;
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.token = token;
     this.qualityMode = mode === 'export' ? 'original' : qualityMode;
+    this.maxVideoCacheBytes = Math.max(8 * 1024 * 1024, maxVideoCacheBytes);
   }
 
   updateEndpoint(baseUrl: string, token: string): void {
@@ -139,13 +142,13 @@ export class RendererVideoPool implements VideoDecodePool {
 
   private putVideoCached(key: string, assetId: string, surface: DecodedFrameSurface): void {
     const bytes = surface.data.byteLength;
-    if (bytes > MAX_VIDEO_CACHE_BYTES) return;
+    if (bytes > this.maxVideoCacheBytes) return;
     const prev = this.videoCache.get(key);
     if (prev) {
       this.videoCache.delete(key);
       this.videoCacheBytes -= prev.bytes;
     }
-    while (this.videoCacheBytes + bytes > MAX_VIDEO_CACHE_BYTES && this.videoCache.size > 0) {
+    while (this.videoCacheBytes + bytes > this.maxVideoCacheBytes && this.videoCache.size > 0) {
       const oldestKey = this.videoCache.keys().next().value;
       if (oldestKey === undefined) break;
       const oldest = this.videoCache.get(oldestKey)!;
@@ -200,7 +203,7 @@ export class RendererVideoPool implements VideoDecodePool {
       staticCacheBytes: this.staticCacheBytes,
       videoCachedFrames: this.videoCache.size,
       videoCacheBytes: this.videoCacheBytes,
-      maxVideoCacheBytes: MAX_VIDEO_CACHE_BYTES,
+      maxVideoCacheBytes: this.maxVideoCacheBytes,
       inFlightCount: this.inFlight.size,
     };
   }
@@ -295,7 +298,9 @@ export class RendererVideoPool implements VideoDecodePool {
       throw new Error('RendererVideoPool has been disposed');
     }
     if (opts?.signal?.aborted) {
-      throw new Error('decode-frame aborted');
+      const abortErr = new Error('decode-frame aborted');
+      abortErr.name = 'AbortError';
+      throw abortErr;
     }
     const isStatic = this.isStaticImage(srcPath);
     const effectiveQuality: PreviewQualityTier =

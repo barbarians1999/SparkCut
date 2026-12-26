@@ -201,6 +201,7 @@ async function testSpeedAwarePrefetchController(): Promise<void> {
       maxConcurrent: 2,
       pausedSettleDelayMs: 0,
       playbackLookaheadFrames: 3,
+      cutBoundaryLookaheadSec: 0.5,
     });
     ctrl.onPlaybackFrameRendered(doc, 'main', 15, 2);
     await delay(10);
@@ -225,6 +226,7 @@ async function testSpeedAwarePrefetchController(): Promise<void> {
       maxConcurrent: 2,
       pausedSettleDelayMs: 0,
       playbackLookaheadFrames: 3,
+      cutBoundaryLookaheadSec: 0.5,
     });
     ctrl.onPlaybackFrameRendered(doc, 'main', 40, -4);
     await delay(15);
