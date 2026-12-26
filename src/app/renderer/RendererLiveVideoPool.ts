@@ -287,6 +287,31 @@ export class RendererLiveVideoPool {
       this.destroyEntry(existing);
     }
 
+    // Reuse an inactive warm decoder for the exact same URL (e.g. clicking across blade-split
+    // clips of the same source MP4) instead of paying a ~350ms D3D11 cold decoder init.
+    let donor: LiveVideoEntry | null = null;
+    for (const candidate of this.entries.values()) {
+      if (candidate.slotKey === slotKey || this.activeSlotKeys.has(candidate.slotKey)) continue;
+      if (candidate.srcPath !== srcPath || candidate.url !== url || candidate.failed) continue;
+      if (candidate.el.readyState < 1) continue;
+      if (
+        !donor ||
+        (candidate.ready && !donor.ready) ||
+        (candidate.ready === donor.ready && candidate.lastUsedAt > donor.lastUsedAt)
+      ) {
+        donor = candidate;
+      }
+    }
+    if (donor) {
+      this.entries.delete(donor.slotKey);
+      donor.slotKey = slotKey;
+      donor.assetId = assetId;
+      donor.lastUsedAt = performance.now();
+      donor.effectiveRate = Math.max(0.05, Math.min(16, clipPlaybackRate));
+      this.entries.set(slotKey, donor);
+      return donor;
+    }
+
     this.evictIfNeeded(slotKey);
 
     const el = document.createElement('video');
@@ -322,7 +347,7 @@ export class RendererLiveVideoPool {
     };
 
     const onMetadata = () => {
-      if (this.disposed || entry.failed || this.entries.get(slotKey) !== entry) return;
+      if (this.disposed || entry.failed || this.entries.get(entry.slotKey) !== entry) return;
       if (entry.pendingSeekSec !== null) {
         const target = entry.pendingSeekSec;
         entry.pendingSeekSec = null;
@@ -333,10 +358,10 @@ export class RendererLiveVideoPool {
       }
     };
     const onReady = () => {
-      if (this.disposed || entry.failed || this.entries.get(slotKey) !== entry) return;
+      if (this.disposed || entry.failed || this.entries.get(entry.slotKey) !== entry) return;
       if (el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0) {
         entry.ready = true;
-        if (this.clockRunning && this.speed > 0 && this.activeSlotKeys.has(slotKey) && !entry.heldFrozen && el.paused) {
+        if (this.clockRunning && this.speed > 0 && this.activeSlotKeys.has(entry.slotKey) && !entry.heldFrozen && el.paused) {
           const rate = Math.max(0.1, Math.min(16, entry.effectiveRate * this.speed));
           try {
             el.playbackRate = rate;
@@ -350,11 +375,11 @@ export class RendererLiveVideoPool {
       }
     };
     const onError = () => {
-      if (this.disposed || this.entries.get(slotKey) !== entry) return;
+      if (this.disposed || this.entries.get(entry.slotKey) !== entry) return;
       entry.failed = true;
       entry.ready = false;
       this.failedSrcs.set(srcPath, Date.now());
-      this.entries.delete(slotKey);
+      this.entries.delete(entry.slotKey);
       this.destroyEntry(entry);
     };
 
@@ -420,12 +445,23 @@ export class RendererLiveVideoPool {
     if (this.clockRunning && this.activeSlotKeys.has(slotKey) && !entry.el.paused) {
       return;
     }
-    const targetSec = Math.max(0, sourceFrame / Math.max(1, fps));
+    const safeFps = Math.max(1, fps);
+    const frameDur = 1 / safeFps;
+    const targetSec = this.playing
+      ? Math.max(0, sourceFrame / safeFps)
+      : Math.max(0, (Math.max(0, sourceFrame) + 0.25) * frameDur);
     entry.lastTargetSec = targetSec;
     if (entry.el.readyState >= 1) {
       entry.pendingSeekSec = null;
       const clamped = this.clampSeekTime(entry.el, targetSec);
       const drift = Math.abs(entry.el.currentTime - clamped);
+      if (
+        !this.playing &&
+        this.activeSlotKeys.has(slotKey) &&
+        (entry.el.seeking || drift <= Math.max(frameDur, 0.04))
+      ) {
+        return;
+      }
       if (drift > 0.15) {
         this.safeSeek(entry, clamped);
       }
@@ -434,6 +470,151 @@ export class RendererLiveVideoPool {
     } else {
       entry.pendingSeekSec = null;
     }
+  }
+
+  /**
+   * Returns true if this file path is eligible for Chromium's native GPU `<video>` decoder
+   * regardless of whether playback is currently active (enables paused click/scrub fast seek).
+   */
+  canServeLivePath(srcPath: string): boolean {
+    return this.isSupported && isLiveVideoPath(srcPath) && !this.isSrcFailed(srcPath);
+  }
+
+  /**
+   * Seek Chromium's native GPU `<video>` decoder directly while paused or scrubbing so
+   * single-clicks inside warm/split clips resolve in ~15-55ms instead of cold FFmpeg spawns.
+   * Returns null on timeout/error/unsupported codec so callers fall back cleanly.
+   */
+  async acquirePausedSurface(
+    slotKey: string,
+    assetId: string,
+    srcPath: string,
+    sourceFrame: number,
+    fps: number,
+    clipPlaybackRate = 1,
+    timeoutMs = 450,
+    signal?: AbortSignal,
+  ): Promise<RgbaSurface | null> {
+    if (signal?.aborted) throw makeAbortError();
+    if (!this.canServeLivePath(srcPath) || this.playing) return null;
+    const entry = this.ensureEntry(slotKey, assetId, srcPath, clipPlaybackRate);
+    if (!entry) return null;
+
+    const el = entry.el;
+    if (!el.paused) {
+      try {
+        el.pause();
+      } catch {
+        // ignore
+      }
+    }
+
+    const safeFps = Math.max(1, fps);
+    const frameDur = 1 / safeFps;
+    const targetSec = Math.max(0, (Math.max(0, sourceFrame) + 0.25) * frameDur);
+    entry.lastTargetSec = targetSec;
+    entry.lastSourceFrame = sourceFrame;
+    entry.lastSourceFrameChangedAtMs = 0;
+    entry.heldFrozen = false;
+    entry.lastUsedAt = performance.now();
+    this.activeSlotKeys.add(slotKey);
+
+    const exactTol = Math.max(frameDur * 0.75, 0.02);
+    const acceptTol = Math.max(frameDur * 1.6, 0.06);
+    const isAtTarget = (tol: number) => {
+      if (el.readyState < 2 || el.videoWidth <= 0 || el.videoHeight <= 0 || el.seeking) {
+        return false;
+      }
+      if (entry.pendingSeekSec !== null) return false;
+      const clamped = this.clampSeekTime(el, targetSec);
+      return Math.abs(el.currentTime - clamped) <= tol;
+    };
+
+    if (isAtTarget(exactTol)) {
+      entry.ready = true;
+      return makeLazyVideoSurface(el, el.videoWidth, el.videoHeight);
+    }
+
+    let correctedOnce = false;
+    if (el.readyState >= 1) {
+      entry.pendingSeekSec = null;
+      const clamped = this.clampSeekTime(el, targetSec);
+      if (Math.abs(el.currentTime - clamped) > exactTol) {
+        this.safeSeek(entry, clamped, true);
+      }
+    } else {
+      entry.pendingSeekSec = targetSec;
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const done = (aborted = false) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        el.removeEventListener('loadedmetadata', onCheck);
+        el.removeEventListener('loadeddata', onCheck);
+        el.removeEventListener('canplay', onCheck);
+        el.removeEventListener('seeked', onCheck);
+        el.removeEventListener('error', onErr);
+        signal?.removeEventListener('abort', onAbort);
+        if (aborted) reject(makeAbortError());
+        else resolve();
+      };
+      const onCheck = () => {
+        if (this.disposed || entry.failed || this.entries.get(entry.slotKey) !== entry) {
+          done();
+          return;
+        }
+        if (el.readyState >= 1 && !el.seeking) {
+          const clamped = this.clampSeekTime(el, targetSec);
+          if (Math.abs(el.currentTime - clamped) > exactTol) {
+            if (!correctedOnce && entry.pendingSeekSec === null) {
+              correctedOnce = true;
+              this.safeSeek(entry, clamped, true);
+            }
+            if (Math.abs(el.currentTime - clamped) > acceptTol) {
+              return;
+            }
+          }
+        }
+        if (
+          el.readyState >= 2 &&
+          el.videoWidth > 0 &&
+          el.videoHeight > 0 &&
+          !el.seeking &&
+          entry.pendingSeekSec === null &&
+          Math.abs(el.currentTime - this.clampSeekTime(el, targetSec)) <= acceptTol
+        ) {
+          done();
+        }
+      };
+      const onErr = () => done();
+      const onAbort = () => done(true);
+      const timer = setTimeout(() => done(), Math.max(32, timeoutMs));
+      el.addEventListener('loadedmetadata', onCheck);
+      el.addEventListener('loadeddata', onCheck);
+      el.addEventListener('canplay', onCheck);
+      el.addEventListener('seeked', onCheck);
+      el.addEventListener('error', onErr);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      onCheck();
+    });
+
+    if (signal?.aborted) throw makeAbortError();
+    if (this.disposed || entry.failed || this.entries.get(entry.slotKey) !== entry) return null;
+    if (el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0 && !el.seeking) {
+      entry.ready = true;
+      if (!el.paused) {
+        try {
+          el.pause();
+        } catch {
+          // ignore
+        }
+      }
+      return makeLazyVideoSurface(el, el.videoWidth, el.videoHeight);
+    }
+    return null;
   }
 
   /**

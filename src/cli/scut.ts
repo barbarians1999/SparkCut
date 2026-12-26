@@ -195,7 +195,7 @@ function readPackageVersion(): string {
       }
     }
   }
-  return '0.3.4';
+  return '0.3.5';
 }
 
 function printOutput(data: unknown, humanText: string | null, asJson: boolean): void {

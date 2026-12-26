@@ -992,7 +992,7 @@ export const InspectorPanel = memo(function InspectorPanel({
                   tt('描边粗细', 'Stroke Width'),
                   capStrokeWidth,
                   0,
-                  16,
+                  24,
                   0.5,
                   (v) => commitCaptionStyle({ strokeWidth: v }),
                   { defaultValue: baseCapStyle.strokeWidth ?? 0 },
@@ -1591,6 +1591,11 @@ export const InspectorPanel = memo(function InspectorPanel({
     Boolean(props.archivalCard) ||
     Boolean(props.layerShadowEnabled) ||
     Boolean(props.layerOutlineEnabled) ||
+    (props.layerOutlineStyle !== undefined && props.layerOutlineStyle !== 'solid') ||
+    (props.layerOutlineWidth !== undefined && Number(props.layerOutlineWidth) !== 8) ||
+    (props.layerOutlineOpacity !== undefined && Number(props.layerOutlineOpacity) !== 100) ||
+    (typeof props.layerOutlineColor === 'string' &&
+      props.layerOutlineColor.trim().toLowerCase() !== '#f8f5ee') ||
     Number(props.edgeFade ?? 0) > 0;
 
   const hasFiltersChange =

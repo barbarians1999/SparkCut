@@ -1723,7 +1723,7 @@ export function resolveVectorShape(props: Record<string, unknown> = {}): Resolve
     strokeWidth:
       rawKind === 'rect'
         ? num(props.strokeWidth, Number(d.strokeWidth ?? 3), 0, 30)
-        : num(props.strokeWidth, Number(d.strokeWidth ?? 2), 1, 20),
+        : num(props.strokeWidth, Number(d.strokeWidth ?? 2), 1, 30),
     dashPattern,
     opacity: num(props.opacity, Number(d.opacity ?? 100), 0, 100),
     cornerRadius: num(props.cornerRadius, Number(d.cornerRadius ?? 0), 0, 80),

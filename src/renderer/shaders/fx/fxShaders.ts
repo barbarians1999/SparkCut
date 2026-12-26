@@ -1075,6 +1075,7 @@ export const EDGE_GLOW_FRAG = `#version 300 es
 precision highp float;
 uniform sampler2D u_input;
 uniform float u_strength;
+uniform float u_width;
 uniform float u_threshold;
 uniform vec3 u_color;
 uniform vec2 u_resolution;
@@ -1088,7 +1089,7 @@ void main() {
     return;
   }
   vec3 baseRgb = base.rgb / base.a;
-  vec2 px = 1.0 / max(u_resolution, vec2(1.0));
+  vec2 px = max(u_width, 0.5) / max(u_resolution, vec2(1.0));
   vec4 txp = texture(u_input, v_texCoord + vec2(px.x, 0.0));
   vec4 txn = texture(u_input, v_texCoord - vec2(px.x, 0.0));
   vec4 typ = texture(u_input, v_texCoord + vec2(0.0, px.y));

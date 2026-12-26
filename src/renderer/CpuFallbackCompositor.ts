@@ -40,6 +40,10 @@ import {
   isIdentityPixelMatrix,
 } from './transform25d';
 
+function isAbortError(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError');
+}
+
 export class CpuFallbackCompositor implements UnifiedCompositor {
   private readonly fallbackReason: string;
   private canvas2d: CanvasRenderingContext2D | null = null;
@@ -93,7 +97,8 @@ export class CpuFallbackCompositor implements UnifiedCompositor {
           layer.sourceFrame ?? 0,
           fps,
         );
-      } catch {
+      } catch (err) {
+        if (isAbortError(err)) throw err;
         return await textures.getLayerSurface(layer, width, height);
       }
     }

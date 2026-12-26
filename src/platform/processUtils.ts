@@ -125,7 +125,7 @@ export function readPackageVersion(startDir?: string): string {
       }
     }
   }
-  return '0.3.4';
+  return '0.3.5';
 }
 
 export function isOrphanTempFilename(name: string): boolean {

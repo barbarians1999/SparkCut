@@ -29,8 +29,59 @@ interface CacheEntry {
 
 interface InFlightEntry {
   promise: Promise<DecodedFrameSurface>;
-  controller?: AbortController;
-  pinnedByRender: boolean;
+  controller: AbortController;
+  pinnedUnconditional: boolean;
+  signals: Set<AbortSignal>;
+}
+
+function makePoolAbortError(msg = 'decode-frame aborted'): Error {
+  const err = new Error(msg);
+  err.name = 'AbortError';
+  return err;
+}
+
+function awaitWithCallerSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(makePoolAbortError());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(makePoolAbortError());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+function attachSignalToEntry(entry: InFlightEntry, signal?: AbortSignal): () => void {
+  if (!signal) {
+    entry.pinnedUnconditional = true;
+    return () => {};
+  }
+  entry.signals.add(signal);
+  const checkAbort = () => {
+    if (entry.pinnedUnconditional || entry.controller.signal.aborted) return;
+    for (const s of entry.signals) {
+      if (!s.aborted) return;
+    }
+    entry.controller.abort();
+  };
+  if (signal.aborted) {
+    checkAbort();
+    return () => {};
+  }
+  signal.addEventListener('abort', checkAbort, { once: true });
+  return () => {
+    signal.removeEventListener('abort', checkAbort);
+  };
 }
 
 export interface RendererVideoPoolCacheStats {
@@ -237,7 +288,7 @@ export class RendererVideoPool implements VideoDecodePool {
       return Promise.resolve();
     }
     const existing = this.inFlight.get(cacheKey);
-    if (existing && !existing.controller?.signal.aborted) {
+    if (existing && !existing.controller.signal.aborted) {
       return existing.promise.then(
         () => undefined,
         () => undefined,
@@ -292,15 +343,13 @@ export class RendererVideoPool implements VideoDecodePool {
     fps: number,
     preferredFormat: 'rgba' | 'nv12',
     opts?: DecodeFrameRequestOptions,
-    isPrefetch = false,
+    _isPrefetch = false,
   ): Promise<DecodedFrameSurface> {
     if (this.disposed) {
       throw new Error('RendererVideoPool has been disposed');
     }
     if (opts?.signal?.aborted) {
-      const abortErr = new Error('decode-frame aborted');
-      abortErr.name = 'AbortError';
-      throw abortErr;
+      throw makePoolAbortError();
     }
     const isStatic = this.isStaticImage(srcPath);
     const effectiveQuality: PreviewQualityTier =
@@ -324,33 +373,21 @@ export class RendererVideoPool implements VideoDecodePool {
     }
 
     const existing = this.inFlight.get(cacheKey);
-    if (existing && !existing.controller?.signal.aborted) {
-      if (!isPrefetch && !opts?.signal) {
-        existing.pinnedByRender = true;
-      }
-      return existing.promise;
+    if (existing && !existing.controller.signal.aborted) {
+      const detach = attachSignalToEntry(existing, opts?.signal);
+      return awaitWithCallerSignal(existing.promise, opts?.signal).finally(detach);
     }
 
     const genAtStart = this.getAssetGeneration(assetId);
-    const controller = opts?.signal ? new AbortController() : undefined;
+    const controller = new AbortController();
     const entry: InFlightEntry = {
       promise: null as unknown as Promise<DecodedFrameSurface>,
       controller,
-      pinnedByRender: !isPrefetch && !opts?.signal,
+      pinnedUnconditional: !opts?.signal,
+      signals: new Set<AbortSignal>(),
     };
 
-    const onCallerAbort = () => {
-      if (!entry.pinnedByRender) {
-        controller?.abort();
-      }
-    };
-    if (controller && opts?.signal) {
-      if (opts.signal.aborted) {
-        if (!entry.pinnedByRender) controller.abort();
-      } else {
-        opts.signal.addEventListener('abort', onCallerAbort, { once: true });
-      }
-    }
+    const detach = attachSignalToEntry(entry, opts?.signal);
 
     const promise = (async (): Promise<DecodedFrameSurface> => {
       const effectiveStride =
@@ -384,7 +421,7 @@ export class RendererVideoPool implements VideoDecodePool {
           quality: effectiveQuality,
           ...(effectiveStride > 1 ? { stride: effectiveStride } : {}),
         }),
-        ...(controller ? { signal: controller.signal } : {}),
+        signal: controller.signal,
       });
       if (!res.ok) {
         const txt = await res.text().catch(() => '');
@@ -440,7 +477,6 @@ export class RendererVideoPool implements VideoDecodePool {
       }
       return surface;
     })().finally(() => {
-      opts?.signal?.removeEventListener('abort', onCallerAbort);
       if (this.inFlight.get(cacheKey) === entry) {
         this.inFlight.delete(cacheKey);
       }
@@ -448,7 +484,7 @@ export class RendererVideoPool implements VideoDecodePool {
 
     entry.promise = promise;
     this.inFlight.set(cacheKey, entry);
-    return promise;
+    return awaitWithCallerSignal(promise, opts?.signal).finally(detach);
   }
 
   async releaseInactiveCursors(activeAssetIds: ReadonlySet<string>): Promise<void> {
@@ -486,8 +522,8 @@ export class RendererVideoPool implements VideoDecodePool {
   async dispose(): Promise<void> {
     this.disposed = true;
     for (const entry of this.inFlight.values()) {
-      if (!entry.pinnedByRender) {
-        entry.controller?.abort();
+      if (!entry.pinnedUnconditional) {
+        entry.controller.abort();
       }
     }
     this.staticCache.clear();

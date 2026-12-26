@@ -691,6 +691,10 @@
   border-radius: 3px;
   padding: 0 4px;
   font-size: 11px;
+  outline: none;
+}
+.zrjd-caption-inline-input:is(:focus, :focus-visible) {
+  outline: none;
 }
 .zrjd-marker-popover {
   width: 268px;
@@ -869,5 +873,10 @@ html[data-skin='prism'] .zrjd-slip-two-up-media {
 html[data-skin='prism'] .zrjd-caption-inline-input {
   border: none;
   border-radius: 6px;
-  box-shadow: 0 0 0 2px rgba(var(--cc-accent-rgb), 0.45);
+  box-shadow: 0 0 0 1.5px rgba(var(--cc-accent-rgb), 0.78);
+  outline: none;
+}
+html[data-skin='prism'] .zrjd-caption-inline-input:is(:focus, :focus-visible) {
+  box-shadow: 0 0 0 1.5px rgba(var(--cc-accent-rgb), 0.78);
+  outline: none;
 }

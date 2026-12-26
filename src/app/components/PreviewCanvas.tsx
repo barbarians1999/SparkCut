@@ -206,6 +206,7 @@ export interface LivePreviewVideoContext {
   livePool: RendererLiveVideoPool;
   byReqKey: Map<string, LiveClipLookupEntry[]>;
   signal?: AbortSignal;
+  allowPausedSeek?: boolean;
 }
 
 function isAbortErr(err: unknown): boolean {
@@ -280,6 +281,20 @@ export function wrapHitVideoPool(
         fps,
         slot.clipRate,
         600,
+        liveCtx.signal,
+      );
+    }
+    // Paused timeline click/scrub fast path: seek Chromium's warm GPU <video> decoder directly
+    // (~15-55ms) instead of falling back to a cold FFmpeg subprocess.
+    if (liveCtx.allowPausedSeek && liveCtx.livePool.canServeLivePath(srcPath)) {
+      return liveCtx.livePool.acquirePausedSurface(
+        slot.slotKey,
+        assetId,
+        srcPath,
+        frameIndex,
+        fps,
+        slot.clipRate,
+        450,
         liveCtx.signal,
       );
     }
@@ -1004,9 +1019,11 @@ export function PreviewCanvas({
         );
       },
       shouldPrefetchDecode: (target) => {
-        if (!isPlayingRef.current && shuttleSpeedRef.current === 0) return true;
         if (shuttleSpeedRef.current < 0) return true;
         const slotKey = makeLiveVideoSlotKey(target.itemId, target.assetId, target.srcPath);
+        if (!isPlayingRef.current && shuttleSpeedRef.current === 0) {
+          return !liveVideoPool.canServeLivePath(target.srcPath);
+        }
         return !liveVideoPool.isManagedByLivePool(slotKey, target.srcPath);
       },
     });
@@ -1119,6 +1136,29 @@ export function PreviewCanvas({
     }
   };
 
+  const preemptStaleRenderForTarget = (doc: ProjectDoc, tlId: string, targetFrame: number) => {
+    const active = activeRenderTargetRef.current;
+    if (!renderInFlightRef.current || !active) {
+      return;
+    }
+    const activeAlive = Boolean(
+      activeRenderAbortRef.current && !activeRenderAbortRef.current.signal.aborted,
+    );
+    if (
+      activeAlive &&
+      active.project === doc &&
+      active.timelineId === tlId &&
+      active.frame === targetFrame
+    ) {
+      return;
+    }
+    pendingRenderRef.current = { project: doc, timelineId: tlId, frame: targetFrame };
+    const ctrl = activeRenderAbortRef.current;
+    if (ctrl && !ctrl.signal.aborted) {
+      ctrl.abort();
+    }
+  };
+
   const resolveRenderWaiters = () => {
     const waiters = renderDoneWaitersRef.current;
     if (waiters.length === 0) return;
@@ -1190,7 +1230,14 @@ export function PreviewCanvas({
           const byReqKey = new Map<string, LiveClipLookupEntry[]>();
           collectLiveClipsFromPlan(plan, tl.items, doc, activeSlots, byReqKey);
           livePool.beginFrame(activeSlots);
-          liveCtx = { livePool, byReqKey, signal: renderAbort.signal };
+          const isReverseShuttle = shuttleSpeedRef.current < 0;
+          const allowPausedSeek = !isPlayingRef.current && shuttleSpeedRef.current === 0;
+          liveCtx = {
+            livePool,
+            byReqKey,
+            signal: renderAbort.signal,
+            allowPausedSeek: allowPausedSeek && !isReverseShuttle,
+          };
         }
         const hitVideoPool = wrapHitVideoPool(videoPool, assetSurfaceMapRef.current, liveCtx);
         const tel = await compositor.renderFrame(plan, hitTextures, hitVideoPool);
@@ -1295,8 +1342,26 @@ export function PreviewCanvas({
     const curShuttleSpeed = shuttleSpeedRef.current;
     const curIsPlaying = isPlayingRef.current;
     const curTimeline = liveTimelineRef.current;
-    abortActiveRender();
+    const targetDoc = liveProjectRef.current;
+    const targetTlId = curTimeline.id;
+    const targetSeekFrame = getEffectivePreviewFrame(curIsPlaying || curShuttleSpeed !== 0);
+    preemptStaleRenderForTarget(targetDoc, targetTlId, targetSeekFrame);
     prefetchControllerRef.current?.onSeek();
+    if (
+      compositorReadyRef.current &&
+      !smokeModeRef.current &&
+      !renderInFlightRef.current
+    ) {
+      const last = lastRenderedRef.current;
+      if (
+        !last ||
+        last.project !== targetDoc ||
+        last.timelineId !== targetTlId ||
+        last.frame !== targetSeekFrame
+      ) {
+        pumpRender(targetDoc, targetTlId, targetSeekFrame);
+      }
+    }
     if (curIsPlaying || curShuttleSpeed !== 0 || audioRef.current?.isShuttlePlaying()) {
       if (!seekEvent.audioSynced) {
         audioRef.current?.seek(seekEvent.frame / Math.max(1, curTimeline.fps));
@@ -1331,10 +1396,14 @@ export function PreviewCanvas({
       getEffectivePreviewFrame(isPlayingRef.current || shuttleSpeedRef.current !== 0);
     localPlayheadFrameRef.current = targetFrame;
     const active = activeRenderTargetRef.current;
+    const activeAlive = Boolean(
+      activeRenderAbortRef.current && !activeRenderAbortRef.current.signal.aborted,
+    );
     const pending = pendingRenderRef.current;
     const last = lastRenderedRef.current;
     if (
-      (active &&
+      (activeAlive &&
+        active &&
         active.project === liveProject &&
         active.timelineId === liveTimeline.id &&
         active.frame === targetFrame) ||
@@ -1382,10 +1451,13 @@ export function PreviewCanvas({
       const doc = liveProjectRef.current;
       const tlId = liveTimelineIdRef.current;
       const active = activeRenderTargetRef.current;
+      const activeAlive = Boolean(
+        activeRenderAbortRef.current && !activeRenderAbortRef.current.signal.aborted,
+      );
       const pending = pendingRenderRef.current;
       const last = lastRenderedRef.current;
       if (
-        (active && active.project === doc && active.timelineId === tlId && active.frame === nextFrame) ||
+        (activeAlive && active && active.project === doc && active.timelineId === tlId && active.frame === nextFrame) ||
         (pending && pending.project === doc && pending.timelineId === tlId && pending.frame === nextFrame) ||
         (!renderInFlightRef.current &&
           !pendingRenderRef.current &&
@@ -1394,6 +1466,10 @@ export function PreviewCanvas({
           last.timelineId === tlId &&
           last.frame === nextFrame)
       ) {
+        return;
+      }
+      if (!isPlayingRef.current && shuttleSpeedRef.current === 0 && renderInFlightRef.current) {
+        preemptStaleRenderForTarget(doc, tlId, nextFrame);
         return;
       }
       pumpRender(doc, tlId, nextFrame);
@@ -1467,13 +1543,26 @@ export function PreviewCanvas({
       return;
     }
     if (prev !== 0 && shuttleSpeed === 0 && !isPlaying) {
-      abortActiveRender();
+      const settleFrame = getLatestPlayheadFrame();
+      liveVideoPoolRef.current?.setPlaybackState(false, 0, false);
+      preemptStaleRenderForTarget(liveProjectRef.current, liveTimelineIdRef.current, settleFrame);
       prefetchControllerRef.current?.onPause();
       if (compositorReadyRef.current && !smokeMode) {
+        if (!renderInFlightRef.current) {
+          const last = lastRenderedRef.current;
+          if (
+            !last ||
+            last.project !== liveProjectRef.current ||
+            last.timelineId !== liveTimelineIdRef.current ||
+            last.frame !== settleFrame
+          ) {
+            pumpRender(liveProjectRef.current, liveTimelineIdRef.current, settleFrame);
+          }
+        }
         prefetchControllerRef.current?.onPausedFrame(
           liveProjectRef.current,
           liveTimelineIdRef.current,
-          getLatestPlayheadFrame(),
+          settleFrame,
         );
       }
     }
@@ -1485,15 +1574,27 @@ export function PreviewCanvas({
     if (!audio) return;
     if (!isPlaying) {
       if (shuttleSpeedRef.current === 0) {
-        abortActiveRender();
+        const settleFrame = getLatestPlayheadFrame();
         liveVideoPoolRef.current?.setPlaybackState(false, 0, false);
+        preemptStaleRenderForTarget(liveProjectRef.current, liveTimelineIdRef.current, settleFrame);
         prefetchControllerRef.current?.onPause();
         audio.pause();
         if (compositorReadyRef.current && !smokeMode) {
+          if (!renderInFlightRef.current) {
+            const last = lastRenderedRef.current;
+            if (
+              !last ||
+              last.project !== liveProjectRef.current ||
+              last.timelineId !== liveTimelineIdRef.current ||
+              last.frame !== settleFrame
+            ) {
+              pumpRender(liveProjectRef.current, liveTimelineIdRef.current, settleFrame);
+            }
+          }
           prefetchControllerRef.current?.onPausedFrame(
             liveProjectRef.current,
             liveTimelineIdRef.current,
-            getLatestPlayheadFrame(),
+            settleFrame,
           );
         }
       } else if (!audio.isShuttlePlaying()) {
@@ -1915,8 +2016,9 @@ export function PreviewCanvas({
   const handlePauseForScrub = useCallback(() => {
     isPlayingRef.current = false;
     shuttleSpeedRef.current = 0;
-    abortActiveRender();
+    const settleFrame = getLatestPlayheadFrame();
     liveVideoPoolRef.current?.setPlaybackState(false, 0, false);
+    preemptStaleRenderForTarget(liveProjectRef.current, liveTimelineIdRef.current, settleFrame);
     audioRef.current?.pause();
     onPlayingChange(false);
   }, [onPlayingChange]);

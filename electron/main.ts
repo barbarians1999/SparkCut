@@ -58,6 +58,10 @@ const headlessJobPath = parseArgValue('--job');
 const isSmokeMode = process.env.ZRJD_SMOKE === '1';
 const isAutomatedCdpMode = process.argv.some((a) => a.startsWith('--remote-debugging-port'));
 
+if (process.platform === 'win32') {
+  app.setAppUserModelId('org.sparkcut.app');
+}
+
 if (isHeadlessExport) {
   const hasExplicitUserData =
     Boolean(parseArgValue('--user-data-dir')) ||
@@ -73,17 +77,23 @@ if (isHeadlessExport) {
 function resolvePaths(): MainAppDirs {
   const electronDir = import.meta.dirname ?? process.cwd();
   const appRoot = path.resolve(electronDir, '..');
+  const envAppRoot = process.env.ZRJD_APP_ROOT?.trim();
+  const sourceRoot = envAppRoot && existsSync(envAppRoot) ? path.resolve(envAppRoot) : appRoot;
   const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
   const assetsDir =
     resourcesPath && existsSync(path.join(resourcesPath, 'assets'))
       ? path.join(resourcesPath, 'assets')
-      : path.join(appRoot, 'assets');
+      : existsSync(path.join(appRoot, 'assets'))
+        ? path.join(appRoot, 'assets')
+        : path.join(sourceRoot, 'assets');
   const publicDir =
     resourcesPath && existsSync(path.join(resourcesPath, 'public'))
       ? path.join(resourcesPath, 'public')
-      : path.join(appRoot, 'public');
+      : existsSync(path.join(appRoot, 'public'))
+        ? path.join(appRoot, 'public')
+        : path.join(sourceRoot, 'public');
 
-  const appVersion = readPackageVersion(appRoot);
+  const appVersion = readPackageVersion(existsSync(path.join(appRoot, 'package.json')) ? appRoot : sourceRoot);
 
   return {
     appRoot,
@@ -96,10 +106,13 @@ function resolvePaths(): MainAppDirs {
 }
 
 function resolveCliEntryPath(appRoot: string): string | null {
+  const envAppRoot = process.env.ZRJD_APP_ROOT?.trim();
+  const sourceRoot = envAppRoot && existsSync(envAppRoot) ? path.resolve(envAppRoot) : appRoot;
   const resourcesPath = (process as { resourcesPath?: string }).resourcesPath;
   const candidates = [
     ...(resourcesPath ? [path.join(resourcesPath, 'cli', 'scut.mjs')] : []),
     path.join(appRoot, 'dist-cli', 'scut.mjs'),
+    ...(sourceRoot !== appRoot ? [path.join(sourceRoot, 'dist-cli', 'scut.mjs')] : []),
   ];
   return candidates.find((p) => existsSync(p)) ?? null;
 }
@@ -559,6 +572,10 @@ async function runDesktopApp(): Promise<void> {
   const startUrl = devUrl || assetServer.baseUrl;
   await lifecycle.createMainWindow(startUrl);
   lifecycle.registerAppLifecycle();
+}
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId('org.sparkcut.app');
 }
 
 if (isHeadlessExport) {

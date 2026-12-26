@@ -122,6 +122,14 @@ export function BasicTab({
   const [saveStyleName, setSaveStyleName] = useState('');
   const [textContentDraft, setTextContentDraft] = useState(() => String(primaryItem.props?.text ?? ''));
   const textContentComposingRef = useRef(false);
+  const [textStrokeOpen, setTextStrokeOpen] = useState(true);
+  const [textBgCardOpen, setTextBgCardOpen] = useState(
+    () => Number(primaryItem.props?.backgroundOpacity ?? 0) > 0,
+  );
+
+  useEffect(() => {
+    setTextBgCardOpen(Number(primaryItem.props?.backgroundOpacity ?? 0) > 0);
+  }, [primaryItem.id]);
 
   useEffect(() => {
     if (!textContentComposingRef.current) {
@@ -175,6 +183,7 @@ export function BasicTab({
             textDecoration: 'none',
             letterSpacing: 0,
             lineHeight: 1.2,
+            strokeColor: '#111111',
             strokeWidth: 0,
             shadowEnabled: true,
             backgroundOpacity: 0,
@@ -413,7 +422,8 @@ export function BasicTab({
 
         <details
           className="zrjd-insp-subdetails"
-          open={strokeW > 0 || !shadowEnabled ? true : undefined}
+          open={textStrokeOpen}
+          onToggle={(e) => setTextStrokeOpen((e.currentTarget as HTMLDetailsElement).open)}
         >
           <summary>{tt('描边与阴影', 'Stroke & Shadow')}</summary>
           <div className="zrjd-insp-subdetails-body">
@@ -471,7 +481,11 @@ export function BasicTab({
           </div>
         </details>
 
-        <details className="zrjd-insp-subdetails" open={bgOpacity > 0 ? true : undefined}>
+        <details
+          className="zrjd-insp-subdetails"
+          open={textBgCardOpen}
+          onToggle={(e) => setTextBgCardOpen((e.currentTarget as HTMLDetailsElement).open)}
+        >
           <summary>{tt('底色卡片背景', 'Background Card')}</summary>
           <div className="zrjd-insp-subdetails-body">
             <div className="zrjd-insp-style-pills">
@@ -610,77 +624,105 @@ export function BasicTab({
     <>
       {primaryItem.kind === 'text' && renderTextControlsSection()}
 
-      {primaryItem.kind === 'captions' && capData && (
-        <Section title={tt('字幕字体与字号', 'Caption Font & Size')}>
-          <div className="zrjd-field">
-            <span>{tt('字幕字体', 'Caption Font')}</span>
-            <FontPickerDropdown
-              aria-label={tt('字幕字体', 'Caption Font')}
-              value={capData.styleOverride?.fontFamily || capStyleDef?.fontFamily || ''}
-              fontAssetId={capData.styleOverride?.fontAssetId ?? null}
-              placeholder={tt('选择字幕字体', 'Choose Caption Font')}
-              previewWeight={capClipFontWeight}
-              disabled={controlsDisabled}
-              decodeBaseUrl={decodeBaseUrl}
-              decodeToken={decodeToken}
-              onSelect={(choice) =>
-                void onUpdateItemProps(primaryItem.id, {
-                  captions: {
-                    ...capData,
-                    styleOverride: {
-                      ...(capData.styleOverride ?? {}),
-                      fontFamily: choice.fontFamily,
-                      fontAssetId: choice.fontAssetId ?? undefined,
-                      fontWeight: resolveFontWeightForSelection(choice, capClipFontWeight),
-                    },
-                  },
-                })
-              }
-            />
-          </div>
-          <label className="zrjd-field">
-            <span>{tt('字重', 'Font Weight')}</span>
-            <PillSelect
-              disabled={controlsDisabled}
-              value={String(capClipFontWeight)}
-              aria-label={tt('字重', 'Font Weight')}
-              options={buildFontWeightSelectOptions(capClipFontWeight, locale)}
-              onChange={(val) =>
-                void onUpdateItemProps(primaryItem.id, {
-                  captions: {
-                    ...capData,
-                    styleOverride: {
-                      ...(capData.styleOverride ?? {}),
-                      fontWeight: Number(val),
-                    },
-                  },
-                })
-              }
-            />
-          </label>
-          {renderScalarRow(
-            tt('字号', 'Font Size'),
-            capScale,
-            CAPTION_SCALE_MIN,
-            CAPTION_SCALE_MAX,
-            CAPTION_SCALE_STEP,
-            (scale) =>
-              void onUpdateItemProps(primaryItem.id, {
-                captions: {
-                  ...capData,
-                  styleOverride: {
-                    ...(capData.styleOverride ?? {}),
-                    fontSize: captionScaleToRatio(scale),
-                  },
-                },
-              }),
-            {
-              defaultValue: 8,
-              formatVal: formatFontSizeScale,
+      {primaryItem.kind === 'captions' && capData && (() => {
+        const capClipColor = toHexColor(
+          capData.styleOverride?.color ?? capStyleDef?.color,
+          '#ffffff',
+        );
+        const capClipStrokeColor = toHexColor(
+          capData.styleOverride?.strokeColor ?? capStyleDef?.strokeColor,
+          '#000000',
+        );
+        const capClipStrokeWidth = Number(
+          capData.styleOverride?.strokeWidth ?? capStyleDef?.strokeWidth ?? 0,
+        );
+        const patchCapClipStyle = (patch: Record<string, unknown>) =>
+          void onUpdateItemProps(primaryItem.id, {
+            captions: {
+              ...capData,
+              styleOverride: {
+                ...(capData.styleOverride ?? {}),
+                ...patch,
+              },
             },
-          )}
-        </Section>
-      )}
+          });
+
+        return (
+          <Section title={tt('字幕字体与样式', 'Caption Font & Style')}>
+            <div className="zrjd-field">
+              <span>{tt('字幕字体', 'Caption Font')}</span>
+              <FontPickerDropdown
+                aria-label={tt('字幕字体', 'Caption Font')}
+                value={capData.styleOverride?.fontFamily || capStyleDef?.fontFamily || ''}
+                fontAssetId={capData.styleOverride?.fontAssetId ?? null}
+                placeholder={tt('选择字幕字体', 'Choose Caption Font')}
+                previewWeight={capClipFontWeight}
+                disabled={controlsDisabled}
+                decodeBaseUrl={decodeBaseUrl}
+                decodeToken={decodeToken}
+                onSelect={(choice) =>
+                  patchCapClipStyle({
+                    fontFamily: choice.fontFamily,
+                    fontAssetId: choice.fontAssetId ?? undefined,
+                    fontWeight: resolveFontWeightForSelection(choice, capClipFontWeight),
+                  })
+                }
+              />
+            </div>
+            <label className="zrjd-field">
+              <span>{tt('字重', 'Font Weight')}</span>
+              <PillSelect
+                disabled={controlsDisabled}
+                value={String(capClipFontWeight)}
+                aria-label={tt('字重', 'Font Weight')}
+                options={buildFontWeightSelectOptions(capClipFontWeight, locale)}
+                onChange={(val) => patchCapClipStyle({ fontWeight: Number(val) })}
+              />
+            </label>
+            {renderScalarRow(
+              tt('字号', 'Font Size'),
+              capScale,
+              CAPTION_SCALE_MIN,
+              CAPTION_SCALE_MAX,
+              CAPTION_SCALE_STEP,
+              (scale) => patchCapClipStyle({ fontSize: captionScaleToRatio(scale) }),
+              {
+                defaultValue: 8,
+                formatVal: formatFontSizeScale,
+              },
+            )}
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <label className="zrjd-field">
+                <span>{tt('文字颜色', 'Text Color')}</span>
+                <input
+                  type="color"
+                  disabled={controlsDisabled}
+                  value={capClipColor}
+                  onChange={(e) => patchCapClipStyle({ color: e.target.value })}
+                />
+              </label>
+              <label className="zrjd-field">
+                <span>{tt('描边颜色', 'Stroke Color')}</span>
+                <input
+                  type="color"
+                  disabled={controlsDisabled}
+                  value={capClipStrokeColor}
+                  onChange={(e) => patchCapClipStyle({ strokeColor: e.target.value })}
+                />
+              </label>
+            </div>
+            {renderScalarRow(
+              tt('描边粗细', 'Stroke Width'),
+              capClipStrokeWidth,
+              0,
+              24,
+              0.5,
+              (v) => patchCapClipStyle({ strokeWidth: v }),
+              { defaultValue: capStyleDef?.strokeWidth ?? 0 },
+            )}
+          </Section>
+        );
+      })()}
 
       {primaryItem.kind === 'solid' && (() => {
         const paperPreset = String(props.paperPreset ?? 'none');
@@ -1171,6 +1213,17 @@ export function BasicTab({
               }
             />
           </div>
+          {String(primaryItem.templateId ?? props.templateId ?? '') ===
+            'zuoren-explainer-map-route' &&
+            renderScalarRow(
+              tt('路线描边粗细', 'Route Stroke Width'),
+              Number(props.strokeWidth ?? 5),
+              2,
+              14,
+              0.5,
+              (v) => void commitPropsPatch({ strokeWidth: v }),
+              { defaultValue: 5 },
+            )}
         </Section>
       )}
 
@@ -1330,7 +1383,8 @@ export function BasicTab({
       {(primaryItem.kind === 'video' ||
         primaryItem.kind === 'image' ||
         primaryItem.kind === 'gif' ||
-        primaryItem.kind === 'svg') && (
+        primaryItem.kind === 'svg' ||
+        primaryItem.kind === 'sequence') && (
         <Section
           title={tt('边框与质感', 'Frame & Styling')}
           defaultOpen={hasLayerStylingChange}
@@ -1341,6 +1395,10 @@ export function BasicTab({
               archivalCard: false,
               layerShadowEnabled: false,
               layerOutlineEnabled: false,
+              layerOutlineStyle: 'solid',
+              layerOutlineColor: '#f8f5ee',
+              layerOutlineWidth: 8,
+              layerOutlineOpacity: 100,
               edgeFade: 0,
             })
           }
@@ -1372,6 +1430,67 @@ export function BasicTab({
             />
             <span>{tt('添加外框描边', 'Layer Outline')}</span>
           </label>
+          {Boolean(props.layerOutlineEnabled) && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingLeft: 18 }}>
+              <div className="zrjd-insp-style-pills">
+                <SegmentedTabsContainer
+                  activeKey={props.layerOutlineStyle === 'torn-paper' ? 'torn-paper' : 'solid'}
+                  className="zrjd-insp-segmented"
+                  role="group"
+                  aria-label={tt('描边样式', 'Outline Style')}
+                >
+                  <button
+                    type="button"
+                    disabled={controlsDisabled}
+                    aria-pressed={props.layerOutlineStyle !== 'torn-paper'}
+                    onClick={() => void commitPropsPatch({ layerOutlineStyle: 'solid' })}
+                  >
+                    {tt('实线', 'Solid')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={controlsDisabled}
+                    aria-pressed={props.layerOutlineStyle === 'torn-paper'}
+                    onClick={() => void commitPropsPatch({ layerOutlineStyle: 'torn-paper' })}
+                  >
+                    {tt('撕纸边', 'Torn Paper')}
+                  </button>
+                </SegmentedTabsContainer>
+                <label
+                  className="zrjd-insp-color-chip"
+                  style={{ marginLeft: 'auto' }}
+                  title={tt('描边颜色', 'Outline Color')}
+                >
+                  <span>{tt('描边色', 'Color')}</span>
+                  <input
+                    type="color"
+                    aria-label={tt('描边颜色', 'Outline Color')}
+                    disabled={controlsDisabled}
+                    value={toHexColor(props.layerOutlineColor, '#f8f5ee')}
+                    onChange={(e) => void commitPropsPatch({ layerOutlineColor: e.target.value })}
+                  />
+                </label>
+              </div>
+              {renderScalarRow(
+                tt('描边粗细 (px)', 'Outline Width (px)'),
+                Number(props.layerOutlineWidth ?? 8),
+                1,
+                40,
+                1,
+                (v) => void commitPropsPatch({ layerOutlineWidth: v }),
+                { defaultValue: 8 },
+              )}
+              {renderScalarRow(
+                tt('描边不透明度 (%)', 'Outline Opacity (%)'),
+                Number(props.layerOutlineOpacity ?? 100),
+                0,
+                100,
+                1,
+                (v) => void commitPropsPatch({ layerOutlineOpacity: v }),
+                { defaultValue: 100, formatVal: (v) => `${Math.round(v)}%` },
+              )}
+            </div>
+          )}
           {renderScalarRow(
             tt('边缘柔化渐隐', 'Edge Fade'),
             Number(props.edgeFade ?? 0),

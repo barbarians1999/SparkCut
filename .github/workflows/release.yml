@@ -103,6 +103,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -123,6 +124,10 @@ jobs:
       - name: Upload and publish release
         shell: bash
         run: |
+          if [ ! -d dist-artifacts ] || [ -z "$(ls -A dist-artifacts 2>/dev/null)" ]; then
+            echo "No build artifacts available to publish."
+            exit 1
+          fi
           TAG="${{ inputs.tag }}"
           if [ -z "$TAG" ]; then
             TAG="${GITHUB_REF_NAME}"

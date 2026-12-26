@@ -355,6 +355,7 @@ export const FX_CATALOG: Record<string, BuiltinFxCatalogEntry> = {
     desc: 'Sobel 边缘检测叠加彩色描边。',
     props: [
       { key: 'strength', label: '强度', default: 1.4, min: 0, max: 4, step: 0.05 },
+      { key: 'width', label: '描边粗细', default: 1, min: 0.5, max: 6, step: 0.25 },
       { key: 'threshold', label: '阈值', default: 0.08, min: 0, max: 0.5, step: 0.01 },
       { key: 'color', label: '颜色', kind: 'color', default: [0.4, 0.9, 1.0], uniform: 'u_color' },
     ],

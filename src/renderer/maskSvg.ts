@@ -211,7 +211,10 @@ export async function resolveImageMaskSurface(
     if (!mask.maskSrc.startsWith('data:image/svg+xml') && videoPool) {
       try {
         return await videoPool.getFrame(mask.maskAssetId || mask.maskSrc, mask.maskSrc, 0, 30);
-      } catch {
+      } catch (err) {
+        if (err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError') {
+          throw err;
+        }
         // Fall through to LayerTextureProvider when VideoDecodePool cannot decode the mask path
       }
     }

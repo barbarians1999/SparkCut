@@ -473,6 +473,8 @@ html[data-skin='constructivism'] {
   --cc-motion-cta-press-scale: 0.96;
   --cc-motion-indicator-stretch-x: 1.02;
   --cc-motion-indicator-stretch-y: 0.98;
+  --cc-focus-ring: 2px solid var(--cc-accent);
+  --cc-focus-offset: 0px;
 }
 
 html[data-skin='minimalism'] {
@@ -484,6 +486,13 @@ html[data-skin='minimalism'] {
   --cc-motion-cta-press-scale: 0.96;
   --cc-motion-indicator-stretch-x: 1.03;
   --cc-motion-indicator-stretch-y: 0.97;
+  --cc-focus-ring: 1.5px solid var(--cc-accent);
+  --cc-focus-offset: 1px;
+}
+
+html[data-skin='studio'] {
+  --cc-focus-ring: 1.5px solid var(--cc-accent);
+  --cc-focus-offset: 1px;
 }
 
 html[data-skin='prism'] {
@@ -494,6 +503,8 @@ html[data-skin='prism'] {
   --cc-motion-cta-press-scale: 0.93;
   --cc-motion-indicator-stretch-x: 1.05;
   --cc-motion-indicator-stretch-y: 0.94;
+  --cc-focus-ring: 2px solid rgba(var(--cc-accent-rgb), 0.78);
+  --cc-focus-offset: 1px;
 }
 
 @keyframes zrjd-motion-pop-in {
@@ -578,19 +589,51 @@ html[data-skin] :is(input, textarea, [contenteditable='true']) {
   caret-color: var(--cc-accent);
 }
 
-html[data-skin] :is(
-  button,
-  [role='tab'],
-  [role='button'],
-  [role='menuitem'],
-  [role='menuitemradio'],
-  a,
-  input,
-  select,
-  textarea
+html[data-skin] {
+  --cc-focus-ring: 2px solid rgba(var(--cc-accent-rgb), 0.78);
+  --cc-focus-offset: 1px;
+}
+
+/* Low-specificity fallback so component/skin focus rings override cleanly without !important */
+:where(
+  html[data-skin] button,
+  html[data-skin] [role='tab'],
+  html[data-skin] [role='button'],
+  html[data-skin] [role='menuitem'],
+  html[data-skin] [role='menuitemradio'],
+  html[data-skin] a,
+  html[data-skin] input,
+  html[data-skin] select,
+  html[data-skin] textarea
 ):focus-visible {
-  outline: 2px solid var(--cc-accent);
-  outline-offset: 2px;
+  outline: var(--cc-focus-ring);
+  outline-offset: var(--cc-focus-offset);
+}
+
+/* Composite/nested inputs delegate focus visuals to their styled outer wrapper */
+html[data-skin] :is(
+  .zrjd-sublist-search-input,
+  .zrjd-scalar-input,
+  .zrjd-insp-color-chip input[type='color'],
+  .zrjd-paste-attr-row input[type='checkbox']
+):is(:focus, :focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+/* Range sliders highlight the circular/bar thumb instead of drawing a boxy rectangle */
+html[data-skin] input[type='range']:focus-visible {
+  outline: none;
+}
+html[data-skin] input[type='range']:focus-visible::-webkit-slider-thumb {
+  box-shadow:
+    0 0 0 2px var(--cc-panel),
+    0 0 0 4px var(--cc-accent);
+}
+html[data-skin] input[type='range']:focus-visible::-moz-range-thumb {
+  box-shadow:
+    0 0 0 2px var(--cc-panel),
+    0 0 0 4px var(--cc-accent);
 }
 
 html[data-skin] :is(
@@ -932,6 +975,21 @@ html[data-skin='liquid-glass'] :is(.zrjd-scalar-pill, .zrjd-scalar-edit) {
   padding: 0 9px;
 }
 
+html[data-skin='liquid-glass'] :is(
+  .zrjd-input,
+  .zrjd-textarea,
+  .zrjd-select,
+  .zrjd-pill-select,
+  .zrjd-scalar-edit,
+  .zrjd-insp-color-chip,
+  .zrjd-caption-inline-input
+):is(:focus, :focus-visible, :focus-within),
+html[data-skin='liquid-glass'] .zrjd-pill-select.is-open {
+  border-color: rgba(var(--cc-accent-rgb), 0.85);
+  box-shadow: 0 0 0 3px rgba(var(--cc-accent-rgb), 0.22);
+  outline: none;
+}
+
 /* Functional floating layers ONLY: frosted liquid glass blur(24px) saturate(1.4) */
 html[data-skin='liquid-glass'] :is(
   .zrjd-topbar .zrjd-btn-group,
@@ -1254,6 +1312,22 @@ html[data-skin='constructivism'] input[type='range']::-moz-range-thumb {
   box-shadow: none;
 }
 
+/* Sharp geometric single-line focus ring (immune to box-shadow: none !important) */
+html[data-skin='constructivism'] :is(
+  .zrjd-input,
+  .zrjd-textarea,
+  .zrjd-select,
+  .zrjd-pill-select,
+  .zrjd-scalar-edit,
+  .zrjd-insp-color-chip,
+  .zrjd-caption-inline-input
+):is(:focus, :focus-visible, :focus-within),
+html[data-skin='constructivism'] .zrjd-pill-select.is-open {
+  border-color: var(--cc-accent);
+  outline: 1.5px solid var(--cc-accent);
+  outline-offset: -1.5px;
+}
+
 /* ── 4. Studio (ScreenBench-Inspired: Floating Porcelain/Obsidian Cards, High-Contrast Solid Ink Pills, Dark Stage Previews, Precision Sliders) ── */
 html[data-skin='studio'] .zrjd-workspace {
   gap: 8px;
@@ -1487,12 +1561,32 @@ html[data-skin='studio'] :is(
   .zrjd-fx-card,
   .zrjd-insp-subdetails,
   .zrjd-export-progress-card,
-  .zrjd-skin-picker-option,
-  .zrjd-textarea
+  .zrjd-skin-picker-option
 ) {
   border-radius: 12px;
   background: var(--cc-inset);
   border: 1px solid var(--cc-border);
+}
+
+html[data-skin='studio'] .zrjd-textarea {
+  border-radius: 12px;
+  background: var(--cc-inset);
+  border: 1px solid var(--cc-border);
+}
+
+html[data-skin='studio'] :is(
+  .zrjd-input,
+  .zrjd-textarea,
+  .zrjd-select,
+  .zrjd-pill-select,
+  .zrjd-scalar-edit,
+  .zrjd-insp-color-chip,
+  .zrjd-caption-inline-input
+):is(:focus, :focus-visible, :focus-within),
+html[data-skin='studio'] .zrjd-pill-select.is-open {
+  border-color: var(--cc-accent);
+  box-shadow: 0 0 0 2px rgba(var(--cc-accent-rgb), 0.2);
+  outline: none;
 }
 
 html[data-skin='studio'] .zrjd-skin-picker-option.is-active {
@@ -1753,6 +1847,22 @@ html[data-skin='minimalism'] input[type='range']::-moz-range-thumb {
 
 html[data-skin='minimalism'] input[type='range']:hover::-moz-range-thumb {
   background: var(--cc-accent);
+}
+
+/* Matte flat focus ring (zero blurry glow, immune to box-shadow: none !important) */
+html[data-skin='minimalism'] :is(
+  .zrjd-input,
+  .zrjd-textarea,
+  .zrjd-select,
+  .zrjd-pill-select,
+  .zrjd-scalar-edit,
+  .zrjd-insp-color-chip,
+  .zrjd-caption-inline-input
+):is(:focus, :focus-visible, :focus-within),
+html[data-skin='minimalism'] .zrjd-pill-select.is-open {
+  border-color: var(--cc-accent);
+  outline: 1.5px solid var(--cc-accent);
+  outline-offset: -1.5px;
 }
 
 /* ── 5b. Prism (FlClash / Material 3 + prism_ui: Borderless Tonal Surfaces, Superellipse Cards, Dynamic Blue & Fluid Motion) ── */
@@ -2238,6 +2348,7 @@ html[data-skin='prism'] :is(.zrjd-scalar-pill, .zrjd-scalar-edit):hover:not(:dis
 
 html[data-skin='prism'] :is(
   .zrjd-input,
+  .zrjd-textarea,
   .zrjd-select,
   .zrjd-pill-select,
   .zrjd-insp-color-chip,
@@ -2248,11 +2359,27 @@ html[data-skin='prism'] :is(
   transition: background-color 0.16s ease, box-shadow 0.2s ease, transform 0.28s var(--cc-spring-pop), scale 0.28s var(--cc-spring-pop);
 }
 
-html[data-skin='prism'] :is(.zrjd-input, .zrjd-select, .zrjd-pill-select, .zrjd-scalar-edit):focus,
-html[data-skin='prism'] :is(.zrjd-input, .zrjd-select, .zrjd-pill-select, .zrjd-scalar-edit):focus-within,
+html[data-skin='prism'] :is(
+  .zrjd-input,
+  .zrjd-textarea,
+  .zrjd-select,
+  .zrjd-pill-select,
+  .zrjd-scalar-edit,
+  .zrjd-insp-color-chip,
+  .zrjd-caption-inline-input
+):is(:focus, :focus-visible, :focus-within),
 html[data-skin='prism'] .zrjd-pill-select.is-open {
   background: var(--cc-panel-alt);
-  box-shadow: 0 0 0 2px rgba(var(--cc-accent-rgb), 0.42);
+  box-shadow:
+    0 0 0 1.5px rgba(var(--cc-accent-rgb), 0.72),
+    0 0 0 4px rgba(var(--cc-accent-rgb), 0.14);
+  outline: none;
+}
+
+/* Keep inline timeline caption editor ring tight inside the narrow caption lane */
+html[data-skin='prism'] .zrjd-caption-inline-input:is(:focus, :focus-visible) {
+  background: var(--cc-panel-alt);
+  box-shadow: 0 0 0 1.5px rgba(var(--cc-accent-rgb), 0.78);
   outline: none;
 }
 
@@ -2399,14 +2526,12 @@ html[data-skin='prism'] :is(
   .zrjd-export-options-row,
   .zrjd-export-preflight:not(.is-danger),
   .zrjd-skin-picker-option,
-  .zrjd-textarea,
   .zrjd-lib-drawer,
   .zrjd-lib-card,
   .zrjd-lib-rule-row,
   .zrjd-settings-skin-card,
   .zrjd-anim-card-btn,
   .zrjd-font-modal-card,
-  .zrjd-sublist-row,
   .zrjd-sublist-drawer,
   .zrjd-sublist-notice,
   .zrjd-sublist-empty,
@@ -2419,6 +2544,31 @@ html[data-skin='prism'] :is(
   background: var(--cc-inset);
   border: none !important;
   box-shadow: none;
+}
+
+/* Keep .zrjd-textarea and .zrjd-sublist-row out of the high-specificity box-shadow: none card reset above
+   so their focus rings remain intact without !important hacks. */
+html[data-skin='prism'] :is(.zrjd-textarea, .zrjd-sublist-row) {
+  border-radius: 14px !important;
+  corner-shape: squircle;
+  background: var(--cc-inset);
+  border: none !important;
+  box-shadow: none;
+}
+
+html[data-skin='prism'] .zrjd-textarea:is(:focus, :focus-visible) {
+  background: var(--cc-panel-alt);
+  box-shadow:
+    0 0 0 1.5px rgba(var(--cc-accent-rgb), 0.72),
+    0 0 0 4px rgba(var(--cc-accent-rgb), 0.14);
+  outline: none;
+}
+
+html[data-skin='prism'] .zrjd-sublist-row:focus-visible {
+  outline: none;
+  box-shadow:
+    inset 0 0 0 1.5px rgba(var(--cc-accent-rgb), 0.78),
+    0 4px 16px -6px rgba(var(--cc-accent-rgb), 0.28);
 }
 
 /* Controls nested inside --cc-inset cards step cleanly to --cc-panel for crisp tonal hierarchy */
@@ -2807,9 +2957,18 @@ html[data-skin='prism'] input[type='range']::-webkit-slider-thumb {
 }
 
 html[data-skin='prism'] input[type='range']:hover::-webkit-slider-thumb,
-html[data-skin='prism'] input[type='range']:active::-webkit-slider-thumb {
+html[data-skin='prism'] input[type='range']:active::-webkit-slider-thumb,
+html[data-skin='prism'] input[type='range']:focus-visible::-webkit-slider-thumb {
   box-shadow:
-    0 0 0 5px rgba(var(--cc-accent-rgb), 0.22),
+    0 0 0 5px rgba(var(--cc-accent-rgb), 0.24),
+    0 0 0 2px rgba(var(--cc-accent-rgb), 0.8),
+    0 3px 10px rgba(var(--cc-shadow-rgb), 0.38);
+}
+
+html[data-skin='prism'] input[type='range']:focus-visible::-moz-range-thumb {
+  box-shadow:
+    0 0 0 5px rgba(var(--cc-accent-rgb), 0.24),
+    0 0 0 2px rgba(var(--cc-accent-rgb), 0.8),
     0 3px 10px rgba(var(--cc-shadow-rgb), 0.38);
 }
 
@@ -2951,6 +3110,21 @@ html[data-skin='prism'] input[type='range']::-moz-range-thumb {
     input[type='checkbox']:not(.zrjd-paste-attr-row input[type='checkbox'])
   ) {
     border: 1px solid ButtonText !important;
+  }
+
+  html[data-skin] :is(
+    .zrjd-input,
+    .zrjd-textarea,
+    .zrjd-select,
+    .zrjd-pill-select,
+    .zrjd-scalar-edit,
+    .zrjd-insp-color-chip,
+    .zrjd-caption-inline-input
+  ):is(:focus, :focus-visible, :focus-within),
+  html[data-skin] .zrjd-sublist-row:focus-visible,
+  html[data-skin] input[type='range']:focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 1px !important;
   }
 }
 

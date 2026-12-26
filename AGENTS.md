@@ -1,15 +1,16 @@
 # 项目协作与发布规范
 
-## 打包规则（仅按指令打包）
-- **我说打包再打包，我不说打包不要打包。**
-- 未收到用户明确“打包”指令时，严禁运行 `npm run desktop:dist:win`、`npm run desktop:dist:mac`、`electron-builder` 或任何桌面安装包/发布包构建命令。
-- **打包后自动清理旧安装包**：每次按指令打包并确认新版本安装包生成成功后，立即清理 `release/` 目录中除当前最新版本以外的历史安装包及对应 `.blockmap` 文件（如旧版 `SparkCut-Setup-*.exe`、`.dmg`、`.zip`、`.AppImage`、`.deb` 及其 `.blockmap`），仅保留最新一版，避免占满磁盘空间。
+## 打包规则（日常直启，发版走云端）
+- **日常本地不打安装包**：日常开发与使用统一通过桌面「星火剪」直启快捷方式（`scripts/launch-desktop.vbs` → `scripts/launch-desktop.ps1`）直接编译并隔离运行最新代码快照；**严禁在日常修改或验收时运行 `npm run desktop:dist:win`、`npm run desktop:dist:mac`、`electron-builder` 或任何本地安装包构建命令**。
+- **发版更新统一走 GitHub 云端打包**：当用户要求发版或更新到 GitHub 时，按版本号规则递增版本号并提交推送 `v*` 标签，交由 GitHub Actions（`.github/workflows/release.yml`）在云端自动构建并发布 Windows / macOS / Linux 三端安装包。
+- **仅明确指令才做本地打包，并自动清理旧包**：只有在用户明确指定“在本地打安装包”时才执行本地打包；确认新版本安装包生成成功后，立即清理 `release/` 目录中除当前最新版本以外的历史安装包及对应 `.blockmap` 文件（如旧版 `SparkCut-Setup-*.exe`、`.dmg`、`.zip`、`.AppImage`、`.deb` 及其 `.blockmap`），仅保留最新一版，避免占满磁盘空间。
 
 ## 版本号规则（从 `0.1.0` 起步）
 - 本项目软件发布版本号从 `0.1.0` 开始计数。
 - 一般仅在用户明确要求打包时，递增一个小版本号（修订位/补丁位 +1，例如 `0.1.0` → `0.1.1` → `0.1.2`）。
 - 只有在用户明确确认升级大版本时，才递增主/大版本号（例如 `0.2.0` 或 `1.0.0`，以用户确认的为准）。
 - 调整软件版本号时，同步更新 `package.json`、`package-lock.json` 顶部根版本号以及代码中对应的默认回退版本号；**切勿**改动工程文件结构版本号 `schemaVersion: '2.0.0'`（`CURRENT_SCHEMA_VERSION`）和产品名称 `星火剪（SparkCut）`。
+- **同步维护本地更新日志（`CHANGELOG.md`）**：每次完成明显的功能增改、交互修复或递增版本号时，同步用非程序员友好的通俗中文大白话将改动要点补充到根目录 `CHANGELOG.md` 顶部，方便用户直接查阅，也供后续接手的 AI 快速掌握近期演进。
 
 ## 性能目标与显卡优先原则（所有 AI 必读）
 

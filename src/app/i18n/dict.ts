@@ -263,6 +263,7 @@ export const CATALOG_EN_MAP: Record<string, string> = {
   '模糊强度': 'Blur Strength',
   '羽化': 'Feather',
   '强度': 'Intensity',
+  '描边粗细': 'Stroke Width',
   '阈值': 'Threshold',
   '柔和': 'Softness',
   Gamma: 'Gamma',

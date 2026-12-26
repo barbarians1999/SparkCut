@@ -999,6 +999,7 @@ function runSingleCpuFx(
           const sg = g / a;
           const sb = b / a;
           const st = numUniform(uniforms, 'u_strength', 1.4);
+          const ew = Math.max(0.5, numUniform(uniforms, 'u_width', 1));
           const th = numUniform(uniforms, 'u_threshold', 0.08);
           const col = vec3Uniform(uniforms, 'u_color', [0.4, 0.9, 1]);
           const lumOf = (su: number, sv: number) => {
@@ -1007,8 +1008,8 @@ function runSingleCpuFx(
             if (ta <= 0.001) return 0;
             return (tmp[0] / ta) * 0.299 + (tmp[1] / ta) * 0.587 + (tmp[2] / ta) * 0.114;
           };
-          const lx = lumOf(u + 1 / w, v) - lumOf(u - 1 / w, v);
-          const ly = lumOf(u, v + 1 / h) - lumOf(u, v - 1 / h);
+          const lx = lumOf(u + ew / w, v) - lumOf(u - ew / w, v);
+          const ly = lumOf(u, v + ew / h) - lumOf(u, v - ew / h);
           const e = smoothstep(th, th + 0.15, Math.hypot(lx, ly)) * st;
           d[i] = clamp01(sr + col[0] * e) * a;
           d[i + 1] = clamp01(sg + col[1] * e) * a;

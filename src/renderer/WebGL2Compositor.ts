@@ -941,7 +941,8 @@ export class WebGL2Compositor implements UnifiedCompositor {
           surface,
           cacheable: layer.kind === 'image' && !isNv12Surface(surface),
         };
-      } catch {
+      } catch (err) {
+        if (isAbortError(err)) throw err;
         const surface = await textures.getLayerSurface(layer, width, height);
         return {
           surface,
@@ -1780,7 +1781,8 @@ export class WebGL2Compositor implements UnifiedCompositor {
               );
               layerTarget = this.uploadCpuContentToTarget(surf, width, height);
               this.recordFrameAssist(key, reasonSrc, prefetchErr !== undefined);
-            } catch {
+            } catch (assistErr) {
+              if (isAbortError(assistErr)) throw assistErr;
               throw prefetchErr ?? new Error(sticky?.reason ?? 'CPU layer assist failed');
             }
           } else {
@@ -1813,7 +1815,8 @@ export class WebGL2Compositor implements UnifiedCompositor {
                 );
                 layerTarget = this.uploadCpuContentToTarget(surf, width, height);
                 this.recordFrameAssist(key, gpuErr, true);
-              } catch {
+              } catch (assistErr) {
+                if (isAbortError(assistErr)) throw assistErr;
                 throw gpuErr;
               }
             }
@@ -1848,7 +1851,8 @@ export class WebGL2Compositor implements UnifiedCompositor {
               );
               trTarget = this.uploadCpuContentToTarget(surf, width, height);
               this.recordFrameAssist(key, reasonSrc, prefetchErr !== undefined);
-            } catch {
+            } catch (assistErr) {
+              if (isAbortError(assistErr)) throw assistErr;
               throw prefetchErr ?? new Error(sticky?.reason ?? 'CPU transition assist failed');
             }
           } else {
@@ -1883,7 +1887,8 @@ export class WebGL2Compositor implements UnifiedCompositor {
                 );
                 trTarget = this.uploadCpuContentToTarget(surf, width, height);
                 this.recordFrameAssist(key, gpuErr, true);
-              } catch {
+              } catch (assistErr) {
+                if (isAbortError(assistErr)) throw assistErr;
                 throw gpuErr;
               }
             }

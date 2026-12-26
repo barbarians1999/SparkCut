@@ -139,9 +139,12 @@ export function PreviewInlineTextEditor({
   const [draftText, setDraftText] = useState('');
   const [fontScale, setFontScale] = useState(12);
   const [color, setColor] = useState('#ffffff');
+  const [strokeColor, setStrokeColor] = useState('#111111');
+  const [strokeWidth, setStrokeWidth] = useState(0);
   const [fontWeight, setFontWeight] = useState(700);
   const [align, setAlign] = useState<'left' | 'center' | 'right'>('center');
   const [showColorPop, setShowColorPop] = useState(false);
+  const [showStrokePop, setShowStrokePop] = useState(false);
 
   // Explainer inline fields state
   const [explainerDraft, setExplainerDraft] = useState<Record<string, string>>({});
@@ -168,12 +171,15 @@ export function PreviewInlineTextEditor({
   useEffect(() => {
     committedRef.current = false;
     setShowColorPop(false);
+    setShowStrokePop(false);
     if (!target) return;
     if (target.kind === 'text') {
       const style = resolveTextStyle(target.item.props ?? {});
       setDraftText(style.text);
       setFontScale(textPxToScale(style.fontSize || TEXT_DESIGN_PX_DEFAULT));
       setColor(style.color || '#ffffff');
+      setStrokeColor(style.strokeColor || '#111111');
+      setStrokeWidth(Number.isFinite(style.strokeWidth) ? style.strokeWidth : 0);
       setFontWeight(style.fontWeight || 700);
       setAlign(style.align || 'center');
       const timer = requestAnimationFrame(() => {
@@ -221,6 +227,8 @@ export function PreviewInlineTextEditor({
         text: draftText,
         fontSize: textScaleToPx(fontScale),
         color,
+        strokeColor,
+        strokeWidth,
         fontWeight,
         align,
       };
@@ -258,6 +266,8 @@ export function PreviewInlineTextEditor({
     onCommitCaptionCueText,
     onCommitItemProps,
     onLiveOverrideChange,
+    strokeColor,
+    strokeWidth,
     target,
   ]);
 
@@ -284,19 +294,39 @@ export function PreviewInlineTextEditor({
 
   // Live preview style/text changes for text layers
   const pushLiveTextPreview = useCallback(
-    (next: { text?: string; scale?: number; color?: string; weight?: number; align?: 'left' | 'center' | 'right' }) => {
+    (next: {
+      text?: string;
+      scale?: number;
+      color?: string;
+      strokeColor?: string;
+      strokeWidth?: number;
+      weight?: number;
+      align?: 'left' | 'center' | 'right';
+    }) => {
       if (!target || target.kind !== 'text' || !onLiveOverrideChange) return;
       onLiveOverrideChange(target.item.id, {
         props: {
           text: next.text ?? draftText,
           fontSize: textScaleToPx(next.scale ?? fontScale),
           color: next.color ?? color,
+          strokeColor: next.strokeColor ?? strokeColor,
+          strokeWidth: next.strokeWidth ?? strokeWidth,
           fontWeight: next.weight ?? fontWeight,
           align: next.align ?? align,
         },
       });
     },
-    [align, color, draftText, fontScale, fontWeight, onLiveOverrideChange, target],
+    [
+      align,
+      color,
+      draftText,
+      fontScale,
+      fontWeight,
+      onLiveOverrideChange,
+      strokeColor,
+      strokeWidth,
+      target,
+    ],
   );
 
   const updateExplainerField = useCallback(
@@ -481,7 +511,10 @@ export function PreviewInlineTextEditor({
                 <button
                   type="button"
                   title={tt('文字颜色', 'Text Color')}
-                  onClick={() => setShowColorPop((v) => !v)}
+                  onClick={() => {
+                    setShowStrokePop(false);
+                    setShowColorPop((v) => !v);
+                  }}
                   style={miniBtnStyle(showColorPop)}
                 >
                   <span
@@ -553,6 +586,131 @@ export function PreviewInlineTextEditor({
                         cursor: 'pointer',
                       }}
                     />
+                  </div>
+                )}
+              </div>
+
+              {/* Stroke color & width */}
+              <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  title={tt('文字描边与粗细', 'Text Stroke & Width')}
+                  onClick={() => {
+                    setShowColorPop(false);
+                    setShowStrokePop((v) => !v);
+                  }}
+                  style={{ ...miniBtnStyle(showStrokePop), gap: 3 }}
+                >
+                  <span
+                    style={{
+                      width: 12,
+                      height: 12,
+                      borderRadius: '50%',
+                      border: `2.5px solid ${strokeColor}`,
+                      background: 'transparent',
+                      opacity: strokeWidth > 0 ? 1 : 0.45,
+                      display: 'inline-block',
+                      boxSizing: 'border-box',
+                    }}
+                  />
+                  {strokeWidth > 0 && (
+                    <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10.5 }}>
+                      {strokeWidth}
+                    </span>
+                  )}
+                </button>
+                {showStrokePop && (
+                  <div
+                    onMouseDown={(e) => e.stopPropagation()}
+                    style={{
+                      position: 'absolute',
+                      top: 'calc(100% + 6px)',
+                      left: '50%',
+                      transform: 'translateX(-50%)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                      padding: '8px 10px',
+                      borderRadius: 10,
+                      background: 'rgba(20, 22, 27, 0.96)',
+                      border: '1px solid rgba(255, 255, 255, 0.16)',
+                      boxShadow: '0 8px 20px rgba(0,0,0,0.55)',
+                      zIndex: 14,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                      {COLOR_SWATCHES.map((hex) => (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => {
+                            const nextW = strokeWidth === 0 ? 4 : strokeWidth;
+                            setStrokeColor(hex);
+                            setStrokeWidth(nextW);
+                            pushLiveTextPreview({ strokeColor: hex, strokeWidth: nextW });
+                          }}
+                          style={{
+                            width: 16,
+                            height: 16,
+                            borderRadius: '50%',
+                            padding: 0,
+                            border:
+                              strokeColor.toLowerCase() === hex.toLowerCase()
+                                ? '2px solid var(--cc-accent, #3b9eff)'
+                                : '1px solid rgba(255,255,255,0.35)',
+                            background: hex,
+                            cursor: 'pointer',
+                          }}
+                        />
+                      ))}
+                      <input
+                        type="color"
+                        aria-label={tt('自定义描边颜色', 'Custom stroke color')}
+                        value={/^#[0-9a-f]{6}$/i.test(strokeColor) ? strokeColor : '#111111'}
+                        onChange={(e) => {
+                          const nextColor = e.target.value;
+                          const nextW = strokeWidth === 0 ? 4 : strokeWidth;
+                          setStrokeColor(nextColor);
+                          setStrokeWidth(nextW);
+                          pushLiveTextPreview({ strokeColor: nextColor, strokeWidth: nextW });
+                        }}
+                        style={{
+                          width: 20,
+                          height: 18,
+                          padding: 0,
+                          border: 'none',
+                          background: 'transparent',
+                          cursor: 'pointer',
+                        }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <input
+                        type="range"
+                        aria-label={tt('描边粗细', 'Stroke Width')}
+                        min={0}
+                        max={30}
+                        step={1}
+                        value={strokeWidth}
+                        onChange={(e) => {
+                          const nextW = Number(e.target.value);
+                          setStrokeWidth(nextW);
+                          pushLiveTextPreview({ strokeWidth: nextW });
+                        }}
+                        style={{ width: 120, cursor: 'pointer' }}
+                      />
+                      <span
+                        style={{
+                          minWidth: 30,
+                          textAlign: 'right',
+                          fontSize: 11,
+                          fontFamily: 'var(--font-mono)',
+                          color: '#d4d4d8',
+                        }}
+                      >
+                        {strokeWidth}px
+                      </span>
+                    </div>
                   </div>
                 )}
               </div>
@@ -803,6 +961,12 @@ export function PreviewInlineTextEditor({
               fontFamily: 'var(--font-ui)',
               outline: 'none',
               boxShadow: '0 4px 18px rgba(0, 0, 0, 0.45)',
+              ...(target.kind === 'text' && strokeWidth > 0
+                ? {
+                    paintOrder: 'stroke fill' as const,
+                    WebkitTextStroke: `${Math.max(0.5, (strokeWidth / 1080) * 360).toFixed(1)}px ${strokeColor}`,
+                  }
+                : {}),
             }}
           />
         )}

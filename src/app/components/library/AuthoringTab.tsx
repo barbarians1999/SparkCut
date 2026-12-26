@@ -148,7 +148,9 @@ export const AuthoringTab = memo(function AuthoringTab({
         {matchedStyles.map((card) => {
           const st = card.style;
           const bgOp = Number(st.backgroundOpacity ?? 0);
-          const hasStroke = Number(st.strokeWidth ?? 0) > 0;
+          const rawStrokeW = Number(st.strokeWidth ?? 0);
+          const hasStroke = rawStrokeW > 0;
+          const previewStrokePx = Math.min(6, Math.max(1, Number((rawStrokeW * 0.45).toFixed(1))));
           const bgCss = bgOp > 0 ? String(st.backgroundColor ?? '#111111') : 'transparent';
           const applyCardStyle = () => {
             if (selectedItem?.kind === 'text' && onUpdateTextProps) {
@@ -255,7 +257,7 @@ export const AuthoringTab = memo(function AuthoringTab({
                     borderRadius: bgOp > 0 ? 6 : 0,
                     paintOrder: 'stroke fill',
                     WebkitTextStroke: hasStroke
-                      ? `2.5px ${String(st.strokeColor ?? '#000000')}`
+                      ? `${previewStrokePx}px ${String(st.strokeColor ?? '#000000')}`
                       : undefined,
                     textShadow:
                       st.shadowEnabled !== false && bgOp === 0
