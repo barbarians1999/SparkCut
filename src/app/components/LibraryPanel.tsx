@@ -73,6 +73,7 @@ export interface LibraryPanelProps extends LibraryPanelWatchProps {
   onAddAuthoredItem: (entry: Record<string, unknown>) => Promise<void>;
   onUpdateTextProps?: (itemId: string, propsPatch: Record<string, unknown>) => Promise<void>;
   onUpdateCaptions: (args: Record<string, unknown>) => Promise<UpdateCaptionsResult>;
+  onSaveItemTranscript?: (itemId: string, words: NonNullable<TimelineItem['transcript']>) => Promise<void>;
   onOpenTranscriptWorkspace?: () => void;
   onSeekFrame?: (frame: number) => void;
   selectedCueId?: string | null;
@@ -127,6 +128,7 @@ export const LibraryPanel = memo(function LibraryPanel({
   onAddAuthoredItem,
   onUpdateTextProps,
   onUpdateCaptions,
+  onSaveItemTranscript,
   onOpenTranscriptWorkspace,
   onSeekFrame,
   selectedCueId,
@@ -881,7 +883,9 @@ export const LibraryPanel = memo(function LibraryPanel({
 
             {tab === 'captions' && (
               <CaptionsTab
+                projectId={projectId}
                 timeline={timeline}
+                selectedItemId={selectedItem?.id ?? null}
                 searchQuery={search}
                 captionViewMode={captionViewMode}
                 onChangeCaptionViewMode={setCaptionViewMode}
@@ -894,6 +898,7 @@ export const LibraryPanel = memo(function LibraryPanel({
                 onSelectCue={onSelectCue}
                 onSeekFrame={onSeekFrame}
                 onUpdateCaptions={onUpdateCaptions}
+                onSaveItemTranscript={onSaveItemTranscript}
                 onOpenTranscriptWorkspace={onOpenTranscriptWorkspace}
                 onToast={onToast}
               />

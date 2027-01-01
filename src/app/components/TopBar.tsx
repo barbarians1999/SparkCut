@@ -543,7 +543,7 @@ export function TopBar({
           onClick={onOpenExport}
         >
           <Download size={14} />
-          {tt('导出视频', 'Export')}
+          {tt('导出', 'Export')}
         </button>
       </div>
 

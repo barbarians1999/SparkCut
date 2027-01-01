@@ -18,6 +18,7 @@ import {
   Crosshair,
   Eye,
   EyeOff,
+  FileText,
   Lock,
   Mic,
   Plus,
@@ -28,7 +29,7 @@ import {
 import { PillSelect } from '../ui/PillSelect';
 import { formatShortcutForDisplay } from '../../shortcuts';
 import { formatSrt, parseSrt } from '../../../core/srt';
-import type { TimelineDoc, TrackId } from '../../../core/types';
+import type { TimelineDoc, TrackId, TranscriptWord } from '../../../core/types';
 import { useT } from '../../i18n/locale';
 import {
   getPlayheadFrame as getStorePlayheadFrame,
@@ -60,6 +61,7 @@ import {
   type VirtualRowMetrics,
 } from '../../utils/subtitleListUtils';
 import { extractEditableCuesForTrack } from '../timeline/timelineUtils';
+import { ScriptCaptionMatchModal } from './ScriptCaptionMatchModal';
 
 export type UpdateCaptionsResult = Record<string, unknown> | boolean | void;
 
@@ -177,7 +179,9 @@ function scrollSubtitleRowToCenter(
 }
 
 export interface SubtitleListPanelProps {
+  projectId?: string;
   timeline: TimelineDoc;
+  selectedItemId?: string | null;
   activeTrackId: TrackId;
   captionTracks: readonly TrackId[];
   onChangeTrackId: (trackId: TrackId) => void;
@@ -192,6 +196,7 @@ export interface SubtitleListPanelProps {
   onSelectCue?: (cueId: string | null, opts?: { fromPlaybackFollow?: boolean }) => void;
   onSeekFrame?: (frame: number) => void;
   onUpdateCaptions: (args: Record<string, unknown>) => Promise<UpdateCaptionsResult>;
+  onSaveItemTranscript?: (itemId: string, words: TranscriptWord[]) => Promise<void>;
   onOpenTranscriptWorkspace?: () => void;
   onToast?: (msg: string) => void;
 }
@@ -771,7 +776,9 @@ const SubtitleCueRow = memo(function SubtitleCueRow({
 });
 
 export const SubtitleListPanel = memo(function SubtitleListPanel({
+  projectId,
   timeline,
+  selectedItemId = null,
   activeTrackId,
   captionTracks,
   onChangeTrackId,
@@ -786,6 +793,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
   onSelectCue,
   onSeekFrame,
   onUpdateCaptions,
+  onSaveItemTranscript,
   onOpenTranscriptWorkspace,
   onToast,
 }: SubtitleListPanelProps) {
@@ -868,6 +876,7 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
   });
 
   const [followPlayhead, setFollowPlayhead] = useState(true);
+  const [scriptMatchOpen, setScriptMatchOpen] = useState(false);
   const [replaceOpen, setReplaceOpen] = useState(false);
   const [shiftOpen, setShiftOpen] = useState(false);
   const [findText, setFindText] = useState('');
@@ -1915,6 +1924,17 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
           <span>{tt('导入SRT', 'SRT')}</span>
         </button>
 
+        <button
+          type="button"
+          className="zrjd-btn zrjd-btn-sm"
+          disabled={disabled || locked}
+          title={tt('粘贴纯文本逐字稿并自动匹配生成字幕', 'Paste script text and align to audio')}
+          onClick={() => setScriptMatchOpen(true)}
+        >
+          <FileText size={12} />
+          <span>{tt('文稿匹配', 'Script')}</span>
+        </button>
+
         {!hideReplaceAction && (
           <button
             type="button"
@@ -2142,6 +2162,15 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
               type="button"
               className="zrjd-btn zrjd-btn-sm"
               disabled={disabled || locked}
+              onClick={() => setScriptMatchOpen(true)}
+            >
+              <FileText size={13} />
+              <span>{tt('粘贴文稿匹配', 'Match Script Text')}</span>
+            </button>
+            <button
+              type="button"
+              className="zrjd-btn zrjd-btn-sm"
+              disabled={disabled || locked}
               onClick={() => fileInputRef.current?.click()}
             >
               <Upload size={13} />
@@ -2186,6 +2215,22 @@ export const SubtitleListPanel = memo(function SubtitleListPanel({
           )}
           {visibleCues.map(renderCueRow)}
         </div>
+      )}
+
+      {scriptMatchOpen && (
+        <ScriptCaptionMatchModal
+          open={scriptMatchOpen}
+          projectId={projectId}
+          timeline={timeline}
+          activeTrackId={activeTrackId}
+          selectedItemId={selectedItemId}
+          disabled={disabled || locked}
+          onClose={() => setScriptMatchOpen(false)}
+          onUpdateCaptions={onUpdateCaptions}
+          onSaveItemTranscript={onSaveItemTranscript}
+          onSeekFrame={onSeekFrame}
+          onToast={onToast}
+        />
       )}
     </div>
   );

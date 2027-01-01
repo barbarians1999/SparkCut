@@ -56,10 +56,13 @@ export interface AssetServerFontStore {
   resolveFontAsset?(id: string): Promise<{ filePath: string; mimeType?: string } | null>;
 }
 
+export const DEFAULT_ASSET_SERVER_PORT = 47891;
+
 export interface LocalAssetServerOptions {
   readonly distDir: string;
   readonly assetsDir: string;
   readonly publicDir: string;
+  readonly preferredPort?: number;
   readonly getDecodePool: () => DualModeVideoDecodePool | null;
   readonly getHeadlessDescriptor?: () => HeadlessJobDescriptor | null;
   readonly proxyManager?: ProxyManager | null;
@@ -831,13 +834,42 @@ export async function startLocalAssetServer(
     sock.setNoDelay(true);
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      server.removeListener('error', reject);
-      resolve();
+  const listenOnPort = (portToTry: number): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const onError = (err: NodeJS.ErrnoException) => {
+        server.removeListener('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.removeListener('error', onError);
+        resolve();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(portToTry, '127.0.0.1');
     });
-  });
+
+  const preferredPort =
+    typeof options.preferredPort === 'number' &&
+    Number.isInteger(options.preferredPort) &&
+    options.preferredPort > 0
+      ? options.preferredPort
+      : 0;
+
+  if (preferredPort > 0) {
+    try {
+      await listenOnPort(preferredPort);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EADDRINUSE' || code === 'EACCES') {
+        await listenOnPort(0);
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    await listenOnPort(0);
+  }
 
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;

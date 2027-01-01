@@ -328,6 +328,7 @@ export function matchShortcutEvent(
   keymap: Partial<Record<ShortcutActionId, string>>,
   options?: { isMac?: boolean },
 ): ShortcutActionId | null {
+  if (e.isComposing || e.keyCode === 229) return null;
   if (isEditableTarget(e.target)) return null;
 
   const key = eventShortcutKey(e);

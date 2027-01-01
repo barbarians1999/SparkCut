@@ -1,7 +1,7 @@
 import { memo, useMemo, useState, type MutableRefObject } from 'react';
 import { Mic } from 'lucide-react';
 import { CAPTION_STYLES } from '../../../core/catalogs';
-import type { TimelineDoc, TrackId } from '../../../core/types';
+import type { TimelineDoc, TrackId, TranscriptWord } from '../../../core/types';
 import { tCatalog } from '../../i18n/dict';
 import { useT } from '../../i18n/locale';
 import { captionRatioToScale, formatFontSizeScale } from '../../utils/fontSizeScale';
@@ -11,7 +11,9 @@ import { SubtitleListPanel, type UpdateCaptionsResult } from './SubtitleListPane
 const DEFAULT_CAPTION_TRACKS: readonly TrackId[] = ['C1'];
 
 export interface CaptionsTabProps {
+  projectId?: string;
   timeline: TimelineDoc;
+  selectedItemId?: string | null;
   searchQuery: string;
   captionViewMode: 'list' | 'style';
   onChangeCaptionViewMode: (mode: 'list' | 'style') => void;
@@ -24,12 +26,15 @@ export interface CaptionsTabProps {
   onSelectCue?: (cueId: string | null, opts?: { fromPlaybackFollow?: boolean }) => void;
   onSeekFrame?: (frame: number) => void;
   onUpdateCaptions: (args: Record<string, unknown>) => Promise<UpdateCaptionsResult>;
+  onSaveItemTranscript?: (itemId: string, words: TranscriptWord[]) => Promise<void>;
   onOpenTranscriptWorkspace?: () => void;
   onToast?: (msg: string) => void;
 }
 
 export const CaptionsTab = memo(function CaptionsTab({
+  projectId,
   timeline,
+  selectedItemId = null,
   searchQuery,
   captionViewMode,
   onChangeCaptionViewMode,
@@ -42,6 +47,7 @@ export const CaptionsTab = memo(function CaptionsTab({
   onSelectCue,
   onSeekFrame,
   onUpdateCaptions,
+  onSaveItemTranscript,
   onOpenTranscriptWorkspace,
   onToast,
 }: CaptionsTabProps) {
@@ -103,7 +109,9 @@ export const CaptionsTab = memo(function CaptionsTab({
 
       {captionViewMode === 'list' ? (
         <SubtitleListPanel
+          projectId={projectId}
           timeline={timeline}
+          selectedItemId={selectedItemId}
           activeTrackId={effectiveCaptionTrackId}
           captionTracks={captionTracks.length > 0 ? captionTracks : DEFAULT_CAPTION_TRACKS}
           onChangeTrackId={setActiveCaptionTrackId}
@@ -117,6 +125,7 @@ export const CaptionsTab = memo(function CaptionsTab({
           onSelectCue={onSelectCue}
           onSeekFrame={onSeekFrame}
           onUpdateCaptions={onUpdateCaptions}
+          onSaveItemTranscript={onSaveItemTranscript}
           onOpenTranscriptWorkspace={onOpenTranscriptWorkspace}
           onToast={onToast}
         />

@@ -73,6 +73,8 @@ export function ExportHistoryModal({ open, projectId, onClose }: ExportHistoryMo
         return tt('剪辑工程 (.fcpxml)', 'NLE Project (.fcpxml)');
       case 'jianying':
         return tt('剪映草稿', 'Jianying / CapCut Draft');
+      case 'sparkcut':
+        return tt('星火剪工程包 (.sparkcut)', 'SparkCut Package (.sparkcut)');
       default:
         return String(rec.codec);
     }

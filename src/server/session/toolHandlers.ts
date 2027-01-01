@@ -22,6 +22,7 @@ import {
 } from '../../core/projectStore';
 import { timelineDurationFrames, trackKindOf } from '../../core/schema';
 import type { CaptionsData, MediaAsset, ProjectDoc, TimelineDoc, TimelineItem } from '../../core/types';
+import { importProjectPackage, type ProjectPackageScope } from '../../export/projectPackage';
 import { probeMedia } from '../../media/ffprobe';
 import { probeHwPolicy } from '../../platform/index';
 import { readPackageVersion } from '../../platform/processUtils';
@@ -1068,6 +1069,47 @@ export const TOOL_HANDLERS: Record<string, ToolHandlerEntry> = {
         draftName: typeof args.draftName === 'string' ? args.draftName : undefined,
       });
       return { ...res };
+    },
+  },
+  export_project_package: {
+    readOnly: true,
+    run: async ({ args, ctx }) => {
+      const doc = await resolveDocOnly(ctx.lockManager, args);
+      const scope: ProjectPackageScope = args.scope === 'used' ? 'used' : 'all';
+      const res = await ctx.exportRunner.exportProjectPackage({
+        projectId: doc.id,
+        projectDoc: doc,
+        outputPath: typeof args.outputPath === 'string' ? args.outputPath : undefined,
+        scope,
+        includeVersions: args.includeVersions === true,
+        name: typeof args.name === 'string' ? args.name : undefined,
+      });
+      return { ok: true, ...res };
+    },
+  },
+  import_project_package: {
+    readOnly: false,
+    run: async ({ args, ctx }) => {
+      const packagePath = typeof args.packagePath === 'string' ? args.packagePath.trim() : '';
+      if (!packagePath) {
+        throw new Error('import_project_package 需要提供 packagePath。');
+      }
+      const res = await importProjectPackage({
+        packagePath,
+        dataDir: ctx.lockManager.dataDir,
+        name: typeof args.name === 'string' ? args.name : undefined,
+      });
+      return {
+        ok: true,
+        projectId: res.projectId,
+        projectName: res.projectName,
+        projectDir: res.projectDir,
+        timelineCount: res.timelineCount,
+        mediaFileCount: res.mediaFileCount,
+        importedFontCount: res.importedFontCount,
+        restoredVersionCount: res.restoredVersionCount,
+        warnings: res.warnings,
+      };
     },
   },
   track_export: {

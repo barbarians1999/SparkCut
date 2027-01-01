@@ -11,6 +11,7 @@ import {
   captionStyleFor,
 } from '../../../../core/catalogs';
 import type { CaptionsData, ClipBlendMode, TimelineDoc, TimelineItem } from '../../../../core/types';
+import { resolveTextStyle } from '../../../../layers/textAndShapes';
 import { PillSelect } from '../../ui/PillSelect';
 import { SegmentedTabsContainer } from '../../ui/SegmentedTabs';
 import { tCatalog } from '../../../i18n/dict';
@@ -84,6 +85,24 @@ export interface BasicTabProps {
   renderFrameTimingFields: RenderFrameTimingFields;
 }
 
+function hasActiveTextAnnotation(rawProps: Record<string, unknown> | undefined): boolean {
+  const resolved = resolveTextStyle(rawProps ?? {});
+  return (
+    resolved.strikeAnimated ||
+    resolved.highlightAnimated ||
+    resolved.underlineMode !== 'none'
+  );
+}
+
+function parseUnderlineTimesInput(raw: string): number[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  return trimmed
+    .split(/[,，\s]+/)
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n >= 0);
+}
+
 export function BasicTab({
   timeline,
   primaryItem,
@@ -126,10 +145,28 @@ export function BasicTab({
   const [textBgCardOpen, setTextBgCardOpen] = useState(
     () => Number(primaryItem.props?.backgroundOpacity ?? 0) > 0,
   );
+  const [textAnnotationOpen, setTextAnnotationOpen] = useState(
+    () => primaryItem.kind === 'text' && hasActiveTextAnnotation(primaryItem.props),
+  );
+  const [underlineTimesDraft, setUnderlineTimesDraft] = useState(() =>
+    resolveTextStyle(primaryItem.props ?? {}).underlineLineTimesSec.join(', '),
+  );
+  const underlineTimesEditingRef = useRef(false);
 
   useEffect(() => {
     setTextBgCardOpen(Number(primaryItem.props?.backgroundOpacity ?? 0) > 0);
+    setTextAnnotationOpen(
+      primaryItem.kind === 'text' && hasActiveTextAnnotation(primaryItem.props),
+    );
   }, [primaryItem.id]);
+
+  useEffect(() => {
+    if (!underlineTimesEditingRef.current) {
+      setUnderlineTimesDraft(
+        resolveTextStyle(primaryItem.props ?? {}).underlineLineTimesSec.join(', '),
+      );
+    }
+  }, [primaryItem.id, primaryItem.props?.underlineLineTimesSec]);
 
   useEffect(() => {
     if (!textContentComposingRef.current) {
@@ -165,6 +202,25 @@ export function BasicTab({
     const strokeW = Number(props.strokeWidth ?? 0);
     const shadowEnabled = props.shadowEnabled !== false;
     const bgOpacity = Number(props.backgroundOpacity ?? 0);
+    const resolvedText = resolveTextStyle(props);
+    const clipDurSec = Math.max(
+      0.5,
+      Number(((primaryItem.durationInFrames || 150) / Math.max(1, timeline.fps || 30)).toFixed(2)),
+    );
+    const maxAnnoStartSec = Math.min(
+      60,
+      Math.max(
+        10,
+        Math.ceil(clipDurSec),
+        Math.ceil(resolvedText.strikeStartSec),
+        Math.ceil(resolvedText.highlightStartSec),
+      ),
+    );
+    const commitUnderlineTimes = () => {
+      const parsed = parseUnderlineTimesInput(underlineTimesDraft);
+      setUnderlineTimesDraft(parsed.join(', '));
+      void commitPropsPatch({ underlineLineTimesSec: parsed });
+    };
 
     return (
       <Section
@@ -186,7 +242,13 @@ export function BasicTab({
             strokeColor: '#111111',
             strokeWidth: 0,
             shadowEnabled: true,
+            shadowOpacity: 55,
+            shadowBlur: 16,
             backgroundOpacity: 0,
+            accentBarPosition: 'none',
+            strikeAnimated: false,
+            highlightAnimated: false,
+            underlineMode: 'none',
           })
         }
       >
@@ -200,9 +262,20 @@ export function BasicTab({
               const preset = TEXT_STYLE_PRESETS.find((entry) => entry.id === val);
               if (!preset) return;
               void commitPropsPatch({
+                strikeAnimated: false,
+                highlightAnimated: false,
+                underlineMode: 'none',
                 textStylePreset: preset.id,
                 ...preset.patch,
               });
+              if (
+                preset.patch.strikeAnimated === true ||
+                preset.patch.highlightAnimated === true ||
+                (typeof preset.patch.underlineMode === 'string' &&
+                  preset.patch.underlineMode !== 'none')
+              ) {
+                setTextAnnotationOpen(true);
+              }
             }}
             options={[
               { value: '', label: tt('自定义样式', 'Custom') },
@@ -559,6 +632,270 @@ export function BasicTab({
                 )}
               </>
             )}
+          </div>
+        </details>
+
+        <details
+          className="zrjd-insp-subdetails"
+          open={textAnnotationOpen}
+          onToggle={(e) => setTextAnnotationOpen((e.currentTarget as HTMLDetailsElement).open)}
+        >
+          <summary>{tt('动态标注 / 划线', 'Animated Annotations')}</summary>
+          <div className="zrjd-insp-subdetails-body">
+            <label className="zrjd-check-row">
+              <input
+                type="checkbox"
+                disabled={controlsDisabled}
+                checked={resolvedText.strikeAnimated}
+                onChange={(e) =>
+                  void commitPropsPatch(
+                    e.target.checked
+                      ? {
+                          strikeAnimated: true,
+                          strikeColor: resolvedText.strikeColor,
+                          strikeThickness: resolvedText.strikeThickness,
+                          strikeStartSec: resolvedText.strikeStartSec,
+                          strikeDurationSec: resolvedText.strikeDurationSec,
+                        }
+                      : { strikeAnimated: false },
+                  )
+                }
+              />
+              <span>{tt('动态删除线', 'Animated Strikethrough')}</span>
+            </label>
+            {resolvedText.strikeAnimated && (
+              <>
+                <div className="zrjd-insp-style-pills">
+                  <label className="zrjd-insp-color-chip">
+                    <span>{tt('划线颜色', 'Strike Color')}</span>
+                    <input
+                      type="color"
+                      disabled={controlsDisabled}
+                      value={toHexColor(resolvedText.strikeColor, '#c83228')}
+                      onChange={(e) => void commitPropsPatch({ strikeColor: e.target.value })}
+                    />
+                  </label>
+                </div>
+                {renderScalarRow(
+                  tt('划线粗细 (px)', 'Strike Thickness'),
+                  resolvedText.strikeThickness,
+                  2,
+                  24,
+                  1,
+                  (v) => void commitPropsPatch({ strikeThickness: v }),
+                  { defaultValue: 6 },
+                )}
+                {renderScalarRow(
+                  tt('开始时间 (秒)', 'Start Time (s)'),
+                  resolvedText.strikeStartSec,
+                  0,
+                  maxAnnoStartSec,
+                  0.05,
+                  (v) => void commitPropsPatch({ strikeStartSec: Number(v.toFixed(2)) }),
+                  { defaultValue: 0.4, formatVal: (v) => `${v.toFixed(2)}s` },
+                )}
+                {renderScalarRow(
+                  tt('持续时长 (秒)', 'Duration (s)'),
+                  resolvedText.strikeDurationSec,
+                  0.08,
+                  5,
+                  0.05,
+                  (v) => void commitPropsPatch({ strikeDurationSec: Number(v.toFixed(2)) }),
+                  { defaultValue: 0.35, formatVal: (v) => `${v.toFixed(2)}s` },
+                )}
+              </>
+            )}
+
+            <div
+              style={{
+                borderTop: '1px solid var(--border-subtle)',
+                paddingTop: 8,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <label className="zrjd-check-row">
+                <input
+                  type="checkbox"
+                  disabled={controlsDisabled}
+                  checked={resolvedText.highlightAnimated}
+                  onChange={(e) =>
+                    void commitPropsPatch(
+                      e.target.checked
+                        ? {
+                            highlightAnimated: true,
+                            highlightColor: resolvedText.highlightColor,
+                            highlightOpacity: resolvedText.highlightOpacity,
+                            highlightHeightPct: resolvedText.highlightHeightPct,
+                            highlightStartSec: resolvedText.highlightStartSec,
+                            highlightDurationSec: resolvedText.highlightDurationSec,
+                          }
+                        : { highlightAnimated: false },
+                    )
+                  }
+                />
+                <span>{tt('荧光条高亮', 'Animated Highlight')}</span>
+              </label>
+              {resolvedText.highlightAnimated && (
+                <>
+                  <div className="zrjd-insp-style-pills">
+                    <label className="zrjd-insp-color-chip">
+                      <span>{tt('高亮颜色', 'Highlight Color')}</span>
+                      <input
+                        type="color"
+                        disabled={controlsDisabled}
+                        value={toHexColor(resolvedText.highlightColor, '#f5d547')}
+                        onChange={(e) => void commitPropsPatch({ highlightColor: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                  {renderScalarRow(
+                    tt('高亮不透明度 (%)', 'Highlight Opacity'),
+                    resolvedText.highlightOpacity,
+                    0,
+                    100,
+                    1,
+                    (v) => void commitPropsPatch({ highlightOpacity: v }),
+                    { defaultValue: 62, formatVal: (v) => `${Math.round(v)}%` },
+                  )}
+                  {renderScalarRow(
+                    tt('高亮高度 (%)', 'Highlight Height'),
+                    resolvedText.highlightHeightPct,
+                    15,
+                    100,
+                    1,
+                    (v) => void commitPropsPatch({ highlightHeightPct: v }),
+                    { defaultValue: 44, formatVal: (v) => `${Math.round(v)}%` },
+                  )}
+                  {renderScalarRow(
+                    tt('开始时间 (秒)', 'Start Time (s)'),
+                    resolvedText.highlightStartSec,
+                    0,
+                    maxAnnoStartSec,
+                    0.05,
+                    (v) => void commitPropsPatch({ highlightStartSec: Number(v.toFixed(2)) }),
+                    { defaultValue: 0.15, formatVal: (v) => `${v.toFixed(2)}s` },
+                  )}
+                  {renderScalarRow(
+                    tt('持续时长 (秒)', 'Duration (s)'),
+                    resolvedText.highlightDurationSec,
+                    0.08,
+                    5,
+                    0.05,
+                    (v) => void commitPropsPatch({ highlightDurationSec: Number(v.toFixed(2)) }),
+                    { defaultValue: 0.4, formatVal: (v) => `${v.toFixed(2)}s` },
+                  )}
+                </>
+              )}
+            </div>
+
+            <div
+              style={{
+                borderTop: '1px solid var(--border-subtle)',
+                paddingTop: 8,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
+              <label className="zrjd-check-row">
+                <input
+                  type="checkbox"
+                  disabled={controlsDisabled}
+                  checked={resolvedText.underlineMode === 'per-line-baseline'}
+                  onChange={(e) =>
+                    void commitPropsPatch(
+                      e.target.checked
+                        ? {
+                            underlineMode: 'per-line-baseline',
+                            underlineColor: resolvedText.underlineColor,
+                            underlineThickness: resolvedText.underlineThickness,
+                            underlineOffsetPx: resolvedText.underlineOffsetPx,
+                            underlineDurationSec: resolvedText.underlineDurationSec,
+                          }
+                        : { underlineMode: 'none' },
+                    )
+                  }
+                />
+                <span>{tt('动态下划线', 'Animated Underline')}</span>
+              </label>
+              {resolvedText.underlineMode === 'per-line-baseline' && (
+                <>
+                  <div className="zrjd-insp-style-pills">
+                    <label className="zrjd-insp-color-chip">
+                      <span>{tt('下划线颜色', 'Underline Color')}</span>
+                      <input
+                        type="color"
+                        disabled={controlsDisabled}
+                        value={toHexColor(resolvedText.underlineColor, '#a62121')}
+                        onChange={(e) => void commitPropsPatch({ underlineColor: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                  {renderScalarRow(
+                    tt('线条粗细 (px)', 'Line Thickness'),
+                    resolvedText.underlineThickness,
+                    1,
+                    24,
+                    1,
+                    (v) => void commitPropsPatch({ underlineThickness: v }),
+                    { defaultValue: 6 },
+                  )}
+                  {renderScalarRow(
+                    tt('距文字偏移 (px)', 'Baseline Offset'),
+                    resolvedText.underlineOffsetPx,
+                    0,
+                    32,
+                    1,
+                    (v) => void commitPropsPatch({ underlineOffsetPx: v }),
+                    { defaultValue: 5 },
+                  )}
+                  {renderScalarRow(
+                    tt('持续时长 (秒)', 'Duration (s)'),
+                    resolvedText.underlineDurationSec,
+                    0.05,
+                    5,
+                    0.05,
+                    (v) => void commitPropsPatch({ underlineDurationSec: Number(v.toFixed(2)) }),
+                    { defaultValue: 0.35, formatVal: (v) => `${v.toFixed(2)}s` },
+                  )}
+                  <label className="zrjd-field">
+                    <span>{tt('逐行开始时间 (秒)', 'Per-Line Start (s)')}</span>
+                    <input
+                      type="text"
+                      className="zrjd-input zrjd-input-sm"
+                      disabled={controlsDisabled}
+                      placeholder="0.2, 0.8"
+                      title={tt(
+                        '逗号分隔每行开始秒数，留空立即显示',
+                        'Comma-separated start seconds per line; leave blank for immediate',
+                      )}
+                      value={underlineTimesDraft}
+                      onFocus={() => {
+                        underlineTimesEditingRef.current = true;
+                      }}
+                      onChange={(e) => setUnderlineTimesDraft(e.target.value)}
+                      onBlur={() => {
+                        underlineTimesEditingRef.current = false;
+                        commitUnderlineTimes();
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          underlineTimesEditingRef.current = false;
+                          commitUnderlineTimes();
+                          e.currentTarget.blur();
+                        } else if (e.key === 'Escape') {
+                          underlineTimesEditingRef.current = false;
+                          setUnderlineTimesDraft(resolvedText.underlineLineTimesSec.join(', '));
+                          e.currentTarget.blur();
+                        }
+                      }}
+                    />
+                  </label>
+                </>
+              )}
+            </div>
           </div>
         </details>
 

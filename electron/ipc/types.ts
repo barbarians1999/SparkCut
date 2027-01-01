@@ -1,5 +1,6 @@
 import type { BrowserWindow } from 'electron';
 import type { AppSettings, CliInstallResult } from '../../src/app/types';
+import type { PlayheadStateMap, ProjectPlayheadSnapshot } from '../../src/core/playheadStateStore';
 import type { ProjectDoc } from '../../src/core/types';
 import type { AudioAssetCache } from '../../src/media/AudioAssetCache';
 import type { ProxyManager } from '../../src/media/ProxyManager';
@@ -42,6 +43,14 @@ export interface MainIpcContext {
   getDirectoryWatch: () => DirectoryWatchController | null;
   getAppSettings: () => AppSettings;
   updateAppSettings: (patch: Partial<AppSettings>) => Promise<AppSettings>;
+  getPlayheadStates: () => PlayheadStateMap;
+  getProjectPlayheadState: (projectId: string) => ProjectPlayheadSnapshot | null;
+  saveProjectPlayheadState: (
+    projectId: string,
+    timelineId: string,
+    frame: number,
+  ) => Promise<ProjectPlayheadSnapshot | null>;
+  clearProjectPlayheadState: (projectId: string) => Promise<void>;
   enqueueProjectAudioAssets: (doc: ProjectDoc) => void;
   syncImportedFontsToRegistry: () => Promise<ImportedFontRecord[]>;
   getActiveProjectMediaPaths: () => Promise<string[]>;

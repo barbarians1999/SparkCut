@@ -154,7 +154,13 @@ export const AuthoringTab = memo(function AuthoringTab({
           const bgCss = bgOp > 0 ? String(st.backgroundColor ?? '#111111') : 'transparent';
           const applyCardStyle = () => {
             if (selectedItem?.kind === 'text' && onUpdateTextProps) {
-              void onUpdateTextProps(selectedItem.id, { ...st });
+              void onUpdateTextProps(selectedItem.id, {
+                accentBarPosition: 'none',
+                strikeAnimated: false,
+                highlightAnimated: false,
+                underlineMode: 'none',
+                ...st,
+              });
               onToast?.(tt('已套用文字样式：{name}', 'Applied style: {name}', { name: card.name }));
             } else {
               void onAddAuthoredItem({

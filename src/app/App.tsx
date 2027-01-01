@@ -16,15 +16,20 @@ import type {
   TimelineItem,
   TimelineLinkGroup,
   TrackId,
+  TranscriptWord,
   TransitionDirection,
   ZoomShape,
 } from '../core/types';
 import {
   clampRestoredPlayheadFrame,
   clearProjectPlayheadState,
+  hydrateProjectPlayheadCache,
   loadProjectPlayheadState,
+  mergeProjectPlayheadSnapshot,
   resolveRestoredProjectPlayhead,
   saveProjectPlayheadState,
+  shouldPersistPlayheadForOwner,
+  type PlayheadOwner,
 } from './utils/projectPlayheadMemory';
 import { stripIpcErrorPrefix } from './utils/formatErrorMessage';
 import { AudioPlaybackEngine } from './audio/AudioPlaybackEngine';
@@ -77,6 +82,7 @@ import {
   resolveUnlockedTargetTrack,
   trackKindOfTimeline,
   type ClipFxClipboard,
+  type TimelineToolMode,
 } from './components/timeline/timelineUtils';
 import type { DragCollisionMode } from '../core/types';
 import { hasExplicitLocalePref, setLocale, useT } from './i18n/locale';
@@ -301,6 +307,26 @@ export function App() {
   const [loadingDash, setLoadingDash] = useState(true);
   const [refreshingDash, setRefreshingDash] = useState(false);
   const [refreshingProject, setRefreshingProject] = useState(false);
+  const [importingPackage, setImportingPackage] = useState(false);
+  const [importPackageProgress, setImportPackageProgress] = useState<number | null>(null);
+  const [exportingPackageId, setExportingPackageId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!importingPackage) {
+      setImportPackageProgress(null);
+      return;
+    }
+    const onPkgProg = window.zrjdApi?.onProjectPackageProgress;
+    if (typeof onPkgProg !== 'function') return;
+    const unsub = onPkgProg((ev) => {
+      if (typeof ev?.progress === 'number' && Number.isFinite(ev.progress)) {
+        setImportPackageProgress(Math.max(0, Math.min(100, Math.round(ev.progress * 100))));
+      }
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [importingPackage]);
 
   const [activeProject, setActiveProject] = useState<ProjectDoc | null>(null);
   const [activeTimelineId, setActiveTimelineId] = useState<string>('main');
@@ -320,7 +346,7 @@ export function App() {
   const [selectedCueId, setSelectedCueId] = useState<string | null>(null);
   const [selectedCueSeq, setSelectedCueSeq] = useState(0);
   const [selectedSubTarget, setSelectedSubTarget] = useState<ActiveSubSelection | null>(null);
-  const [activeTool, setActiveTool] = useState<'select' | 'blade' | 'ripple' | 'slip'>('select');
+  const [activeTool, setActiveTool] = useState<TimelineToolMode>('select');
   const [timelineNavStack, setTimelineNavStack] = useState<string[]>([]);
   const [zoomPxPerSec, setZoomPxPerSec] = useState(40);
   const timelineZoomActionsRef = useRef<{
@@ -334,6 +360,9 @@ export function App() {
     lock: null,
     alive: false,
   });
+  const [readOnlyAcknowledgedProjectId, setReadOnlyAcknowledgedProjectId] = useState<string | null>(
+    null,
+  );
   const [showExport, setShowExport] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const [showVersions, setShowVersions] = useState(false);
@@ -556,13 +585,23 @@ export function App() {
   const proxyContextKeyRef = useRef<string>('');
   const lastPlayheadPersistAtRef = useRef(0);
   const playheadPersistTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const playheadOwnerRef = useRef<PlayheadOwner>({ projectId: null, timelineId: null });
+
+  const cancelPendingPlayheadPersist = useCallback(() => {
+    if (playheadPersistTimerRef.current !== null) {
+      clearTimeout(playheadPersistTimerRef.current);
+      playheadPersistTimerRef.current = null;
+    }
+  }, []);
 
   const persistCurrentPlayhead = useCallback(
     (projectId?: string | null, timelineId?: string | null, frame?: number) => {
       if (runtimeConfigRef.current?.smokeMode) return;
-      const pid = projectId ?? activeProjectIdRef.current;
-      const tid = timelineId ?? activeTimelineIdRef.current;
-      const fr = frame ?? playheadFrameRef.current;
+      const hasExplicitTarget = projectId !== undefined || timelineId !== undefined;
+      if (!hasExplicitTarget && !playheadOwnerRef.current.projectId) return;
+      const pid = projectId ?? playheadOwnerRef.current.projectId ?? activeProjectIdRef.current;
+      const tid = timelineId ?? playheadOwnerRef.current.timelineId ?? activeTimelineIdRef.current;
+      const fr = frame ?? getPlayheadFrame();
       if (!pid || !tid) return;
       saveProjectPlayheadState(pid, tid, fr);
       lastPlayheadPersistAtRef.current = Date.now();
@@ -574,44 +613,48 @@ export function App() {
     const pid = activeProject?.id;
     const tid = activeTimelineId;
     if (!pid || !tid || runtimeConfig?.smokeMode) {
-      if (playheadPersistTimerRef.current !== null) {
-        clearTimeout(playheadPersistTimerRef.current);
-        playheadPersistTimerRef.current = null;
-      }
+      cancelPendingPlayheadPersist();
       return;
     }
 
-    if (!effectivePlaying) {
-      if (playheadPersistTimerRef.current !== null) {
-        clearTimeout(playheadPersistTimerRef.current);
-        playheadPersistTimerRef.current = null;
-      }
+    const persistIfOwned = () => {
+      if (!shouldPersistPlayheadForOwner(playheadOwnerRef.current, pid, tid)) return;
       persistCurrentPlayhead(pid, tid, getPlayheadFrame());
+    };
+
+    if (!effectivePlaying) {
+      cancelPendingPlayheadPersist();
+      persistIfOwned();
       const unsub = subscribePlayhead(() => {
+        if (!shouldPersistPlayheadForOwner(playheadOwnerRef.current, pid, tid)) return;
         if (playheadPersistTimerRef.current !== null) return;
         playheadPersistTimerRef.current = setTimeout(() => {
           playheadPersistTimerRef.current = null;
-          persistCurrentPlayhead(pid, tid, getPlayheadFrame());
+          persistIfOwned();
         }, 200);
       });
       return () => {
         unsub();
-        if (playheadPersistTimerRef.current !== null) {
-          clearTimeout(playheadPersistTimerRef.current);
-          playheadPersistTimerRef.current = null;
-        }
-        persistCurrentPlayhead(pid, tid, getPlayheadFrame());
+        cancelPendingPlayheadPersist();
+        persistIfOwned();
       };
     }
 
     const timer = setInterval(() => {
-      persistCurrentPlayhead(pid, tid, getPlayheadFrame());
+      persistIfOwned();
     }, 2000);
     return () => {
       clearInterval(timer);
-      persistCurrentPlayhead(pid, tid, getPlayheadFrame());
+      persistIfOwned();
     };
-  }, [activeProject?.id, activeTimelineId, effectivePlaying, runtimeConfig?.smokeMode, persistCurrentPlayhead]);
+  }, [
+    activeProject?.id,
+    activeTimelineId,
+    effectivePlaying,
+    runtimeConfig?.smokeMode,
+    cancelPendingPlayheadPersist,
+    persistCurrentPlayhead,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -864,6 +907,15 @@ export function App() {
       void refreshImportedFonts(cfg);
 
       void window.zrjdApi
+        .getPlayheadStates?.()
+        .then((states) => {
+          if (!cancelled && states) {
+            hydrateProjectPlayheadCache(states);
+          }
+        })
+        .catch(() => {});
+
+      void window.zrjdApi
         .getHwPolicy()
         .then((hw) => {
           if (!cancelled) setHwPolicy(hw);
@@ -883,11 +935,12 @@ export function App() {
 
   useEffect(() => {
     const unsub = window.zrjdApi?.onWindowHidden?.(() => {
+      persistCurrentPlayhead();
       setIsPlaying(false);
       setShuttleSpeed(0);
     });
     return typeof unsub === 'function' ? unsub : undefined;
-  }, []);
+  }, [persistCurrentPlayhead]);
 
   // Forward timeline/preview playback activity to main-process ProxyManager
   useEffect(() => {
@@ -908,6 +961,16 @@ export function App() {
         }
         enqueueProjectProxies(doc);
         if (!preserveEditorState) {
+          if (
+            playheadOwnerRef.current.projectId &&
+            playheadOwnerRef.current.projectId !== doc.id
+          ) {
+            cancelPendingPlayheadPersist();
+            persistCurrentPlayhead();
+          }
+          if (!runtimeConfigRef.current?.smokeMode) {
+            mergeProjectPlayheadSnapshot(doc.id, res.playheadState);
+          }
           const restored = runtimeConfigRef.current?.smokeMode
             ? { timelineId: doc.activeTimelineId, frame: 0 }
             : resolveRestoredProjectPlayhead(
@@ -919,9 +982,33 @@ export function App() {
                   return tl ? Math.max(0, timelineDurationFrames(tl) - 1) : 0;
                 },
               );
+          cancelPendingPlayheadPersist();
+          playheadOwnerRef.current = { projectId: doc.id, timelineId: restored.timelineId };
+          activeProjectIdRef.current = doc.id;
+          activeTimelineIdRef.current = restored.timelineId;
           playheadFrameRef.current = restored.frame;
+          const restoredNavStack: string[] = [];
+          if (restored.timelineId !== doc.activeTimelineId) {
+            const candidateParents = [
+              doc.activeTimelineId,
+              ...Object.keys(doc.timelines).filter((tid) => tid !== doc.activeTimelineId),
+            ];
+            for (const parentTid of candidateParents) {
+              if (parentTid === restored.timelineId) continue;
+              const parentTl = doc.timelines[parentTid];
+              if (
+                parentTl &&
+                Object.values(parentTl.items).some(
+                  (it) => it.kind === 'sequence' && it.timelineId === restored.timelineId,
+                )
+              ) {
+                restoredNavStack.push(parentTid);
+                break;
+              }
+            }
+          }
           setActiveTimelineId(restored.timelineId);
-          setTimelineNavStack([]);
+          setTimelineNavStack(restoredNavStack);
           resetPlayheadStore(restored.frame);
           setSelectedIds([]);
           setSelectedItemId(null);
@@ -936,6 +1023,9 @@ export function App() {
         } else {
           const prevTlId = activeTimelineIdRef.current;
           const nextTlId = doc.timelines[prevTlId] ? prevTlId : doc.activeTimelineId;
+          playheadOwnerRef.current = { projectId: doc.id, timelineId: nextTlId };
+          activeProjectIdRef.current = doc.id;
+          activeTimelineIdRef.current = nextTlId;
           setActiveTimelineId(nextTlId);
           const nextTl = doc.timelines[nextTlId] ?? Object.values(doc.timelines)[0];
           const nextItems = nextTl?.items ?? {};
@@ -955,7 +1045,7 @@ export function App() {
         return null;
       }
     },
-    [enqueueProjectProxies, showToast],
+    [cancelPendingPlayheadPersist, enqueueProjectProxies, persistCurrentPlayhead, showToast],
   );
 
   const handleRefreshDashboard = useCallback(async () => {
@@ -1125,9 +1215,15 @@ export function App() {
 
   // Poll project lock status to reflect external MCP/CLI editing sessions
   useEffect(() => {
-    if (!activeProject || runtimeConfig?.smokeMode) return;
+    if (!activeProject || runtimeConfig?.smokeMode) {
+      setLockStatus({ locked: false, lock: null, alive: false });
+      setReadOnlyAcknowledgedProjectId(null);
+      return;
+    }
     let alive = true;
     const projectId = activeProject.id;
+    setLockStatus({ locked: false, lock: null, alive: false });
+    setReadOnlyAcknowledgedProjectId((prev) => (prev === projectId ? prev : null));
     const check = () => {
       void window.zrjdApi
         .getProjectLock(projectId)
@@ -1392,6 +1488,8 @@ export function App() {
       const prevTlId = activeTimelineIdRef.current;
       const nextTlId = doc.timelines[prevTlId] ? prevTlId : doc.activeTimelineId;
       if (nextTlId !== prevTlId) {
+        playheadOwnerRef.current = { projectId: doc.id, timelineId: nextTlId };
+        activeTimelineIdRef.current = nextTlId;
         setActiveTimelineId(nextTlId);
       }
       const nextTl = doc.timelines[nextTlId] ?? Object.values(doc.timelines)[0];
@@ -1657,9 +1755,32 @@ export function App() {
     [runUiToolWithResult],
   );
 
+  const handleTakeoverProjectLock = useCallback(async () => {
+    const proj = activeProjectRef.current;
+    if (!proj) return;
+    await runUiTool('recover_edit_session', { force: true });
+    try {
+      const st = await window.zrjdApi.getProjectLock(proj.id);
+      setLockStatus((prev) => (isSameProjectLockStatus(prev, st) ? prev : st));
+      const stillExternal = Boolean(st.locked && st.lock && st.lock.owner !== 'ui');
+      if (!stillExternal) {
+        setReadOnlyAcknowledgedProjectId((prev) => (prev === proj.id ? null : prev));
+      }
+    } catch {
+      // keep existing lockStatus if re-check fails
+    }
+  }, [runUiTool]);
+
   const handleOpenTranscriptWorkspace = useCallback(() => {
     setShowTranscriptWorkspace(true);
   }, []);
+
+  const handleSaveItemTranscript = useCallback(
+    async (itemId: string, words: TranscriptWord[]) => {
+      await runUiTool('edit_item', { updates: [{ itemId, transcript: words }] });
+    },
+    [runUiTool],
+  );
 
   const getLivePlayheadFrame = useCallback(() => getPlayheadFrame(), []);
 
@@ -2760,6 +2881,12 @@ export function App() {
       case 'toolSelect':
         setActiveTool('select');
         return;
+      case 'toolSelectRight':
+        setActiveTool('select-right');
+        return;
+      case 'toolSelectLeft':
+        setActiveTool('select-left');
+        return;
       case 'toolBlade':
         setActiveTool('blade');
         return;
@@ -3186,9 +3313,10 @@ export function App() {
   };
 
   const handleHideToBackground = useCallback(() => {
+    persistCurrentPlayhead();
     setIsPlaying(false);
     setShuttleSpeed(0);
-  }, []);
+  }, [persistCurrentPlayhead]);
 
   const updateBannerEl =
     availableUpdate?.ok && availableUpdate.hasUpdate && !updateBannerDismissed && !showSettings ? (
@@ -3293,14 +3421,19 @@ export function App() {
   const switchActiveTimeline = useCallback(
     (tid: string) => {
       const proj = activeProjectRef.current;
-      if (!proj) return;
-      persistCurrentPlayhead();
+      if (!proj || !proj.timelines[tid]) return;
+      const departingTid = activeTimelineIdRef.current;
+      if (tid === departingTid) return;
+      cancelPendingPlayheadPersist();
+      persistCurrentPlayhead(proj.id, departingTid, getPlayheadFrame());
       const targetTl = proj.timelines[tid];
       const maxFrame = targetTl ? Math.max(0, timelineDurationFrames(targetTl) - 1) : 0;
       const saved = runtimeConfigRef.current?.smokeMode
         ? null
         : loadProjectPlayheadState(proj.id);
       const restoredFrame = clampRestoredPlayheadFrame(saved?.frames?.[tid] ?? 0, maxFrame);
+      playheadOwnerRef.current = { projectId: proj.id, timelineId: tid };
+      activeTimelineIdRef.current = tid;
       playheadFrameRef.current = restoredFrame;
       setIsPlaying(false);
       setShuttleSpeed(0);
@@ -3310,7 +3443,7 @@ export function App() {
       setSelectedCueId(null);
       handleSelectItemIds([]);
     },
-    [handleSelectItemIds, persistCurrentPlayhead],
+    [cancelPendingPlayheadPersist, handleSelectItemIds, persistCurrentPlayhead],
   );
 
   const handleSelectLibraryAsset = useCallback((asset: MediaAsset) => {
@@ -3909,6 +4042,62 @@ export function App() {
               showToast(err instanceof Error ? err.message : String(err));
             }
           }}
+          exportingPackageId={exportingPackageId}
+          importingPackage={importingPackage}
+          importPackageProgress={importPackageProgress}
+          onExportProjectPackage={async (id) => {
+            if (exportingPackageId) return;
+            setExportingPackageId(id);
+            try {
+              const res = await window.zrjdApi.exportProjectPackageDialog(id, { scope: 'all' });
+              if (!res || res.canceled) return;
+              const missingCount = res.missingFiles?.length ?? 0;
+              showToast(
+                missingCount > 0
+                  ? tt(
+                      '工程包已导出（缺失 {n} 个本地文件）',
+                      'Package exported ({n} missing files)',
+                      { n: missingCount },
+                    )
+                  : tt('完整工程包已导出', 'Full project package exported'),
+              );
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            } finally {
+              setExportingPackageId(null);
+            }
+          }}
+          onImportProjectPackage={async () => {
+            if (importingPackage) return;
+            setImportingPackage(true);
+            setImportPackageProgress(0);
+            try {
+              const res = await window.zrjdApi.importProjectPackageDialog();
+              if (!res || res.canceled) return;
+              await refreshProjects();
+              if (res.importedFontCount > 0) {
+                void refreshImportedFonts();
+              }
+              const warnCount = res.warnings?.length ?? 0;
+              showToast(
+                warnCount > 0
+                  ? tt(
+                      '已导入「{name}」（{w} 项提示）',
+                      'Imported "{name}" ({w} notice(s))',
+                      { name: res.projectName, w: warnCount },
+                    )
+                  : tt('已导入工程包「{name}」', 'Imported package "{name}"', {
+                      name: res.projectName,
+                    }),
+              );
+              await openProjectById(res.projectId, false);
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            } finally {
+              setImportingPackage(false);
+              setImportPackageProgress(null);
+            }
+          }}
           onDeleteProject={async (id, permanent) => {
             try {
               await window.zrjdApi.deleteProject(id, {
@@ -3994,7 +4183,10 @@ export function App() {
             />
           )}
         </Suspense>
-        <WindowCloseConfirmDialog onHideToBackground={handleHideToBackground} />
+        <WindowCloseConfirmDialog
+          onConfirmClose={() => persistCurrentPlayhead()}
+          onHideToBackground={handleHideToBackground}
+        />
         {(updateBannerEl || toast) && (
           <div className="zrjd-toast-stack">
             {updateBannerEl}
@@ -4059,7 +4251,9 @@ export function App() {
         }}
         onRefreshProject={handleRefreshActiveProject}
         onBackToDashboard={() => {
+          cancelPendingPlayheadPersist();
           persistCurrentPlayhead();
+          playheadOwnerRef.current = { projectId: null, timelineId: null };
           setIsPlaying(false);
           setShuttleSpeed(0);
           setTimelineNavStack([]);
@@ -4097,7 +4291,7 @@ export function App() {
             showToast(err instanceof Error ? err.message : String(err));
           }
         }}
-        onRecoverLock={() => void runUiTool('recover_edit_session', { force: true })}
+        onRecoverLock={() => void handleTakeoverProjectLock()}
         onOpenExport={() => {
           setIsPlaying(false);
           setShuttleSpeed(0);
@@ -4118,16 +4312,20 @@ export function App() {
       {externalLocked && !runtimeConfig?.smokeMode && (
         <MultiWindowConflictBanner
           lockStatus={lockStatus}
-          onTakeover={async () => {
-            await runUiTool('recover_edit_session', { force: true });
-          }}
+          readOnlyAcknowledged={readOnlyAcknowledgedProjectId === activeProject.id}
+          onContinueReadOnly={() => setReadOnlyAcknowledgedProjectId(activeProject.id)}
+          onTakeover={handleTakeoverProjectLock}
           onBackToList={() => {
+            cancelPendingPlayheadPersist();
             persistCurrentPlayhead();
+            playheadOwnerRef.current = { projectId: null, timelineId: null };
             setIsPlaying(false);
             setShuttleSpeed(0);
             setTimelineNavStack([]);
             setSelectedIds([]);
             setSelectedItemId(null);
+            setReadOnlyAcknowledgedProjectId(null);
+            setLockStatus({ locked: false, lock: null, alive: false });
             setActiveProject(null);
             void refreshProjects();
           }}
@@ -4223,6 +4421,7 @@ export function App() {
           onAddAuthoredItem={handleLibraryAddAuthoredItem}
           onUpdateTextProps={handleLibraryUpdateTextProps}
           onUpdateCaptions={handleUpdateCaptions}
+          onSaveItemTranscript={handleSaveItemTranscript}
           onOpenTranscriptWorkspace={handleOpenTranscriptWorkspace}
           onSeekFrame={seekToFrame}
           selectedCueId={selectedCueId}
@@ -4825,7 +5024,10 @@ export function App() {
         )}
       </Suspense>
 
-      <WindowCloseConfirmDialog onHideToBackground={handleHideToBackground} />
+      <WindowCloseConfirmDialog
+        onConfirmClose={() => persistCurrentPlayhead()}
+        onHideToBackground={handleHideToBackground}
+      />
 
       {(updateBannerEl || toast) && (
         <div className="zrjd-toast-stack">

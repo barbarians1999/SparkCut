@@ -26,6 +26,13 @@ import type { ProjectSummary } from '../core/projectStore';
 import type { MediaAsset, ProjectDoc } from '../core/types';
 import type { FcpxmlExportResult } from '../export/fcpxml';
 import type { JianyingDraftExportResult, JianyingDraftRootInfo } from '../export/jianyingDraft';
+import type {
+  ExportProjectPackageResult,
+  ImportProjectPackageResult,
+  ProjectPackageEstimate,
+  ProjectPackageProgressEvent,
+  ProjectPackageScope,
+} from '../export/projectPackage';
 import type { SubtitleExportResult } from '../export/subtitleExport';
 import type { AsrEnvironmentInfo, AsrProgressEvent, LocalAsrResult } from '../media/LocalAsrService';
 import type { LoudnessAnalysisResult } from '../media/LoudnessNormalizer';
@@ -237,7 +244,24 @@ export interface ZrjdApi {
     ok: boolean;
     doc: ProjectDoc;
     history?: { undoDepth: number; redoDepth: number };
+    playheadState?: {
+      activeTimelineId: string;
+      frames: Record<string, number>;
+      updatedAt: number;
+    } | null;
   }>;
+  getPlayheadStates?: () => Promise<
+    Record<
+      string,
+      {
+        activeTimelineId: string;
+        frames: Record<string, number>;
+        updatedAt: number;
+      }
+    >
+  >;
+  savePlayheadState?: (projectId: string, timelineId: string, frame: number) => void;
+  clearPlayheadState?: (projectId: string) => Promise<{ ok: boolean } | void>;
   deleteProject: (
     projectId: string,
     opts?: { permanent?: boolean; fromTrash?: boolean },
@@ -367,6 +391,36 @@ export interface ZrjdApi {
     draftName?: string;
   }) => Promise<JianyingDraftExportResult & { renderId: string }>;
   detectJianyingDraftRoots: () => Promise<{ ok: boolean; roots: JianyingDraftRootInfo[] }>;
+
+  // SparkCut Project Package (.sparkcut) Export & Import
+  estimateProjectPackage: (params: {
+    projectId: string;
+    scope?: ProjectPackageScope;
+    includeVersions?: boolean;
+  }) => Promise<ProjectPackageEstimate>;
+  exportProjectPackage: (params: {
+    projectId: string;
+    outputPath?: string;
+    scope?: ProjectPackageScope;
+    includeVersions?: boolean;
+    name?: string;
+  }) => Promise<ExportProjectPackageResult & { renderId: string }>;
+  exportProjectPackageDialog: (
+    projectId: string,
+    opts?: { scope?: ProjectPackageScope; includeVersions?: boolean },
+  ) => Promise<
+    | { canceled: true }
+    | ({ canceled: false; renderId: string } & ExportProjectPackageResult)
+  >;
+  importProjectPackageDialog: () => Promise<
+    | { canceled: true }
+    | ({ canceled: false; ok: boolean } & ImportProjectPackageResult)
+  >;
+  importProjectPackage: (
+    packagePath: string,
+    opts?: { name?: string },
+  ) => Promise<{ ok: boolean } & ImportProjectPackageResult>;
+  onProjectPackageProgress: (callback: (event: ProjectPackageProgressEvent) => void) => () => void;
 
   // Phase 4 Local ASR, Silence, Scene Detection & Loudness Normalization
   discoverAsrEnvironment: (opts?: {

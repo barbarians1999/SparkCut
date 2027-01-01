@@ -15,6 +15,8 @@ import {
   ArrowUp,
   Bookmark,
   ChevronDown,
+  ChevronsLeft,
+  ChevronsRight,
   Copy,
   Crosshair,
   Eye,
@@ -66,7 +68,7 @@ import type { AudioPlaybackEngine } from '../audio/AudioPlaybackEngine';
 import { AudioLevelMeter } from './preview/AudioLevelMeter';
 import { useT } from '../i18n/locale';
 import { SegmentedTabsContainer } from './ui/SegmentedTabs';
-import { formatShortcutForDisplay } from '../shortcuts';
+import { formatShortcutForDisplay, useShortcuts } from '../shortcuts';
 import { setPlaybackActivity, usePlaybackBusy } from '../renderer/playbackActivity';
 import {
   getPlayheadFrame as getStorePlayheadFrame,
@@ -109,6 +111,7 @@ import {
   canMoveTrackInGroup,
   clampSlipSourceFrame,
   clampTimelineZoom,
+  collectDirectionalSelectionIds,
   collectSnapTargets,
   computeAnchoredScrollLeft,
   computePlayheadZoomAnchor,
@@ -502,7 +505,8 @@ export function TimelinePanel({
     return () => ro.disconnect();
   }, [onOpenSceneDetect, onOpenTranscriptWorkspace, onSetAspectRatio]);
 
-  // Tool mode state (select | blade | ripple | slip)
+  // Tool mode state (select | select-right | select-left | blade | ripple | slip)
+  const { keymap } = useShortcuts();
   const [internalTool, setInternalTool] = useState<TimelineToolMode>('select');
   const activeTool = controlledTool ?? internalTool;
   const setActiveTool = useCallback(
@@ -512,6 +516,30 @@ export function TimelinePanel({
     },
     [onActiveToolChange],
   );
+  const isDirectionalSelectTool = activeTool === 'select-right' || activeTool === 'select-left';
+  const [isSingleTrackShift, setIsSingleTrackShift] = useState(false);
+
+  useEffect(() => {
+    if (!isDirectionalSelectTool) {
+      setIsSingleTrackShift(false);
+      return;
+    }
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Shift') setIsSingleTrackShift(true);
+    };
+    const onKeyUp = (ev: KeyboardEvent) => {
+      if (ev.key === 'Shift') setIsSingleTrackShift(false);
+    };
+    const onBlur = () => setIsSingleTrackShift(false);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [isDirectionalSelectTool]);
 
   // Proxy Control Capsule state (queue status + smooth/original mode)
   const [internalPreviewQualityMode, setInternalPreviewQualityMode] = useState<'smooth' | 'original'>('smooth');
@@ -1700,6 +1728,39 @@ export function TimelinePanel({
 
     if (e.button !== 0) return;
 
+    if (activeTool === 'select-right' || activeTool === 'select-left') {
+      const direction = activeTool === 'select-right' ? 'right' : 'left';
+      const clickFrame = frameFromClientX(e.clientX);
+      const hit = trackFromClientY(e.clientY);
+      let ids: string[];
+      if (e.shiftKey) {
+        if (!hit.trackId) {
+          commitSelection([]);
+          handleSelectCue(null);
+          handleSelectTransition(null);
+          return;
+        }
+        if (timeline.tracks[hit.trackId]?.locked) {
+          notify(tt('该轨道已锁定，无法选中', 'Track is locked'));
+          return;
+        }
+        ids = collectDirectionalSelectionIds(timeline, {
+          direction,
+          pivotFrame: clickFrame,
+          singleTrackId: hit.trackId,
+        });
+      } else {
+        ids = collectDirectionalSelectionIds(timeline, {
+          direction,
+          pivotFrame: clickFrame,
+        });
+      }
+      commitSelection(ids);
+      handleSelectCue(null);
+      handleSelectTransition(null);
+      return;
+    }
+
     const canvasRect = e.currentTarget.getBoundingClientRect();
     const startX = e.clientX - canvasRect.left;
     const startY = e.clientY - canvasRect.top;
@@ -1789,54 +1850,92 @@ export function TimelinePanel({
       return;
     }
 
-    // Selection handling (Ctrl/Cmd toggle, Shift range, or plain select)
-    if (e.ctrlKey || e.metaKey) {
-      const curSelected = effectiveSelectedIdsRef.current;
-      const exists = curSelected.includes(item.id);
-      const next = exists
-        ? curSelected.filter((id) => id !== item.id)
-        : [...curSelected, item.id];
-      commitSelection(next);
-      selectionAnchorRef.current = item.id;
-      return;
+    // Directional track select tools (select-right / select-left); Shift restricts to clicked track
+    let directionalSelectedIds: string[] | null = null;
+    let effectiveMode: 'move' | 'trim-left' | 'trim-right' = mode;
+    let wasAlreadyMultiSelected = false;
+
+    if (activeTool === 'select-right' || activeTool === 'select-left') {
+      effectiveMode = 'move';
+      const direction = activeTool === 'select-right' ? 'right' : 'left';
+      const singleTrackId = e.shiftKey ? item.track : null;
+      if (singleTrackId && trackLocked) {
+        notify(tt('该轨道已锁定，无法选中', 'Track is locked'));
+        return;
+      }
+      const pivotFrame =
+        direction === 'right'
+          ? item.startFrame
+          : item.startFrame + Math.max(1, item.durationInFrames);
+      const ids = collectDirectionalSelectionIds(timeline, {
+        direction,
+        pivotFrame,
+        singleTrackId,
+        clickedItemId: trackLocked ? null : item.id,
+      });
+      commitSelection(ids);
+      selectionAnchorRef.current = ids.includes(item.id) ? item.id : (ids[0] ?? null);
+      if (disabled || trackLocked || ids.length === 0) {
+        if (trackLocked && !singleTrackId && ids.length === 0) {
+          notify(tt('该轨道已锁定，无法选中', 'Track is locked'));
+        }
+        return;
+      }
+      directionalSelectedIds = ids;
     }
 
-    if (e.shiftKey && selectionAnchorRef.current && timeline.items[selectionAnchorRef.current]) {
-      const anchor = timeline.items[selectionAnchorRef.current]!;
-      const lo = Math.min(anchor.startFrame, item.startFrame);
-      const hi = Math.max(
-        anchor.startFrame + anchor.durationInFrames,
-        item.startFrame + item.durationInFrames,
-      );
-      const rangeIds: string[] = [];
-      for (const trackId of timeline.trackOrder) {
-        if (timeline.tracks[trackId]?.locked) continue;
-        const hits = querySortedTrackWindow(timelineIndices.tracks.get(trackId), lo, hi);
-        for (const h of hits) {
-          if (h.end > lo && h.start < hi) {
-            rangeIds.push(h.id);
+    if (!directionalSelectedIds) {
+      // Selection handling (Ctrl/Cmd toggle, Shift range, or plain select)
+      if (e.ctrlKey || e.metaKey) {
+        const curSelected = effectiveSelectedIdsRef.current;
+        const exists = curSelected.includes(item.id);
+        const next = exists
+          ? curSelected.filter((id) => id !== item.id)
+          : [...curSelected, item.id];
+        commitSelection(next);
+        selectionAnchorRef.current = item.id;
+        return;
+      }
+
+      if (e.shiftKey && selectionAnchorRef.current && timeline.items[selectionAnchorRef.current]) {
+        const anchor = timeline.items[selectionAnchorRef.current]!;
+        const lo = Math.min(anchor.startFrame, item.startFrame);
+        const hi = Math.max(
+          anchor.startFrame + anchor.durationInFrames,
+          item.startFrame + item.durationInFrames,
+        );
+        const rangeIds: string[] = [];
+        for (const trackId of timeline.trackOrder) {
+          if (timeline.tracks[trackId]?.locked) continue;
+          const hits = querySortedTrackWindow(timelineIndices.tracks.get(trackId), lo, hi);
+          for (const h of hits) {
+            if (h.end > lo && h.start < hi) {
+              rangeIds.push(h.id);
+            }
           }
         }
+        commitSelection(rangeIds);
+        return;
       }
-      commitSelection(rangeIds);
-      return;
-    }
 
-    const wasAlreadyMultiSelected =
-      mode === 'move' && effectiveSelectedIdSet.has(item.id) && effectiveSelectedIds.length > 1;
-    if (!effectiveSelectedIdSet.has(item.id)) {
-      commitSelection([item.id]);
-    }
-    selectionAnchorRef.current = item.id;
+      wasAlreadyMultiSelected =
+        effectiveMode === 'move' &&
+        effectiveSelectedIdSet.has(item.id) &&
+        effectiveSelectedIds.length > 1;
+      if (!effectiveSelectedIdSet.has(item.id)) {
+        commitSelection([item.id]);
+      }
+      selectionAnchorRef.current = item.id;
 
-    if (disabled || trackLocked) {
-      if (wasAlreadyMultiSelected) commitSelection([item.id]);
-      if (trackLocked) notify(tt('该轨道已锁定，无法修改', 'Track is locked'));
-      return;
+      if (disabled || trackLocked) {
+        if (wasAlreadyMultiSelected) commitSelection([item.id]);
+        if (trackLocked) notify(tt('该轨道已锁定，无法修改', 'Track is locked'));
+        return;
+      }
     }
 
     // Slip mode (activeTool === 'slip' or Alt-drag on move)
-    if (mode === 'move' && (activeTool === 'slip' || e.altKey)) {
+    if (!directionalSelectedIds && effectiveMode === 'move' && (activeTool === 'slip' || e.altKey)) {
       const originX = e.clientX;
       let latestDeltaFrames = 0;
       let slipScrubActive = false;
@@ -1905,15 +2004,17 @@ export function TimelinePanel({
       return;
     }
 
-    // Collect items participating in this drag (multi-select + group + main-track linkage) in O(N)
-    const activeIds = effectiveSelectedIdSet.has(item.id)
-      ? expandGroupSelectionFast(timeline, effectiveSelectedIds, timelineIndices.groupByItemId)
-      : expandGroupSelectionFast(timeline, [item.id], timelineIndices.groupByItemId);
+    // Collect items participating in this drag (directional select / multi-select + group + main-track linkage) in O(N)
+    const activeIds = directionalSelectedIds
+      ? expandGroupSelectionFast(timeline, directionalSelectedIds, timelineIndices.groupByItemId)
+      : effectiveSelectedIdSet.has(item.id)
+        ? expandGroupSelectionFast(timeline, effectiveSelectedIds, timelineIndices.groupByItemId)
+        : expandGroupSelectionFast(timeline, [item.id], timelineIndices.groupByItemId);
     const activeIdSet = new Set(activeIds);
 
     const mainTrackId = getMainTrackId(timeline);
     const linkedFollowerIds: string[] = [];
-    if (mode === 'move' && linkage) {
+    if (effectiveMode === 'move' && linkage) {
       const seedIds = [...activeIds];
       for (const id of seedIds) {
         const it = timeline.items[id];
@@ -1967,15 +2068,15 @@ export function TimelinePanel({
     // Compute neighbor edge bounds for smooth clamping during single-clip edge trim in 'forbid' mode
     let prevNeighborEndFrame: number | null = null;
     let nextNeighborStartFrame: number | null = null;
-    if ((mode === 'trim-left' || mode === 'trim-right') && dragCollisionMode === 'forbid') {
+    if ((effectiveMode === 'trim-left' || effectiveMode === 'trim-right') && dragCollisionMode === 'forbid') {
       const trackEntries = timelineIndices.tracks.get(item.track)?.sortedEntries ?? [];
       for (const entry of trackEntries) {
         if (excludeSet.has(entry.id)) continue;
-        if (mode === 'trim-left' && entry.end <= origStart) {
+        if (effectiveMode === 'trim-left' && entry.end <= origStart) {
           if (prevNeighborEndFrame === null || entry.end > prevNeighborEndFrame) {
             prevNeighborEndFrame = entry.end;
           }
-        } else if (mode === 'trim-right' && entry.start >= origStart + origDur) {
+        } else if (effectiveMode === 'trim-right' && entry.start >= origStart + origDur) {
           if (nextNeighborStartFrame === null || entry.start < nextNeighborStartFrame) {
             nextNeighborStartFrame = entry.start;
           }
@@ -2010,7 +2111,7 @@ export function TimelinePanel({
         { track?: TrackId; startFrame: number; durationInFrames: number }
       > = {};
 
-      if (mode === 'move') {
+      if (effectiveMode === 'move') {
         let delta = Math.max(-minOrigStart, rawDeltaFrames);
 
         if (snapping) {
@@ -2092,7 +2193,7 @@ export function TimelinePanel({
             reason: 'locked',
           };
         }
-      } else if (mode === 'trim-left') {
+      } else if (effectiveMode === 'trim-left') {
         const isFiniteMedia =
           item.kind === 'video' ||
           item.kind === 'audio' ||
@@ -2209,13 +2310,13 @@ export function TimelinePanel({
       latestForbidden = nextForbidden;
       const primaryNext = nextOverrides[item.id]!;
       const capturedTrimTip =
-        mode === 'trim-left' || mode === 'trim-right'
+        effectiveMode === 'trim-left' || effectiveMode === 'trim-right'
           ? {
-              side: mode === 'trim-left' ? ('left' as const) : ('right' as const),
+              side: effectiveMode === 'trim-left' ? ('left' as const) : ('right' as const),
               startFrame: primaryNext.startFrame,
               durationInFrames: primaryNext.durationInFrames,
               deltaFrames:
-                mode === 'trim-left'
+                effectiveMode === 'trim-left'
                   ? primaryNext.startFrame - origStart
                   : primaryNext.durationInFrames - origDur,
               clientX: ev.clientX,
@@ -2310,7 +2411,7 @@ export function TimelinePanel({
               origTimelineItem.kind === 'sequence');
           const leftDelta = nextVal.startFrame - orig.startFrame;
           const nextSrcInFrame =
-            mode === 'trim-left' && isFiniteMedia && leftDelta !== 0
+            effectiveMode === 'trim-left' && isFiniteMedia && leftDelta !== 0
               ? Math.max(
                   0,
                   Math.round(
@@ -2324,7 +2425,7 @@ export function TimelinePanel({
             ...(nextVal.track && nextVal.track !== orig.track ? { track: nextVal.track } : {}),
             startFrame: nextVal.startFrame,
             durationInFrames: nextVal.durationInFrames,
-            ...(mode === 'trim-left' ? { trimEdge: 'left' as const } : {}),
+            ...(effectiveMode === 'trim-left' ? { trimEdge: 'left' as const } : {}),
             ...(typeof nextSrcInFrame === 'number' ? { srcInFrame: nextSrcInFrame } : {}),
           });
         }
@@ -2333,7 +2434,7 @@ export function TimelinePanel({
       const changedIdSet = new Set(changedUpdates.map((u) => u.itemId));
       const mainTrackIdForCommit = getMainTrackId(timeline);
       const effectiveUpdates =
-        mode === 'move' && linkage
+        effectiveMode === 'move' && linkage
           ? changedUpdates.filter((u) => {
               const origItem = timeline.items[u.itemId];
               if (
@@ -2372,7 +2473,7 @@ export function TimelinePanel({
         }
       }
 
-      const shouldRippleTrim = mode !== 'move' && activeTool === 'ripple';
+      const shouldRippleTrim = effectiveMode !== 'move' && activeTool === 'ripple';
 
       if (onRunTool && (colUpdates.length > 0 || colAdds.length > 0 || colDeletes.length > 0)) {
         const mergedUpdates = new Map<string, Record<string, unknown>>();
@@ -3096,22 +3197,56 @@ export function TimelinePanel({
             )}
           </div>
 
-          {/* Tool Modes (Select A / Blade B / Ripple N / Slip U) */}
+          {/* Tool Modes (Select / Track Select Right / Track Select Left / Blade / Ripple / Slip) */}
           <SegmentedTabsContainer activeKey={activeTool} className="zrjd-btn-group zrjd-tl-tool-group" role="group" aria-label={tt('剪辑工具模式', 'Edit Tools')}>
             <button
               type="button"
               className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${activeTool === 'select' ? ' is-active' : ''}`}
               onClick={() => setActiveTool('select')}
-              title={tt('选择工具 (A)', 'Select (A)')}
+              title={tt('选择工具 ({key})', 'Select ({key})', {
+                key: formatShortcutForDisplay(keymap.toolSelect),
+              })}
             >
               <MousePointer2 size={13} />
             </button>
             <span className="zrjd-btn-group-divider" aria-hidden="true" />
             <button
               type="button"
+              data-tool="select-right"
+              className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${activeTool === 'select-right' ? ' is-active' : ''}`}
+              aria-label={tt('向右全选工具', 'Track Select Forward')}
+              onClick={() => setActiveTool('select-right')}
+              title={tt(
+                '向右全选 ({key}) — 点击选中向右全部未锁定轨道，按住 Shift 仅选当前轨道',
+                'Track Select Forward ({key}) — Click to select right on all unlocked tracks, Shift+click for single track',
+                { key: formatShortcutForDisplay(keymap.toolSelectRight) },
+              )}
+            >
+              <ChevronsRight size={14} />
+            </button>
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <button
+              type="button"
+              data-tool="select-left"
+              className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${activeTool === 'select-left' ? ' is-active' : ''}`}
+              aria-label={tt('向左全选工具', 'Track Select Backward')}
+              onClick={() => setActiveTool('select-left')}
+              title={tt(
+                '向左全选 ({key}) — 点击选中向左全部未锁定轨道，按住 Shift 仅选当前轨道',
+                'Track Select Backward ({key}) — Click to select left on all unlocked tracks, Shift+click for single track',
+                { key: formatShortcutForDisplay(keymap.toolSelectLeft) },
+              )}
+            >
+              <ChevronsLeft size={14} />
+            </button>
+            <span className="zrjd-btn-group-divider" aria-hidden="true" />
+            <button
+              type="button"
               className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${activeTool === 'blade' ? ' is-active' : ''}`}
               onClick={() => setActiveTool('blade')}
-              title={tt('刀片切分工具 (B)', 'Blade (B)')}
+              title={tt('刀片切分工具 ({key})', 'Blade ({key})', {
+                key: formatShortcutForDisplay(keymap.toolBlade),
+              })}
             >
               <Scissors size={13} />
             </button>
@@ -3120,7 +3255,9 @@ export function TimelinePanel({
               type="button"
               className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${activeTool === 'ripple' ? ' is-active' : ''}`}
               onClick={() => setActiveTool('ripple')}
-              title={tt('波纹修剪工具 (N)', 'Ripple Trim (N)')}
+              title={tt('波纹修剪工具 ({key})', 'Ripple Trim ({key})', {
+                key: formatShortcutForDisplay(keymap.toolRipple),
+              })}
             >
               <MoveHorizontal size={13} />
             </button>
@@ -3129,7 +3266,9 @@ export function TimelinePanel({
               type="button"
               className={`zrjd-btn zrjd-btn-sm zrjd-tl-tool-btn${activeTool === 'slip' ? ' is-active' : ''}`}
               onClick={() => setActiveTool('slip')}
-              title={tt('滑移工具 (U) — 或按住 Alt 拖动片段', 'Slip (U) — or Alt-drag')}
+              title={tt('滑移工具 ({key}) — 或按住 Alt 拖动片段', 'Slip ({key}) — or Alt-drag', {
+                key: formatShortcutForDisplay(keymap.toolSlip),
+              })}
             >
               <ArrowLeftRight size={13} />
               <span style={{ fontSize: 11, fontWeight: 600 }}>{tt('滑移', 'Slip')}</span>
@@ -4130,6 +4269,7 @@ export function TimelinePanel({
             customHeights={customHeights}
             disabled={disabled}
             activeTool={activeTool}
+            isSingleTrackShift={isSingleTrackShift}
             effectiveSelectedIdSet={effectiveSelectedIdSet}
             selectedTransitionId={effectiveSelectedTransitionId}
             selectedCueId={selectedCueId}

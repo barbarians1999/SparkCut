@@ -44,6 +44,12 @@ contextBridge.exposeInMainWorld('zrjdApi', {
     ipcRenderer.invoke('zrjd:rename-project', projectId, name),
   getProjectLock: (projectId: string) =>
     ipcRenderer.invoke('zrjd:get-project-lock', projectId),
+  getPlayheadStates: () => ipcRenderer.invoke('zrjd:get-playhead-states'),
+  savePlayheadState: (projectId: string, timelineId: string, frame: number) => {
+    ipcRenderer.send('zrjd:save-playhead-state-now', projectId, timelineId, frame);
+  },
+  clearPlayheadState: (projectId: string) =>
+    ipcRenderer.invoke('zrjd:clear-playhead-state', projectId),
   executeTool: (toolName: string, args: Record<string, unknown> = {}) =>
     ipcRenderer.invoke('zrjd:execute-tool', toolName, args),
   importFilesDialog: (
@@ -203,6 +209,36 @@ contextBridge.exposeInMainWorld('zrjdApi', {
   exportJianyingDraft: (params: Record<string, unknown>) =>
     ipcRenderer.invoke('zrjd:export-jianying-draft', params),
   detectJianyingDraftRoots: () => ipcRenderer.invoke('zrjd:detect-jianying-draft-roots'),
+
+  // SparkCut Project Package (.sparkcut) Export & Import
+  estimateProjectPackage: (params: {
+    projectId: string;
+    scope?: 'all' | 'used';
+    includeVersions?: boolean;
+  }) => ipcRenderer.invoke('zrjd:estimate-project-package', params),
+  exportProjectPackage: (params: {
+    projectId: string;
+    outputPath?: string;
+    scope?: 'all' | 'used';
+    includeVersions?: boolean;
+    name?: string;
+  }) => ipcRenderer.invoke('zrjd:export-project-package', params),
+  exportProjectPackageDialog: (
+    projectId: string,
+    opts?: { scope?: 'all' | 'used'; includeVersions?: boolean },
+  ) => ipcRenderer.invoke('zrjd:export-project-package-dialog', projectId, opts),
+  importProjectPackageDialog: () => ipcRenderer.invoke('zrjd:import-project-package-dialog'),
+  importProjectPackage: (packagePath: string, opts?: { name?: string }) =>
+    ipcRenderer.invoke('zrjd:import-project-package', packagePath, opts),
+  onProjectPackageProgress: (callback: (event: Record<string, unknown>) => void) => {
+    const listener = (_ev: Electron.IpcRendererEvent, payload: Record<string, unknown>) => {
+      callback(payload);
+    };
+    ipcRenderer.on('zrjd:project-package-progress', listener);
+    return () => {
+      ipcRenderer.removeListener('zrjd:project-package-progress', listener);
+    };
+  },
 
   // Phase 4 Local ASR, Silence, Scene Detection & Loudness
   discoverAsrEnvironment: (opts?: Record<string, unknown>) =>

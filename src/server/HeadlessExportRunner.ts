@@ -16,6 +16,15 @@ import {
   type JianyingDraftExportResult,
   type JianyingDraftRootInfo,
 } from '../export/jianyingDraft';
+import {
+  estimateProjectPackage as estimateProjectPackageCore,
+  exportProjectPackage as exportProjectPackageCore,
+  PROJECT_PACKAGE_EXT,
+  type ExportProjectPackageResult,
+  type ProjectPackageEstimate,
+  type ProjectPackageProgressEvent,
+  type ProjectPackageScope,
+} from '../export/projectPackage';
 import { exportSubtitlesFromTimeline, type SubtitleExportResult } from '../export/subtitleExport';
 import {
   buildFfmpegAudioFilterScript,
@@ -1064,6 +1073,82 @@ export class HeadlessExportRunner {
       fps: timeline.fps,
       outputPath: res.draftPath,
       bytes: contentStat?.size ?? 0,
+      durationMs: Date.now() - t0,
+      createdAt: now,
+      finishedAt: now,
+    });
+    return { ...res, renderId };
+  }
+
+  async estimateProjectPackage(opts: {
+    projectId: string;
+    projectDoc?: ProjectDoc;
+    scope?: ProjectPackageScope;
+    includeVersions?: boolean;
+  }): Promise<ProjectPackageEstimate> {
+    return estimateProjectPackageCore({
+      projectId: opts.projectId,
+      projectDoc: opts.projectDoc,
+      dataDir: this.dataDir,
+      scope: opts.scope,
+      includeVersions: opts.includeVersions,
+    });
+  }
+
+  async exportProjectPackage(opts: {
+    projectId: string;
+    projectDoc?: ProjectDoc;
+    outputPath?: string;
+    scope?: ProjectPackageScope;
+    includeVersions?: boolean;
+    appVersion?: string;
+    name?: string;
+    onProgress?: (ev: ProjectPackageProgressEvent) => void;
+  }): Promise<ExportProjectPackageResult & { renderId: string }> {
+    const t0 = Date.now();
+    const doc = opts.projectDoc ?? (await readProject(opts.projectId, this.dataDir));
+    const renderId = `pkg-${Date.now()}-${randomUUID().slice(0, 6)}`;
+    const exportsRoot = getExportsRoot(this.dataDir);
+    await mkdir(exportsRoot, { recursive: true });
+    const safeName = (opts.name?.trim() || doc.name).replace(/[\\/:*?"<>|]/g, '_');
+    let outputPath = path.resolve(
+      opts.outputPath?.trim() || path.join(exportsRoot, `${safeName}.${PROJECT_PACKAGE_EXT}`),
+    );
+    if (!outputPath.toLowerCase().endsWith(`.${PROJECT_PACKAGE_EXT}`)) {
+      outputPath = `${outputPath}.${PROJECT_PACKAGE_EXT}`;
+    }
+
+    const res = await exportProjectPackageCore({
+      projectId: doc.id,
+      projectDoc: doc,
+      outputPath,
+      dataDir: this.dataDir,
+      scope: opts.scope,
+      includeVersions: opts.includeVersions,
+      appVersion: opts.appVersion,
+      onProgress: opts.onProgress,
+    });
+
+    const now = new Date().toISOString();
+    const timeline = doc.timelines[doc.activeTimelineId] ?? Object.values(doc.timelines)[0];
+    const totalFrames = timeline ? timelineDurationFrames(timeline) : 0;
+    await saveHistoryRecord(this.dataDir, {
+      renderId,
+      projectId: doc.id,
+      timelineId: timeline?.id ?? doc.activeTimelineId,
+      format: 'project_package',
+      codec: 'sparkcut',
+      status: 'completed',
+      progress: 1,
+      currentFrame: totalFrames,
+      totalFrames,
+      startFrame: 0,
+      endFrameExclusive: totalFrames,
+      width: timeline?.width ?? 0,
+      height: timeline?.height ?? 0,
+      fps: timeline?.fps ?? 30,
+      outputPath: res.outputPath,
+      bytes: res.bytes,
       durationMs: Date.now() - t0,
       createdAt: now,
       finishedAt: now,

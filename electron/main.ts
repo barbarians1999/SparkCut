@@ -12,6 +12,14 @@ import {
   resolveRebuildableCacheRoot,
   resolveUserDataRoot,
 } from '../src/core/paths';
+import {
+  applyPlayheadUpdate,
+  loadPlayheadStateMapSync,
+  removeProjectPlayheadFromMap,
+  savePlayheadStateMapAtomic,
+  type PlayheadStateMap,
+  type ProjectPlayheadSnapshot,
+} from '../src/core/playheadStateStore';
 import { atomicWriteFile, readProject } from '../src/core/projectStore';
 import type { ProjectDoc } from '../src/core/types';
 import { sharedFontRegistry } from '../src/layers/FontRegistry';
@@ -28,7 +36,11 @@ import {
   type HttpMcpServerHandle,
 } from '../src/server/McpServer';
 import { SessionEngine } from '../src/server/SessionEngine';
-import { startLocalAssetServer, type LocalAssetServerHandle } from './assetServer';
+import {
+  DEFAULT_ASSET_SERVER_PORT,
+  startLocalAssetServer,
+  type LocalAssetServerHandle,
+} from './assetServer';
 import { DirectoryWatchController } from './directoryWatch';
 import { runHeadlessExportMode } from './headlessWorker';
 import { registerAiIpc } from './ipc/aiIpc';
@@ -221,11 +233,13 @@ async function runDesktopApp(): Promise<void> {
   const adapter = getPlatformAdapter();
   const dataDir = resolveUserDataRoot();
   const settingsPath = path.join(dataDir, 'app-settings.json');
+  const playheadStatePath = path.join(dataDir, 'project-playheads.json');
   const tempAudioDir = path.join(os.tmpdir(), 'zrjd2-audio-chunks');
   const cacheDir = resolveRebuildableCacheRoot();
   const managedTestRoot = resolveManagedTestRoot();
 
   let appSettings = loadAppSettingsSync(settingsPath);
+  let playheadStates: PlayheadStateMap = loadPlayheadStateMapSync(playheadStatePath);
   aiWorkerSupervisor.setDisabledCapabilities(appSettings.disabledAiCapabilities ?? []);
 
   let mainWindow: BrowserWindow | null = null;
@@ -237,6 +251,7 @@ async function runDesktopApp(): Promise<void> {
   let directoryWatch: DirectoryWatchController | null = null;
   let unsubExportProgress: (() => void) | null = null;
   let settingsWriteQueue: Promise<unknown> = Promise.resolve();
+  let playheadWriteQueue: Promise<unknown> = Promise.resolve();
   const activeMediaAbortControllers = new Set<AbortController>();
 
   const fontStore = getSharedImportedFontStore({ dataDir });
@@ -382,9 +397,47 @@ async function runDesktopApp(): Promise<void> {
       await assetServer.close().catch(() => {});
       assetServer = null;
     }
+    await playheadWriteQueue.catch(() => {});
   };
 
   let lifecycle!: ReturnType<typeof createWindowLifecycleController>;
+
+  const enqueuePlayheadPersist = (): void => {
+    const snapshotToWrite = playheadStates;
+    playheadWriteQueue = playheadWriteQueue
+      .catch(() => {})
+      .then(async () => {
+        await savePlayheadStateMapAtomic(playheadStatePath, snapshotToWrite);
+      })
+      .catch(() => {});
+  };
+
+  const getPlayheadStates = (): PlayheadStateMap => ({ ...playheadStates });
+
+  const getProjectPlayheadState = (projectId: string): ProjectPlayheadSnapshot | null =>
+    playheadStates[projectId] ?? null;
+
+  const saveProjectPlayheadState = async (
+    projectId: string,
+    timelineId: string,
+    frame: number,
+  ): Promise<ProjectPlayheadSnapshot | null> => {
+    if (!projectId || !timelineId) return null;
+    const { nextMap, snapshot } = applyPlayheadUpdate(playheadStates, projectId, timelineId, frame);
+    playheadStates = nextMap;
+    enqueuePlayheadPersist();
+    await playheadWriteQueue.catch(() => {});
+    return snapshot;
+  };
+
+  const clearProjectPlayheadState = async (projectId: string): Promise<void> => {
+    if (!projectId) return;
+    const nextMap = removeProjectPlayheadFromMap(playheadStates, projectId);
+    if (nextMap === playheadStates) return;
+    playheadStates = nextMap;
+    enqueuePlayheadPersist();
+    await playheadWriteQueue.catch(() => {});
+  };
 
   const updateAppSettings = (patch: Partial<AppSettings> = {}): Promise<AppSettings> => {
     const next = settingsWriteQueue.catch(() => {}).then(async () => {
@@ -444,6 +497,10 @@ async function runDesktopApp(): Promise<void> {
     getDirectoryWatch: () => directoryWatch,
     getAppSettings: () => appSettings,
     updateAppSettings,
+    getPlayheadStates,
+    getProjectPlayheadState,
+    saveProjectPlayheadState,
+    clearProjectPlayheadState,
     enqueueProjectAudioAssets,
     syncImportedFontsToRegistry,
     getActiveProjectMediaPaths,
@@ -461,7 +518,10 @@ async function runDesktopApp(): Promise<void> {
     },
     disposeRuntimeResources,
     flushSettingsWrites: async () => {
-      await settingsWriteQueue.catch(() => {});
+      await Promise.all([
+        settingsWriteQueue.catch(() => {}),
+        playheadWriteQueue.catch(() => {}),
+      ]);
     },
   });
 
@@ -505,10 +565,13 @@ async function runDesktopApp(): Promise<void> {
     }
   });
 
+  const isDefaultDesktopUi = !isSmokeMode && !isHeadlessExport && !isAutomatedCdpMode;
+
   assetServer = await startLocalAssetServer({
     distDir: dirs.distDir,
     assetsDir: dirs.assetsDir,
     publicDir: dirs.publicDir,
+    preferredPort: isDefaultDesktopUi ? DEFAULT_ASSET_SERVER_PORT : 0,
     getDecodePool: () => decodePool,
     proxyManager,
     getQualityMode: () => appSettings.previewQualityMode,

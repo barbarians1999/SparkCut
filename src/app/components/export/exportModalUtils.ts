@@ -16,7 +16,8 @@ export type ExportTabId =
   | 'alpha'
   | 'subtitles'
   | 'fcpxml'
-  | 'jianying';
+  | 'jianying'
+  | 'package';
 
 export type VideoCodecOption = 'h264' | 'hevc' | 'vp8' | 'prores';
 export type AudioCodecOption = 'mp3' | 'wav';
@@ -59,6 +60,7 @@ export const EXPORT_TAB_ORDER: readonly ExportTabId[] = [
   'subtitles',
   'fcpxml',
   'jianying',
+  'package',
 ];
 
 export function defaultJianyingCandidates(platform: string): JianyingRootCandidate[] {
@@ -99,7 +101,7 @@ export function syncOutputPathExtension(currentPath: string, nextExt: string): s
   if (!trimmed) return currentPath;
   const normalizedExt = nextExt.replace(/^\./, '').toLowerCase();
   if (!normalizedExt) return currentPath;
-  return trimmed.replace(/\.(mp4|webm|mov|mp3|wav|srt|txt|fcpxml|xml)$/i, `.${normalizedExt}`);
+  return trimmed.replace(/\.(mp4|webm|mov|mp3|wav|srt|txt|fcpxml|xml|sparkcut)$/i, `.${normalizedExt}`);
 }
 
 export function resolveExportOutputExtension(params: {
@@ -113,6 +115,7 @@ export function resolveExportOutputExtension(params: {
   if (tab === 'alpha') return 'mov';
   if (tab === 'subtitles') return subFormat;
   if (tab === 'fcpxml') return 'fcpxml';
+  if (tab === 'package') return 'sparkcut';
   if (tab === 'video') {
     if (videoCodec === 'vp8') return 'webm';
     if (videoCodec === 'prores') return 'mov';

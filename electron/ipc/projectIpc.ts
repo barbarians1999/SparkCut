@@ -1,8 +1,36 @@
 import { mkdir, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import { ipcMain } from 'electron';
+import { dialog, ipcMain } from 'electron';
 import { isPidAlive, readProject, readProjectLock } from '../../src/core/projectStore';
+import {
+  importProjectPackage,
+  PROJECT_PACKAGE_EXT,
+  type ProjectPackageProgressEvent,
+} from '../../src/export/projectPackage';
 import type { MainIpcContext } from './types';
+
+function createPackageProgressSender(getMainWindow: MainIpcContext['getMainWindow']) {
+  let lastSentAt = 0;
+  let lastPhase = '';
+  return (ev: ProjectPackageProgressEvent) => {
+    const now = Date.now();
+    if (
+      ev.phase === lastPhase &&
+      ev.progress > 0 &&
+      ev.progress < 1 &&
+      now - lastSentAt < 60
+    ) {
+      return;
+    }
+    lastSentAt = now;
+    lastPhase = ev.phase;
+    const win = getMainWindow();
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('zrjd:project-package-progress', ev);
+    }
+  };
+}
 
 const AUDIO_ENQUEUE_TOOLS = new Set([
   'import_asset',
@@ -16,7 +44,15 @@ const AUDIO_ENQUEUE_TOOLS = new Set([
 ]);
 
 export function registerProjectIpc(ctx: MainIpcContext): void {
-  const { sessionEngine, dataDir, enqueueProjectAudioAssets, getMainWindow } = ctx;
+  const {
+    sessionEngine,
+    dataDir,
+    enqueueProjectAudioAssets,
+    getMainWindow,
+    getOwnerWindow,
+    syncImportedFontsToRegistry,
+    dirs,
+  } = ctx;
 
   ipcMain.handle('zrjd:get-status', () => sessionEngine.executeTool('zrjd_status', {}, 'ui'));
 
@@ -34,13 +70,18 @@ export function registerProjectIpc(ctx: MainIpcContext): void {
     const doc = await readProject(projectId, dataDir);
     sessionEngine.targetLoadedProject(doc.id);
     enqueueProjectAudioAssets(doc);
-    return { ok: true, doc, history: sessionEngine.getUiHistoryStats(doc.id) };
+    return {
+      ok: true,
+      doc,
+      history: sessionEngine.getUiHistoryStats(doc.id),
+      playheadState: ctx.getProjectPlayheadState(doc.id),
+    };
   });
 
   ipcMain.handle(
     'zrjd:delete-project',
-    (_ev, projectId: string, opts?: { permanent?: boolean; fromTrash?: boolean }) =>
-      sessionEngine.executeTool(
+    async (_ev, projectId: string, opts?: { permanent?: boolean; fromTrash?: boolean }) => {
+      const res = await sessionEngine.executeTool(
         'delete_project',
         {
           projectId,
@@ -48,8 +89,33 @@ export function registerProjectIpc(ctx: MainIpcContext): void {
           ...(opts?.fromTrash === true ? { fromTrash: true } : {}),
         },
         'ui',
-      ),
+      );
+      if (opts?.permanent === true) {
+        await ctx.clearProjectPlayheadState(projectId).catch(() => {});
+      }
+      return res;
+    },
   );
+
+  ipcMain.handle('zrjd:get-playhead-states', () => ctx.getPlayheadStates());
+
+  ipcMain.handle(
+    'zrjd:save-playhead-state',
+    (_ev, projectId: string, timelineId: string, frame: number) =>
+      ctx.saveProjectPlayheadState(projectId, timelineId, frame),
+  );
+
+  ipcMain.on(
+    'zrjd:save-playhead-state-now',
+    (_ev, projectId: string, timelineId: string, frame: number) => {
+      void ctx.saveProjectPlayheadState(projectId, timelineId, frame).catch(() => {});
+    },
+  );
+
+  ipcMain.handle('zrjd:clear-playhead-state', async (_ev, projectId: string) => {
+    await ctx.clearProjectPlayheadState(projectId);
+    return { ok: true };
+  });
 
   ipcMain.handle('zrjd:restore-project', (_ev, projectId: string) =>
     sessionEngine.executeTool('restore_project', { projectId }, 'ui'),
@@ -64,6 +130,88 @@ export function registerProjectIpc(ctx: MainIpcContext): void {
   ipcMain.handle('zrjd:rename-project', (_ev, projectId: string, name: string) =>
     sessionEngine.executeTool('rename_project', { projectId, name }, 'ui'),
   );
+
+  ipcMain.handle(
+    'zrjd:export-project-package-dialog',
+    async (
+      _ev,
+      projectId: string,
+      opts?: { scope?: 'all' | 'used'; includeVersions?: boolean },
+    ) => {
+      const doc = await readProject(projectId, dataDir);
+      const safeName = doc.name.replace(/[\\/:*?"<>|]/g, '_') || 'project';
+      const ownerWin = getOwnerWindow();
+      const saveOpts: Electron.SaveDialogOptions = {
+        title: '导出星火剪完整工程包',
+        defaultPath: path.join(os.homedir(), 'Videos', `${safeName}.${PROJECT_PACKAGE_EXT}`),
+        filters: [{ name: '星火剪工程包', extensions: [PROJECT_PACKAGE_EXT] }],
+      };
+      const pick = ownerWin
+        ? await dialog.showSaveDialog(ownerWin, saveOpts)
+        : await dialog.showSaveDialog(saveOpts);
+      if (pick.canceled || !pick.filePath) {
+        return { canceled: true };
+      }
+      const sendProgress = createPackageProgressSender(getMainWindow);
+      const res = await sessionEngine.exportRunner.exportProjectPackage({
+        projectId: doc.id,
+        projectDoc: doc,
+        outputPath: pick.filePath,
+        scope: opts?.scope === 'used' ? 'used' : 'all',
+        includeVersions: opts?.includeVersions === true,
+        appVersion: dirs.appVersion,
+        onProgress: sendProgress,
+      });
+      return { canceled: false, ...res };
+    },
+  );
+
+  ipcMain.handle(
+    'zrjd:import-project-package',
+    async (_ev, packagePath: string, opts?: { name?: string }) => {
+      const sendProgress = createPackageProgressSender(getMainWindow);
+      const res = await importProjectPackage({
+        packagePath,
+        dataDir,
+        name: opts?.name,
+        onProgress: sendProgress,
+      });
+      if (res.importedFontCount > 0) {
+        await syncImportedFontsToRegistry().catch(() => {});
+      }
+      enqueueProjectAudioAssets(res.doc);
+      return { ok: true, ...res };
+    },
+  );
+
+  ipcMain.handle('zrjd:import-project-package-dialog', async () => {
+    const ownerWin = getOwnerWindow();
+    const openOpts: Electron.OpenDialogOptions = {
+      title: '导入星火剪工程包',
+      properties: ['openFile'],
+      filters: [
+        { name: '星火剪工程包', extensions: [PROJECT_PACKAGE_EXT] },
+        { name: '所有文件', extensions: ['*'] },
+      ],
+    };
+    const pick = ownerWin
+      ? await dialog.showOpenDialog(ownerWin, openOpts)
+      : await dialog.showOpenDialog(openOpts);
+    if (pick.canceled || !pick.filePaths[0]) {
+      return { canceled: true };
+    }
+    const sendProgress = createPackageProgressSender(getMainWindow);
+    const res = await importProjectPackage({
+      packagePath: pick.filePaths[0],
+      dataDir,
+      onProgress: sendProgress,
+    });
+    if (res.importedFontCount > 0) {
+      await syncImportedFontsToRegistry().catch(() => {});
+    }
+    enqueueProjectAudioAssets(res.doc);
+    return { canceled: false, ok: true, ...res };
+  });
 
   ipcMain.handle('zrjd:get-project-lock', async (_ev, projectId: string) => {
     const lock = await readProjectLock(projectId, dataDir);

@@ -12,6 +12,7 @@ import {
   History,
   Layers,
   Music,
+  Package,
   ShieldCheck,
   X,
   XCircle,
@@ -38,6 +39,12 @@ import { AlphaExportTab } from './export/AlphaExportTab';
 import { SubtitlesExportTab } from './export/SubtitlesExportTab';
 import { FcpxmlExportTab } from './export/FcpxmlExportTab';
 import { JianyingExportTab } from './export/JianyingExportTab';
+import { ProjectPackageExportTab } from './export/ProjectPackageExportTab';
+import type {
+  ProjectPackageEstimate,
+  ProjectPackageProgressEvent,
+  ProjectPackageScope,
+} from '../../export/projectPackage';
 import {
   buildExportStageSteps,
   computeLocalFallbackPreflight,
@@ -127,6 +134,13 @@ export function ExportModal({
   );
   const [jyRootChoice, setJyRootChoice] = useState<string>('auto');
   const [jyCustomDir, setJyCustomDir] = useState<string>('');
+
+  // Tab 7: SparkCut Project Package (.sparkcut)
+  const [pkgScope, setPkgScope] = useState<ProjectPackageScope>('all');
+  const [pkgIncludeVersions, setPkgIncludeVersions] = useState(false);
+  const [pkgEstimate, setPkgEstimate] = useState<ProjectPackageEstimate | null>(null);
+  const [pkgEstimating, setPkgEstimating] = useState(false);
+  const [pkgProgress, setPkgProgress] = useState<ProjectPackageProgressEvent | null>(null);
 
   // Shared settings & output path
   const [outputPath, setOutputPath] = useState('');
@@ -327,6 +341,42 @@ export function ExportModal({
     customBitrateMbps,
     outputPath,
   ]);
+
+  useEffect(() => {
+    if (tab !== 'package') return;
+    let cancelled = false;
+    const estFn = window.zrjdApi?.estimateProjectPackage;
+    if (typeof estFn !== 'function') return;
+    setPkgEstimating(true);
+    void estFn({
+      projectId: project.id,
+      scope: pkgScope,
+      includeVersions: pkgIncludeVersions,
+    })
+      .then((res) => {
+        if (!cancelled && res) setPkgEstimate(res);
+      })
+      .catch(() => {
+        if (!cancelled) setPkgEstimate(null);
+      })
+      .finally(() => {
+        if (!cancelled) setPkgEstimating(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, project.id, pkgScope, pkgIncludeVersions]);
+
+  useEffect(() => {
+    const onPkgProg = window.zrjdApi?.onProjectPackageProgress;
+    if (typeof onPkgProg !== 'function') return;
+    const unsub = onPkgProg((ev) => {
+      setPkgProgress(ev);
+    });
+    return () => {
+      unsub?.();
+    };
+  }, []);
 
   const localFallbackPreflight = useMemo<ExportPreflightEstimate | null>(
     () =>
@@ -553,6 +603,49 @@ export function ExportModal({
             },
           ),
         );
+      } else if (tab === 'package') {
+        setPkgProgress({
+          phase: 'scanning',
+          current: 0,
+          total: 0,
+          bytesDone: 0,
+          bytesTotal: 0,
+          progress: 0,
+        });
+        const payload = {
+          projectId: project.id,
+          scope: pkgScope,
+          includeVersions: pkgIncludeVersions,
+          ...(customOut ? { outputPath: customOut } : {}),
+        };
+        const res =
+          typeof window.zrjdApi?.exportProjectPackage === 'function'
+            ? await window.zrjdApi.exportProjectPackage(payload)
+            : ((await window.zrjdApi.executeTool('export_project_package', payload)) as unknown as {
+                outputPath: string;
+                bytes: number;
+                mediaFileCount: number;
+                fontFileCount: number;
+                versionCount: number;
+                missingFiles?: Array<{ label: string }>;
+              });
+        setCompletedFilePath(String(res.outputPath ?? ''));
+        const missingCount = res.missingFiles?.length ?? 0;
+        const baseMsg = tt(
+          '工程包导出完成 · {m} 个素材 · {s}',
+          'Package exported · {m} media · {s}',
+          { m: Number(res.mediaFileCount ?? 0), s: formatBytes(Number(res.bytes ?? 0)) },
+        );
+        const fontSuffix =
+          Number(res.fontFileCount ?? 0) > 0
+            ? tt(' · {f} 个字体', ' · {f} fonts', { f: Number(res.fontFileCount ?? 0) })
+            : '';
+        const missingSuffix =
+          missingCount > 0
+            ? tt(' · 缺失 {n} 个', ' · {n} missing', { n: missingCount })
+            : '';
+        setCompletedSummary(`${baseMsg}${fontSuffix}${missingSuffix}`);
+        setPkgProgress(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -617,6 +710,7 @@ export function ExportModal({
     { id: 'subtitles', label: tt('字幕稿', 'Subtitles'), icon: Captions },
     { id: 'fcpxml', label: tt('剪辑工程', 'NLE XML'), icon: FileCode2 },
     { id: 'jianying', label: tt('剪映草稿', 'Jianying Draft'), icon: Clapperboard },
+    { id: 'package', label: tt('工程包', 'Package'), icon: Package },
   ];
 
   const activeOutPath = jobState?.status === 'completed' ? jobState.outputPath : completedFilePath;
@@ -796,6 +890,20 @@ export function ExportModal({
                 jyCustomDir={jyCustomDir}
                 onJyCustomDirChange={setJyCustomDir}
                 platform={window.zrjdApi.platform}
+                isRunning={isRunning}
+                tt={tt}
+              />
+            )}
+
+            {tab === 'package' && (
+              <ProjectPackageExportTab
+                scope={pkgScope}
+                onScopeChange={setPkgScope}
+                includeVersions={pkgIncludeVersions}
+                onIncludeVersionsChange={setPkgIncludeVersions}
+                estimate={pkgEstimate}
+                estimating={pkgEstimating}
+                progress={pkgProgress}
                 isRunning={isRunning}
                 tt={tt}
               />

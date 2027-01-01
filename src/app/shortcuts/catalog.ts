@@ -18,6 +18,8 @@ export type ShortcutActionId =
   | 'rippleDelete'
   | 'toggleDisable'
   | 'toolSelect'
+  | 'toolSelectRight'
+  | 'toolSelectLeft'
   | 'toolBlade'
   | 'toolRipple'
   | 'toolSlip'
@@ -96,6 +98,8 @@ export const SHORTCUT_ACTIONS: ReadonlyArray<ShortcutActionDef> = [
 
   // Tools
   { id: 'toolSelect', category: 'tools', labelZh: '选择工具', labelEn: 'Selection Tool' },
+  { id: 'toolSelectRight', category: 'tools', labelZh: '向右全选工具', labelEn: 'Track Select Forward Tool' },
+  { id: 'toolSelectLeft', category: 'tools', labelZh: '向左全选工具', labelEn: 'Track Select Backward Tool' },
   { id: 'toolBlade', category: 'tools', labelZh: '切割工具（刀片）', labelEn: 'Blade Tool' },
   { id: 'toolRipple', category: 'tools', labelZh: '波纹修剪工具', labelEn: 'Ripple Edit Tool' },
   { id: 'toolSlip', category: 'tools', labelZh: '画面滑移工具', labelEn: 'Slip Tool' },
@@ -141,6 +145,8 @@ export const JIANYING_KEYMAP: Readonly<Record<ShortcutActionId, string>> = {
   rippleDelete: 'Shift+Delete',
   toggleDisable: 'V',
   toolSelect: 'A',
+  toolSelectRight: ']',
+  toolSelectLeft: '[',
   toolBlade: 'B',
   toolRipple: 'N',
   toolSlip: 'U',
@@ -170,6 +176,8 @@ export const JIANYING_KEYMAP: Readonly<Record<ShortcutActionId, string>> = {
 export const PREMIERE_KEYMAP: Readonly<Record<ShortcutActionId, string>> = {
   ...JIANYING_KEYMAP,
   toolSelect: 'V',
+  toolSelectRight: 'A',
+  toolSelectLeft: 'Shift+A',
   toolBlade: 'C',
   split: 'Mod+K',
   toolRipple: 'B',

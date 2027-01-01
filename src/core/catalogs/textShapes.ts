@@ -58,6 +58,9 @@ export const TEXT_STYLE_PRESETS: readonly TextStylePreset[] = [
       backgroundPaddingY: 0,
       backgroundRadius: 0,
       accentBarPosition: 'none',
+      strikeAnimated: false,
+      highlightAnimated: false,
+      underlineMode: 'none',
     },
   },
   {
@@ -74,6 +77,9 @@ export const TEXT_STYLE_PRESETS: readonly TextStylePreset[] = [
       backgroundPaddingX: 0,
       backgroundPaddingY: 0,
       accentBarPosition: 'none',
+      strikeAnimated: false,
+      highlightAnimated: false,
+      underlineMode: 'none',
     },
   },
   {
@@ -91,6 +97,9 @@ export const TEXT_STYLE_PRESETS: readonly TextStylePreset[] = [
       backgroundPaddingY: 22,
       backgroundRadius: 14,
       accentBarPosition: 'none',
+      strikeAnimated: false,
+      highlightAnimated: false,
+      underlineMode: 'none',
     },
   },
   {
@@ -114,6 +123,9 @@ export const TEXT_STYLE_PRESETS: readonly TextStylePreset[] = [
       entranceFrames: 12,
       exit: 'fade',
       exitFrames: 8,
+      strikeAnimated: false,
+      highlightAnimated: false,
+      underlineMode: 'none',
     },
   },
   {
@@ -139,6 +151,9 @@ export const TEXT_STYLE_PRESETS: readonly TextStylePreset[] = [
       accentBarPosition: 'left',
       accentBarColor: '#d4af37',
       accentBarWidth: 4,
+      strikeAnimated: false,
+      highlightAnimated: false,
+      underlineMode: 'none',
     },
   },
   {
@@ -164,6 +179,9 @@ export const TEXT_STYLE_PRESETS: readonly TextStylePreset[] = [
       accentBarPosition: 'top',
       accentBarColor: '#a62121',
       accentBarWidth: 4,
+      strikeAnimated: false,
+      highlightAnimated: false,
+      underlineMode: 'none',
     },
   },
   {
@@ -176,6 +194,8 @@ export const TEXT_STYLE_PRESETS: readonly TextStylePreset[] = [
       strikeThickness: 7,
       strikeStartSec: 0.4,
       strikeDurationSec: 0.35,
+      highlightAnimated: false,
+      underlineMode: 'none',
     },
   },
   {
@@ -189,6 +209,8 @@ export const TEXT_STYLE_PRESETS: readonly TextStylePreset[] = [
       highlightHeightPct: 44,
       highlightStartSec: 0.15,
       highlightDurationSec: 0.4,
+      strikeAnimated: false,
+      underlineMode: 'none',
     },
   },
 ];

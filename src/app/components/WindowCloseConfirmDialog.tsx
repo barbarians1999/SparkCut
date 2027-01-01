@@ -40,6 +40,13 @@ export function WindowCloseConfirmDialog({
 
   const respond = useCallback(
     (action: 'cancel' | 'hide' | 'quit') => {
+      if (action === 'quit') {
+        onConfirmClose?.();
+      } else if (action === 'hide') {
+        onHideToBackground?.();
+      } else {
+        onWaitOrReturn?.();
+      }
       const sendResponse = window.zrjdApi?.respondClosePrompt;
       if (ipcRequest && typeof sendResponse === 'function') {
         void sendResponse({
@@ -48,13 +55,6 @@ export function WindowCloseConfirmDialog({
           remember: isIdle && action !== 'cancel' ? remember : false,
         });
         setIpcRequest(null);
-      }
-      if (action === 'quit') {
-        onConfirmClose?.();
-      } else if (action === 'hide') {
-        onHideToBackground?.();
-      } else {
-        onWaitOrReturn?.();
       }
     },
     [ipcRequest, isIdle, remember, onConfirmClose, onHideToBackground, onWaitOrReturn],

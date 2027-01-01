@@ -1548,6 +1548,41 @@ export const MCP_TOOL_CATALOG: readonly CatalogToolEntry[] = [
   {
     category: 'export',
     tool: {
+      name: 'export_project_package',
+      description: 'Export a self-contained SparkCut project package (.sparkcut) bundling project JSON, media assets, custom fonts, and optional version snapshots.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          projectId: { type: 'string' },
+          editSessionId: { type: 'string' },
+          outputPath: { type: 'string' },
+          scope: { type: 'string', enum: ['all', 'used'] },
+          includeVersions: { type: 'boolean' },
+          name: { type: 'string' },
+        },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+  },
+  {
+    category: 'export',
+    tool: {
+      name: 'import_project_package',
+      description: 'Import a self-contained SparkCut project package (.sparkcut) into the local project store with all bundled media and custom fonts restored.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          packagePath: { type: 'string' },
+          name: { type: 'string' },
+        },
+        required: ['packagePath'],
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+  },
+  {
+    category: 'export',
+    tool: {
       name: 'track_export',
       description: 'Check or wait on asynchronous export jobs submitted via submit_render_job.',
       inputSchema: {

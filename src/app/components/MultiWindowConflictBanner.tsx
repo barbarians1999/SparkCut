@@ -1,11 +1,25 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { useT } from '../i18n/locale';
 import type { ProjectLockStatus } from '../types';
 import { ModalShell } from './ui/ModalShell';
 
+export type ConflictBannerMode = 'hidden' | 'modal' | 'readonly-bar';
+
+export function resolveConflictBannerMode(
+  lockStatus: ProjectLockStatus,
+  readOnlyAcknowledged: boolean,
+): ConflictBannerMode {
+  const isExternalConflict = Boolean(
+    lockStatus.locked && lockStatus.lock && lockStatus.lock.owner !== 'ui',
+  );
+  if (!isExternalConflict) return 'hidden';
+  return readOnlyAcknowledged ? 'readonly-bar' : 'modal';
+}
+
 export interface MultiWindowConflictBannerProps {
   lockStatus: ProjectLockStatus;
+  readOnlyAcknowledged?: boolean;
   onContinueReadOnly?: () => void;
   onTakeover: () => Promise<void> | void;
   onBackToList: () => void;
@@ -13,23 +27,20 @@ export interface MultiWindowConflictBannerProps {
 
 export function MultiWindowConflictBanner({
   lockStatus,
+  readOnlyAcknowledged,
   onContinueReadOnly,
   onTakeover,
   onBackToList,
 }: MultiWindowConflictBannerProps) {
   const { tt } = useT();
-  const [dismissed, setDismissed] = useState(false);
+  const [localDismissed, setLocalDismissed] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const lock = lockStatus.lock;
-  const isExternalConflict = Boolean(lockStatus.locked && lock && lock.owner !== 'ui');
-  const sessionKey = lock?.sessionId ?? '';
+  const isDismissed = readOnlyAcknowledged ?? localDismissed;
+  const mode = resolveConflictBannerMode(lockStatus, isDismissed);
 
-  useEffect(() => {
-    setDismissed(false);
-  }, [sessionKey]);
-
-  if (!isExternalConflict || !lock) return null;
+  if (mode === 'hidden' || !lock) return null;
 
   const clientName = (lock as unknown as { clientName?: string }).clientName;
   const ownerLabel =
@@ -54,13 +65,15 @@ export function MultiWindowConflictBanner({
     setBusy(true);
     try {
       await onTakeover();
-      setDismissed(false);
+      if (readOnlyAcknowledged === undefined) {
+        setLocalDismissed(false);
+      }
     } finally {
       setBusy(false);
     }
   };
 
-  if (dismissed) {
+  if (mode === 'readonly-bar') {
     return (
       <div
         role="status"
@@ -137,7 +150,9 @@ export function MultiWindowConflictBanner({
             type="button"
             className="zrjd-btn zrjd-btn-sm"
             onClick={() => {
-              setDismissed(true);
+              if (readOnlyAcknowledged === undefined) {
+                setLocalDismissed(true);
+              }
               onContinueReadOnly?.();
             }}
           >

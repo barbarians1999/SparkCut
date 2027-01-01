@@ -7,11 +7,11 @@ import type { MediaAsset, MediaAssetKind } from '../../core/types';
 import { probeMedia, type MediaProbeResult } from '../../media/ffprobe';
 
 export type ExportFormat = 'video' | 'audio';
-export type ExportHistoryFormat = ExportFormat | 'subtitle' | 'fcpxml' | 'jianying';
+export type ExportHistoryFormat = ExportFormat | 'subtitle' | 'fcpxml' | 'jianying' | 'project_package';
 export type ExportVideoCodec = 'h264' | 'hevc' | 'vp8' | 'prores' | 'prores4444';
 export type ExportAudioCodec = 'mp3' | 'wav';
 export type ExportCodec = ExportVideoCodec | ExportAudioCodec;
-export type ExportHistoryCodec = ExportCodec | 'srt' | 'txt' | 'fcpxml' | 'jianying';
+export type ExportHistoryCodec = ExportCodec | 'srt' | 'txt' | 'fcpxml' | 'jianying' | 'sparkcut';
 export type ExportResolution = '480p' | '720p' | '1080p' | '4k' | '2160p';
 export type ExportHwPolicy = 'auto' | 'off';
 

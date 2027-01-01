@@ -13,7 +13,13 @@ import type {
   TranscriptWord,
 } from '../../../core/types';
 
-export type TimelineToolMode = 'select' | 'blade' | 'ripple' | 'slip';
+export type TimelineToolMode =
+  | 'select'
+  | 'select-right'
+  | 'select-left'
+  | 'blade'
+  | 'ripple'
+  | 'slip';
 
 export interface TimelineFrameWindow {
   startFrame: number;
@@ -869,4 +875,48 @@ export function computeCaptionSeamRollResult(
     rightStartMs: cutMs,
     clamped: cutMs !== desired,
   };
+}
+
+export interface DirectionalSelectionOptions {
+  direction: 'left' | 'right';
+  pivotFrame: number;
+  /** When set (Shift+click), restrict selection to this single track only. */
+  singleTrackId?: TrackId | null;
+  /** Optional clicked clip ID; always included if its track is eligible & unlocked. */
+  clickedItemId?: string | null;
+}
+
+export function collectDirectionalSelectionIds(
+  timeline: Pick<TimelineDoc, 'trackOrder' | 'tracks' | 'itemOrderByTrack' | 'items'>,
+  opts: DirectionalSelectionOptions,
+): string[] {
+  const { direction, pivotFrame, singleTrackId, clickedItemId } = opts;
+  const eligibleTracks: TrackId[] = singleTrackId
+    ? timeline.tracks[singleTrackId] && timeline.tracks[singleTrackId]?.locked !== true
+      ? [singleTrackId]
+      : []
+    : timeline.trackOrder.filter((tid) => timeline.tracks[tid]?.locked !== true);
+
+  if (eligibleTracks.length === 0) return [];
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const tid of eligibleTracks) {
+    const ids = timeline.itemOrderByTrack[tid] ?? [];
+    for (const id of ids) {
+      if (seen.has(id)) continue;
+      const it = timeline.items[id];
+      if (!it) continue;
+      const start = it.startFrame;
+      const end = it.startFrame + Math.max(1, it.durationInFrames);
+      const matched =
+        (clickedItemId != null && it.id === clickedItemId) ||
+        (direction === 'right' ? start >= pivotFrame : end <= pivotFrame);
+      if (matched) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  }
+  return out;
 }

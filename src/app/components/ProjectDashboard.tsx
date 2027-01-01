@@ -7,6 +7,8 @@ import {
   Film,
   FolderOpen,
   Globe,
+  Package,
+  PackageOpen,
   Pencil,
   Plus,
   RefreshCw,
@@ -36,6 +38,11 @@ interface ProjectDashboardProps {
   onOpenProject: (projectId: string) => void;
   onCreateProject: (opts: { name: string; width: number; height: number; fps: number }) => Promise<void>;
   onDuplicateProject: (projectId: string) => Promise<void>;
+  onExportProjectPackage?: (projectId: string) => Promise<void>;
+  onImportProjectPackage?: () => Promise<void>;
+  importingPackage?: boolean;
+  importPackageProgress?: number | null;
+  exportingPackageId?: string | null;
   onDeleteProject: (projectId: string, permanent: boolean) => Promise<void>;
   onRestoreProject: (projectId: string) => Promise<void>;
   onRenameProject?: (projectId: string, name: string) => Promise<void>;
@@ -58,6 +65,11 @@ export function ProjectDashboard({
   onOpenProject,
   onCreateProject,
   onDuplicateProject,
+  onExportProjectPackage,
+  onImportProjectPackage,
+  importingPackage = false,
+  importPackageProgress = null,
+  exportingPackageId = null,
   onDeleteProject,
   onRestoreProject,
   onRenameProject,
@@ -297,6 +309,23 @@ export function ProjectDashboard({
                 {tt('刷新', 'Refresh')}
               </button>
             )}
+            {onImportProjectPackage && (
+              <button
+                type="button"
+                className="zrjd-btn zrjd-btn-capsule"
+                data-import-package="true"
+                disabled={importingPackage}
+                onClick={() => void onImportProjectPackage()}
+                title={tt('导入星火剪完整工程包 (.sparkcut)', 'Import SparkCut project package (.sparkcut)')}
+              >
+                <PackageOpen size={15} />
+                {importingPackage
+                  ? importPackageProgress !== null
+                    ? tt('导入中 {p}%', 'Importing {p}%', { p: importPackageProgress })
+                    : tt('导入中…', 'Importing…')
+                  : tt('导入工程包', 'Import Package')}
+              </button>
+            )}
             <button
               className="zrjd-btn zrjd-btn-primary zrjd-btn-capsule"
               onClick={() => setShowCreate(true)}
@@ -403,6 +432,18 @@ export function ProjectDashboard({
                       >
                         <Copy size={13} />
                       </button>
+                      {onExportProjectPackage && (
+                        <button
+                          type="button"
+                          className="zrjd-btn zrjd-btn-sm"
+                          disabled={exportingPackageId === p.id}
+                          onClick={() => void onExportProjectPackage(p.id)}
+                          title={tt('导出完整工程包 (.sparkcut)', 'Export Full Project Package (.sparkcut)')}
+                          aria-label={tt('导出完整工程包', 'Export Full Project Package')}
+                        >
+                          <Package size={13} />
+                        </button>
+                      )}
                       {onRenameProject && (
                         <button
                           type="button"

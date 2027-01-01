@@ -646,6 +646,7 @@ export interface ViewportTrackCanvasProps {
   customHeights: Readonly<Record<string, number>>;
   disabled: boolean;
   activeTool: TimelineToolMode;
+  isSingleTrackShift?: boolean;
   effectiveSelectedIdSet: ReadonlySet<string>;
   selectedTransitionId: string | null;
   selectedCueId: string | null;
@@ -1079,6 +1080,7 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
   customHeights,
   disabled,
   activeTool,
+  isSingleTrackShift = false,
   effectiveSelectedIdSet,
   selectedTransitionId,
   selectedCueId,
@@ -1227,7 +1229,13 @@ export const ViewportTrackCanvas = memo(function ViewportTrackCanvas({
       onMouseLeave={onMouseLeave}
     >
       <div
-        className="zrjd-lanes-canvas"
+        className={`zrjd-lanes-canvas${
+          activeTool === 'select-right' ? ' is-select-right-mode' : ''
+        }${activeTool === 'select-left' ? ' is-select-left-mode' : ''}${
+          (activeTool === 'select-right' || activeTool === 'select-left') && isSingleTrackShift
+            ? ' is-single-track-shift'
+            : ''
+        }`}
         style={{ width: `${effectiveCanvasWidthPx}px`, contain: 'layout style' }}
         onMouseDown={onCanvasMouseDown}
         onMouseMove={onCanvasMouseMove}
